@@ -2,22 +2,35 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownUp,
+  BadgeCheck,
+  BellRing,
   Check,
   CheckCircle2,
   Coins,
   Copy,
   CreditCard,
+  Database,
+  Eye,
+  FileSpreadsheet,
+  FlaskConical,
+  ImagePlus,
+  Lock,
+  Package,
   Percent,
   Plus,
   RefreshCw,
+  RotateCcw,
   Search,
   Settings,
+  ShieldAlert,
   ShieldCheck,
   TrendingUp,
+  Upload,
   UserPlus,
   Users,
   Wallet,
   X,
+  XCircle,
 } from 'lucide-react';
 import {
   KFS_CENTERS,
@@ -25,17 +38,36 @@ import {
   getVehicleOption,
   isDriverWalletBlocked,
 } from '../data/kfsLocations';
+import {
+  GSHEET_APPS_SCRIPT_CODE,
+  readImageFileAsDataUrl,
+  resolveGsheetWebhookUrl,
+  sanitizeBrandLogoUrl,
+  sendToGoogleSheets,
+} from '../lib/gsheetsSync';
 import { SUPABASE_SETUP_SQL } from '../lib/supabaseSync';
+import { QUEUE_TOPOLOGY_SPEC, SQL_SCHEMA_DDL } from '../notifications/schema';
+import {
+  SelfTestCaseResult,
+  runNotificationAndGateSuite,
+} from '../notifications/selfTest';
+import { AdminAlertItem } from '../notifications/types';
 import {
   CompletedTrip,
   Driver,
+  DriverDocStatus,
   PlatformSettings,
+  RegistrationApprovalRequest,
+  RegistrationAuditEntry,
   RevenueModel,
+  StaffPermission,
+  StaffProfile,
   SubscriptionCadence,
   TopUpMethod,
   VehicleType,
   WalletTransaction,
 } from '../types';
+import { BrandLogo } from './BrandLogo';
 import { VehicleIcon } from './VehicleIcon';
 
 interface AdminDashboardProps {
@@ -44,6 +76,16 @@ interface AdminDashboardProps {
   activeTripsCount: number;
   transactions: WalletTransaction[];
   settings: PlatformSettings;
+  staffProfile?: StaffProfile;
+  adminAlerts: AdminAlertItem[];
+  registrationRequests: RegistrationApprovalRequest[];
+  registrationAuditLog: RegistrationAuditEntry[];
+  onApproveRegistration: (approvalRequestId: string) => void;
+  onRejectRegistration: (approvalRequestId: string, reason: string) => void;
+  onSimulateSecurityAttempt: () => void;
+  onResolveAdminAlert: (alertId: string) => void;
+  onTriggerDailyDigest: () => void;
+  onSettleDriverCod: (driverId: string) => void;
   onSaveSettings: (next: PlatformSettings) => void;
   onTopUpDriver: (
     driverId: string,
@@ -52,6 +94,7 @@ interface AdminDashboardProps {
     note: string
   ) => void;
   onToggleDriverStatus: (driverId: string) => void;
+  onReviewDriverDoc: (driverId: string, status: DriverDocStatus) => void;
   onChargeSubscription: (driverId: string) => void;
   onRegisterDriver: (payload: {
     name: string;
@@ -61,10 +104,18 @@ interface AdminDashboardProps {
     carModel: string;
     plateNumber: string;
     carColor: string;
+    licenseImageDataUrl?: string;
+    licenseFileName?: string;
   }) => void;
   supabasePermissionDenied?: boolean;
   onRetrySupabaseSync?: () => void;
 }
+
+const PERMISSION_LABELS: Record<StaffPermission, string> = {
+  review_drivers: 'صلاحية مراجعة الكباتن والرخص',
+  orders_and_wallets: 'صلاحية متابعة الطلبات والمحافظ',
+  full_admin: 'صلاحية إدارة شاملة للمنصة',
+};
 
 export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   drivers,
@@ -72,9 +123,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   activeTripsCount,
   transactions,
   settings,
+  staffProfile,
+  adminAlerts,
+  registrationRequests,
+  registrationAuditLog,
+  onApproveRegistration,
+  onRejectRegistration,
+  onSimulateSecurityAttempt,
+  onResolveAdminAlert,
+  onTriggerDailyDigest,
+  onSettleDriverCod,
   onSaveSettings,
   onTopUpDriver,
   onToggleDriverStatus,
+  onReviewDriverDoc,
   onChargeSubscription,
   onRegisterDriver,
   supabasePermissionDenied,
@@ -84,8 +146,42 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [settingsSavedMsg, setSettingsSavedMsg] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
 
+  // Brand Logo & Google Sheets customization state
+  const [logoUrlInput, setLogoUrlInput] = useState(settings.brandLogoUrl || '');
+  const [logoStatusMsg, setLogoStatusMsg] = useState<string | null>(null);
+  const [gsheetInput, setGsheetInput] = useState(settings.gsheetWebhookUrl || '');
+  const [gsheetStatusMsg, setGsheetStatusMsg] = useState<string | null>(null);
+  const [testingGsheet, setTestingGsheet] = useState(false);
+  const [showAppsScript, setShowAppsScript] = useState(false);
+  const [copiedAppsScript, setCopiedAppsScript] = useState(false);
+
+  // Driver document review modal
+  const [reviewDriver, setReviewDriver] = useState<Driver | null>(null);
+
+  // Manual Registration Review Gate UI State
+  const [regTab, setRegTab] = useState<'pending' | 'approved' | 'rejected' | 'audit'>('pending');
+  const [rejectTarget, setRejectTarget] = useState<RegistrationApprovalRequest | null>(null);
+  const [rejectReason, setRejectReason] = useState('بيانات غير مكتملة أو مستند غير واضح');
+  const [previewRegDoc, setPreviewRegDoc] = useState<RegistrationApprovalRequest | null>(null);
+
+  // Architecture / Schema & Self-Test Lab
+  const [showEngineLab, setShowEngineLab] = useState(false);
+  const [selfTestResults, setSelfTestResults] = useState<SelfTestCaseResult[] | null>(null);
+  const [runningTests, setRunningTests] = useState(false);
+  const [copiedSchemaDdl, setCopiedSchemaDdl] = useState(false);
+
+  const activePermission: StaffPermission = staffProfile?.permission || 'full_admin';
+  const canEditSettings = activePermission === 'full_admin';
+  const canManageWallets =
+    activePermission === 'full_admin' || activePermission === 'orders_and_wallets';
+  const canReviewDrivers =
+    activePermission === 'full_admin' || activePermission === 'review_drivers';
+  const effectiveGsheetUrl = resolveGsheetWebhookUrl(settings.gsheetWebhookUrl);
+
   useEffect(() => {
     setDraftSettings(settings);
+    setLogoUrlInput(settings.brandLogoUrl || '');
+    setGsheetInput(settings.gsheetWebhookUrl || '');
   }, [settings]);
 
   // Top-up modal state
@@ -114,6 +210,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       Math.round(
         completedTrips.reduce((sum, t) => sum + (Number(t.finalFare) || 0), 0) * 100
       ) / 100;
+    const rideGmv =
+      Math.round(
+        completedTrips
+          .filter((t) => t.serviceType !== 'delivery')
+          .reduce((sum, t) => sum + (Number(t.finalFare) || 0), 0) * 100
+      ) / 100;
+    const deliveryGmv =
+      Math.round(
+        completedTrips
+          .filter((t) => t.serviceType === 'delivery')
+          .reduce((sum, t) => sum + (Number(t.finalFare) || 0), 0) * 100
+      ) / 100;
+    const totalCodSettled =
+      Math.round(
+        completedTrips
+          .filter((t) => t.serviceType === 'delivery' && t.deliveryOutcome !== 'returned')
+          .reduce((sum, t) => sum + (Number(t.codAmount) || 0), 0) * 100
+      ) / 100;
     const tripsCommissionRevenue = completedTrips.reduce(
       (sum, t) => sum + (Number(t.platformProfit) || 0),
       0
@@ -128,12 +242,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       Math.round(
         drivers.reduce((sum, d) => sum + (Number(d.walletBalance) || 0), 0) * 100
       ) / 100;
+    const deliveryCount = completedTrips.filter((t) => t.serviceType === 'delivery').length;
 
     return {
       grossBookingValue,
+      rideGmv,
+      deliveryGmv,
+      totalCodSettled,
       netPlatformRevenue,
       totalWalletLiquidity,
       completedCount: completedTrips.length,
+      deliveryCount,
     };
   }, [completedTrips, drivers, transactions]);
 
@@ -151,6 +270,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         ? Number(draftSettings.minWalletLimit)
         : 0,
       welcomeBonus: Math.max(0, Number(draftSettings.welcomeBonus) || 0),
+      captainMatchRadiusKm: [5, 10, 15].includes(
+        Number(draftSettings.captainMatchRadiusKm)
+      )
+        ? Number(draftSettings.captainMatchRadiusKm)
+        : 10,
     };
     setDraftSettings(sanitized);
     onSaveSettings(sanitized);
@@ -217,16 +341,79 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     );
   }, [transactions, searchQuery]);
 
+  const handleLogoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const res = await readImageFileAsDataUrl(file, 480);
+    if (!res.ok) {
+      setLogoStatusMsg(res.error);
+      return;
+    }
+    const next = { ...settings, brandLogoUrl: res.dataUrl };
+    setLogoUrlInput(res.dataUrl);
+    onSaveSettings(next);
+    setLogoStatusMsg(`تم تحديث شعار Twsila من الملف (${res.fileName}) وحفظه محلياً.`);
+    setTimeout(() => setLogoStatusMsg(null), 4000);
+  };
+
+  const handleSaveLogoUrl = (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleaned = sanitizeBrandLogoUrl(logoUrlInput);
+    if (logoUrlInput.trim() && !cleaned) {
+      setLogoStatusMsg('يرجى إدخال رابط صورة يبدأ بـ https:// أو رفع ملف صورة.');
+      return;
+    }
+    onSaveSettings({ ...settings, brandLogoUrl: cleaned });
+    setLogoStatusMsg(
+      cleaned ? 'تم تحديث شعار Twsila بالرابط الجديد بنجاح.' : 'تمت استعادة الشعار الافتراضي لـ Twsila.'
+    );
+    setTimeout(() => setLogoStatusMsg(null), 4000);
+  };
+
+  const handleSaveAndTestGsheets = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = gsheetInput.trim();
+    if (trimmed && !/^https:\/\/[^\s]+/i.test(trimmed)) {
+      setGsheetStatusMsg('يجب أن يبدأ رابط Google Apps Script Web App بـ https://');
+      return;
+    }
+    const nextSettings = { ...settings, gsheetWebhookUrl: trimmed };
+    onSaveSettings(nextSettings);
+
+    if (!trimmed) {
+      setGsheetStatusMsg('تم إزالة رابط Google Sheets — يعمل التطبيق الآن بالوضع المحلي الاحتياطي.');
+      return;
+    }
+
+    setTestingGsheet(true);
+    const res = await sendToGoogleSheets(trimmed, 'connection_test', {
+      name: staffProfile?.name || 'إدارة أحمد عبدالحميد',
+      action: 'اختبار ربط Google Sheets من لوحة الإدارة',
+    });
+    setTestingGsheet(false);
+    setGsheetStatusMsg(res.message);
+  };
+
   return (
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
       {/* Executive Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div>
-          <h1 className="text-xl sm:text-2xl font-extrabold text-slate-900">
-            لوحة تحكم الإدارة والمحاسبة — محافظة كفر الشيخ
-          </h1>
+          <div className="flex items-center gap-2 flex-wrap">
+            <h1 className="text-xl sm:text-2xl font-black text-slate-950">
+              لوحة إدارة <span dir="ltr">Twsila</span> — إدارة أحمد عبدالحميد
+            </h1>
+            {staffProfile && (
+              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 text-lime-400 text-[11px] font-bold">
+                <BadgeCheck className="w-3.5 h-3.5" />
+                <span>
+                  {staffProfile.name} · {PERMISSION_LABELS[activePermission]}
+                </span>
+              </span>
+            )}
+          </div>
           <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-            مراقبة الإيرادات، إدارة محافظ كباتن التوكتوك والموتوسيكل والملاكي، وضبط العمولات لحظياً
+            مراقبة الإيرادات، مراجعة رخص الكباتن، إدارة المحافظ، تخصيص اللوجو، والربط مع Google Sheets
           </p>
         </div>
 
@@ -296,24 +483,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
         <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>إجمالي قيمة المشاوير المنفذة</span>
+            <span>إجمالي قيمة المشاوير والطرود</span>
             <TrendingUp className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-extrabold text-slate-900 font-mono-num">
             {kpis.grossBookingValue.toLocaleString('en-US')}{' '}
             <span className="text-sm font-bold text-slate-500">ج.م</span>
           </div>
-          <div className="text-[11px] text-slate-500">إجمالي الكاش المتداول بكفر الشيخ</div>
+          <div className="text-[11px] text-slate-500 font-mono-num">
+            مشاوير {kpis.rideGmv} · طرود {kpis.deliveryGmv} · COD {kpis.totalCodSettled} ج.م
+          </div>
         </div>
 
-        <div className="bg-slate-900 text-white rounded-2xl border border-slate-800 p-4 space-y-2">
+        <div className="bg-[#0B0F19] text-white rounded-2xl border border-slate-800 p-4 space-y-2">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
             <span>صافي أرباح التطبيق (العمولات)</span>
-            <Coins className="w-4 h-4 text-emerald-400" />
+            <Coins className="w-4 h-4 text-lime-400" />
           </div>
-          <div className="text-2xl font-extrabold text-emerald-400 font-mono-num">
+          <div className="text-2xl font-extrabold text-lime-400 font-mono-num">
             {kpis.netPlatformRevenue.toLocaleString('en-US')}{' '}
-            <span className="text-sm font-bold text-emerald-200">ج.م</span>
+            <span className="text-sm font-bold text-lime-200">ج.م</span>
           </div>
           <div className="text-[11px] text-slate-400">العمولات المحصلة + رسوم الاشتراكات</div>
         </div>
@@ -334,7 +523,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
           <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>المشاوير المكتملة والنشطة</span>
+            <span>الطلبات المكتملة والنشطة</span>
             <Users className="w-4 h-4 text-slate-400" />
           </div>
           <div className="text-2xl font-extrabold text-slate-900 font-mono-num">
@@ -343,8 +532,350 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               {activeTripsCount > 0 ? `+ ${activeTripsCount} نشطة` : 'مكتملة'}
             </span>
           </div>
-          <div className="text-[11px] text-slate-500">تحديث لحظي مع واجهة الراكب والكابتن</div>
+          <div className="text-[11px] text-slate-500 font-mono-num">
+            منها {kpis.deliveryCount} طرود وتوصيلات أمانات
+          </div>
         </div>
+      </section>
+
+      {/* Live Operations & Notification Alerts Log */}
+      <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-[#0B0F19] text-lime-400 flex items-center justify-center shrink-0">
+              <BellRing className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-base font-extrabold text-slate-900">
+                سجل تنبيهات التشغيل والطوارئ ({adminAlerts.filter((a) => !a.resolved).length} مفتوحة)
+              </h2>
+              <p className="text-xs text-slate-500">
+                تنبيهات SOS العاجلة P0، تعثرات COD/OTP، وضغط المناطق (مع تجميع التكرار خلال 15 دقيقة)
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            onClick={onTriggerDailyDigest}
+            className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-lime-400 text-xs font-bold whitespace-nowrap cursor-pointer shrink-0"
+          >
+            <span>إصدار ملخص التشغيل اليومي (P3)</span>
+          </button>
+        </div>
+
+        {adminAlerts.length === 0 ? (
+          <div className="p-6 text-center text-xs text-slate-500">
+            لا توجد تنبيهات عمليات حالياً — كافة الطلبات والمحافظ تعمل بشكل طبيعي.
+          </div>
+        ) : (
+          <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+            {adminAlerts.map((alert) => (
+              <div
+                key={alert.id}
+                className={`p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                  alert.resolved
+                    ? 'bg-slate-50/70 opacity-70'
+                    : alert.priority === 'P0'
+                    ? 'bg-rose-50/70'
+                    : alert.priority === 'P1'
+                    ? 'bg-amber-50/50'
+                    : 'bg-white'
+                }`}
+              >
+                <div className="space-y-1 min-w-0">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <span
+                      className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                        alert.priority === 'P0'
+                          ? 'bg-rose-600 text-white'
+                          : alert.priority === 'P1'
+                          ? 'bg-amber-400 text-slate-950'
+                          : alert.priority === 'P2'
+                          ? 'bg-slate-900 text-lime-400'
+                          : 'bg-slate-200 text-slate-700'
+                      }`}
+                    >
+                      {alert.priority}
+                    </span>
+                    <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1">
+                      {alert.priority === 'P0' && (
+                        <ShieldAlert className="w-3.5 h-3.5 text-rose-600" />
+                      )}
+                      {alert.title}
+                    </span>
+                    {alert.occurrenceCount > 1 && (
+                      <span className="px-1.5 py-0.5 rounded bg-slate-900 text-amber-300 text-[10px] font-mono-num font-bold">
+                        ×{alert.occurrenceCount} تكرار
+                      </span>
+                    )}
+                    <span className="text-[11px] font-mono-num text-slate-400">
+                      {alert.createdAt}
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600 leading-relaxed">{alert.body}</p>
+                </div>
+
+                <div className="shrink-0">
+                  {alert.resolved ? (
+                    <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
+                      <CheckCircle2 className="w-4 h-4" />
+                      <span>تمت المعالجة</span>
+                    </span>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={() => onResolveAdminAlert(alert.id)}
+                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                    >
+                      تأكيد ومعالجة
+                    </button>
+                  )}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+      </section>
+
+      {/* Owner Manual Registration Review Queue & Immutable Audit Trail */}
+      <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-slate-950 text-lime-400 flex items-center justify-center shrink-0">
+              <Lock className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-base font-extrabold text-slate-900">
+                بوابة مراجعة واعتماد الحسابات الجديدة (
+                {registrationRequests.filter((r) => r.status === 'pending_approval').length} معلّق)
+              </h2>
+              <p className="text-xs text-slate-500">
+                حظر التفعيل التلقائي لجميع الفئات — مراجعة بيانات الجهاز وIP والمستندات قبل منح الصلاحيات
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+              <button
+                type="button"
+                onClick={() => setRegTab('pending')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
+                  regTab === 'pending' ? 'bg-slate-950 text-lime-400' : 'text-slate-600'
+                }`}
+              >
+                معلّق ({registrationRequests.filter((r) => r.status === 'pending_approval').length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setRegTab('approved')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
+                  regTab === 'approved' ? 'bg-emerald-600 text-white' : 'text-slate-600'
+                }`}
+              >
+                معتمد ({registrationRequests.filter((r) => r.status === 'approved').length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setRegTab('rejected')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
+                  regTab === 'rejected' ? 'bg-rose-600 text-white' : 'text-slate-600'
+                }`}
+              >
+                مرفوض ({registrationRequests.filter((r) => r.status === 'rejected').length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setRegTab('audit')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
+                  regTab === 'audit' ? 'bg-slate-900 text-white' : 'text-slate-600'
+                }`}
+              >
+                سجل التدقيق ({registrationAuditLog.length})
+              </button>
+            </div>
+
+            <button
+              type="button"
+              onClick={onSimulateSecurityAttempt}
+              className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-bold cursor-pointer whitespace-nowrap"
+            >
+              محاكاة محاولة إدارية متكررة (P0)
+            </button>
+          </div>
+        </div>
+
+        {regTab === 'audit' ? (
+          registrationAuditLog.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              لا توجد سجلات تدقيق تسجيل بعد — سيتم تسجيل كل عملية إرسال واعتماد ورفض وحظر أمني هنا.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+              {registrationAuditLog.map((entry) => (
+                <div
+                  key={entry.audit_id}
+                  className="p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs"
+                >
+                  <div className="space-y-1">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      <span
+                        className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                          entry.action === 'approved'
+                            ? 'bg-emerald-100 text-emerald-800'
+                            : entry.action === 'rejected' ||
+                              entry.action === 'suspicious_admin_attempt_blocked'
+                            ? 'bg-rose-100 text-rose-800'
+                            : 'bg-amber-100 text-amber-800'
+                        }`}
+                      >
+                        {entry.action}
+                      </span>
+                      <span className="font-mono-num font-bold text-slate-900">
+                        {entry.approval_request_id}
+                      </span>
+                      <span className="text-slate-500 font-mono-num">
+                        role: {entry.requested_role} · actor: {entry.actor_id}
+                      </span>
+                    </div>
+                    <div className="text-slate-600">
+                      {entry.reason || '—'} ·{' '}
+                      <span className="font-mono-num text-slate-500">
+                        IP: {entry.ip_address} · {entry.device_info.slice(0, 40)}
+                      </span>
+                    </div>
+                  </div>
+                  <div className="text-[11px] font-mono-num text-slate-400 shrink-0">
+                    {entry.timestamp}
+                  </div>
+                </div>
+              ))}
+            </div>
+          )
+        ) : (
+          (() => {
+            const targetStatus =
+              regTab === 'pending'
+                ? 'pending_approval'
+                : regTab === 'approved'
+                ? 'approved'
+                : 'rejected';
+            const list = registrationRequests.filter((r) => r.status === targetStatus);
+            if (list.length === 0) {
+              return (
+                <div className="p-6 text-center text-xs text-slate-500">
+                  لا توجد طلبات تسجيل في تبويب{' '}
+                  {regTab === 'pending'
+                    ? 'قيد الانتظار'
+                    : regTab === 'approved'
+                    ? 'المعتمدة'
+                    : 'المرفوضة'}
+                  .
+                </div>
+              );
+            }
+            return (
+              <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                {list.map((req) => (
+                  <div
+                    key={req.approval_request_id}
+                    className={`p-4 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-4 ${
+                      req.requested_role === 'admin' && req.status === 'pending_approval'
+                        ? 'bg-rose-50/50'
+                        : ''
+                    }`}
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span
+                          className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                            req.requested_role === 'admin'
+                              ? 'bg-rose-600 text-white'
+                              : req.requested_role === 'captain'
+                              ? 'bg-slate-900 text-lime-400'
+                              : 'bg-sky-100 text-sky-900'
+                          }`}
+                        >
+                          {req.requested_role === 'admin'
+                            ? 'إدارة P0'
+                            : req.requested_role === 'captain'
+                            ? 'كابتن P1'
+                            : 'راكب P1'}
+                        </span>
+                        <span className="text-sm font-black text-slate-950">{req.full_name}</span>
+                        <span className="font-mono-num text-xs font-bold text-slate-600">
+                          ({req.phone_or_email})
+                        </span>
+                        <span className="font-mono-num text-[11px] text-slate-400">
+                          #{req.approval_request_id}
+                        </span>
+                      </div>
+
+                      <div className="text-xs text-slate-700">
+                        {req.submitted_documents_or_details.summary}
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-slate-500 font-mono-num">
+                        <span>applicant: {req.applicant_id}</span>
+                        <span>IP: {req.ip_address}</span>
+                        <span>is_active: {String(req.is_active)}</span>
+                        <span>
+                          privileges:{' '}
+                          {req.privileges.length === 0 ? '[]' : req.privileges.join(', ')}
+                        </span>
+                        <span>submitted: {req.submitted_at}</span>
+                      </div>
+
+                      {req.rejection_reason && (
+                        <div className="text-xs font-bold text-rose-700">
+                          سبب الرفض: {req.rejection_reason}
+                        </div>
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                      {req.submitted_documents_or_details.licenseImageDataUrl && (
+                        <button
+                          type="button"
+                          onClick={() => setPreviewRegDoc(req)}
+                          className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-bold cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                          <span>عرض الرخصة</span>
+                        </button>
+                      )}
+
+                      {req.status === 'pending_approval' && (
+                        <>
+                          <button
+                            type="button"
+                            onClick={() => onApproveRegistration(req.approval_request_id)}
+                            className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+                          >
+                            <CheckCircle2 className="w-3.5 h-3.5" />
+                            <span>اعتماد وتفعيل</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setRejectTarget(req);
+                              setRejectReason('بيانات غير مكتملة أو مستند غير واضح');
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+                          >
+                            <XCircle className="w-3.5 h-3.5" />
+                            <span>رفض</span>
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                ))}
+              </div>
+            );
+          })()
+        )}
       </section>
 
       {/* Revenue & Commission Settings + Drivers Wallet Table */}
@@ -557,16 +1088,54 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </p>
             </div>
 
+            <div className="space-y-1.5">
+              <label className="block text-xs font-bold text-slate-700">
+                نطاق ربط الكابتن بالأوردرات القريبة (كم)
+              </label>
+              <div className="grid grid-cols-3 gap-2">
+                {[5, 10, 15].map((km) => {
+                  const selected = (draftSettings.captainMatchRadiusKm ?? 10) === km;
+                  return (
+                    <button
+                      key={km}
+                      type="button"
+                      onClick={() =>
+                        setDraftSettings((s) => ({
+                          ...s,
+                          captainMatchRadiusKm: km,
+                        }))
+                      }
+                      className={`h-11 rounded-xl border text-xs font-extrabold font-mono-num cursor-pointer transition-colors ${
+                        selected
+                          ? 'bg-[#0B0F19] text-[#A6E22E] border-[#0B0F19]'
+                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {km} كم
+                    </button>
+                  );
+                })}
+              </div>
+              <p className="text-[11px] text-slate-500">
+                تصل الطلبات فقط للكباتن داخل نفس المركز الإداري أو ضمن هذا النطاق الجغرافي.
+              </p>
+            </div>
+
             <button
               type="submit"
-              className="w-full h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold cursor-pointer transition-colors"
+              disabled={!canEditSettings}
+              className={`w-full h-11 rounded-xl text-sm font-black transition-colors ${
+                canEditSettings
+                  ? 'bg-lime-400 hover:bg-lime-300 text-slate-950 cursor-pointer'
+                  : 'bg-slate-200 text-slate-500 cursor-not-allowed'
+              }`}
             >
-              حفظ الإعدادات
+              {canEditSettings ? 'حفظ الإعدادات' : 'حفظ الإعدادات (يتطلب صلاحية إدارة شاملة)'}
             </button>
 
             {settingsSavedMsg && (
-              <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-800 text-xs font-bold flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4 shrink-0" />
+              <div className="p-2.5 rounded-xl bg-lime-50 border border-lime-300 text-slate-900 text-xs font-bold flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-lime-700 shrink-0" />
                 <span>تم حفظ الإعدادات وتطبيقها فوراً على كافة المشاوير والمحافظ.</span>
               </div>
             )}
@@ -600,8 +1169,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <tr>
                   <th className="py-3 px-4 font-bold">الكابتن والمركز</th>
                   <th className="py-3 px-3 font-bold">الفئة والمركبة</th>
+                  <th className="py-3 px-3 font-bold">التوثيق</th>
                   <th className="py-3 px-3 font-bold">الحالة</th>
-                  <th className="py-3 px-3 font-bold">المشاوير</th>
                   <th className="py-3 px-3 font-bold">رصيد المحفظة</th>
                   <th className="py-3 px-4 font-bold text-left">إجراء مالي</th>
                 </tr>
@@ -613,6 +1182,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     settings.minWalletLimit
                   );
                   const vehicleOpt = getVehicleOption(driver.vehicleType);
+                  const docStatus = driver.docStatus || 'verified';
                   return (
                     <tr key={driver.id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3 px-4">
@@ -629,24 +1199,53 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span className="text-slate-400 font-normal">· {driver.carModel}</span>
                         </div>
                         <div className="text-[11px] text-slate-500 mt-0.5">
-                          {driver.plateNumber} · ★ <span className="font-mono-num">{driver.rating}</span>
+                          {driver.plateNumber} · <span className="font-mono-num">{driver.completedTrips} مشوار</span>
+                        </div>
+                      </td>
+                      <td className="py-3 px-3">
+                        <div className="flex flex-col items-start gap-1">
+                          <span
+                            className={`text-[11px] font-bold ${
+                              docStatus === 'verified'
+                                ? 'text-emerald-700'
+                                : docStatus === 'rejected'
+                                ? 'text-rose-600'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {docStatus === 'verified'
+                              ? 'مستند موثق'
+                              : docStatus === 'rejected'
+                              ? 'مستند مرفوض'
+                              : 'قيد المراجعة'}
+                          </span>
+                          {canReviewDrivers && (
+                            <button
+                              type="button"
+                              onClick={() => setReviewDriver(driver)}
+                              className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700 hover:text-slate-950 underline cursor-pointer"
+                            >
+                              <Eye className="w-3 h-3" />
+                              <span>مراجعة الرخصة</span>
+                            </button>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-3">
                         <button
                           type="button"
+                          disabled={!canReviewDrivers}
                           onClick={() => onToggleDriverStatus(driver.id)}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold cursor-pointer border transition-colors ${
-                            driver.status === 'active'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100'
-                              : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100'
+                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
+                            !canReviewDrivers
+                              ? 'opacity-60 cursor-not-allowed bg-slate-100 text-slate-600 border-slate-200'
+                              : driver.status === 'active'
+                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 cursor-pointer'
+                              : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 cursor-pointer'
                           }`}
                         >
                           {driver.status === 'active' ? 'نشط' : 'موقوف'}
                         </button>
-                      </td>
-                      <td className="py-3 px-3 font-mono-num font-bold text-slate-800">
-                        {driver.completedTrips}
                       </td>
                       <td className="py-3 px-3">
                         <div
@@ -661,22 +1260,38 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             تحت الحد الأدنى
                           </div>
                         )}
+                        {(driver.codCashHeld ?? 0) > 0 && (
+                          <div className="text-[10px] font-bold text-amber-700 font-mono-num mt-0.5">
+                            عهدة COD: {driver.codCashHeld} ج.م
+                          </div>
+                        )}
                       </td>
                       <td className="py-3 px-4 text-left">
-                        <div className="flex items-center justify-end gap-1.5">
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setTopUpDriver(driver);
-                              setTopUpAmount(belowLimit ? 150 : 100);
-                              setTopUpError(null);
-                            }}
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-[11px] font-bold whitespace-nowrap cursor-pointer"
-                          >
-                            <Plus className="w-3.5 h-3.5" />
-                            <span>شحن رصيد</span>
-                          </button>
-                          {settings.revenueModel === 'subscription' && (
+                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                          {canManageWallets && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setTopUpDriver(driver);
+                                setTopUpAmount(belowLimit ? 150 : 100);
+                                setTopUpError(null);
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-[11px] font-black whitespace-nowrap cursor-pointer"
+                            >
+                              <Plus className="w-3.5 h-3.5" />
+                              <span>شحن رصيد</span>
+                            </button>
+                          )}
+                          {canManageWallets && (driver.codCashHeld ?? 0) > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onSettleDriverCod(driver.id)}
+                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                            >
+                              <span>تصفير COD</span>
+                            </button>
+                          )}
+                          {canManageWallets && settings.revenueModel === 'subscription' && (
                             <button
                               type="button"
                               onClick={() => onChargeSubscription(driver.id)}
@@ -696,6 +1311,171 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </section>
       </div>
+
+      {/* Brand Logo Customization + Google Sheets Integration */}
+      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+        {/* Custom Brand Logo Card */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2">
+              <ImagePlus className="w-5 h-5 text-slate-800" />
+              <h2 className="text-base font-extrabold text-slate-900">
+                تخصيص شعار التطبيق (Twsila)
+              </h2>
+            </div>
+            {settings.brandLogoUrl && canEditSettings && (
+              <button
+                type="button"
+                onClick={() => {
+                  setLogoUrlInput('');
+                  onSaveSettings({ ...settings, brandLogoUrl: '' });
+                  setLogoStatusMsg('تمت استعادة الشعار الافتراضي بنجاح.');
+                }}
+                className="inline-flex items-center gap-1 text-xs font-bold text-slate-600 hover:text-slate-950 cursor-pointer"
+              >
+                <RotateCcw className="w-3.5 h-3.5" />
+                <span>الافتراضي</span>
+              </button>
+            )}
+          </div>
+
+          <div className="bg-[#0B0F19] rounded-2xl p-4 flex items-center justify-between gap-3 border border-slate-800">
+            <BrandLogo logoUrl={settings.brandLogoUrl} size="md" theme="dark" />
+            <span className="text-[11px] text-slate-400">معاينة الترويسة الحالية</span>
+          </div>
+
+          <div className="space-y-3">
+            <label className="flex items-center justify-center gap-2 h-11 px-4 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-extrabold text-slate-800 cursor-pointer transition-colors">
+              <Upload className="w-4 h-4" />
+              <span>رفع لوجو جديد من جهازك (PNG / JPG / SVG)</span>
+              <input
+                type="file"
+                accept="image/png,image/jpeg,image/webp,image/svg+xml"
+                disabled={!canEditSettings}
+                onChange={handleLogoFileUpload}
+                className="sr-only"
+              />
+            </label>
+
+            <form onSubmit={handleSaveLogoUrl} className="flex items-center gap-2">
+              <input
+                type="url"
+                value={logoUrlInput}
+                disabled={!canEditSettings}
+                onChange={(e) => setLogoUrlInput(e.target.value)}
+                placeholder="أو الصق رابط صورة خارجي (https://...)"
+                dir="ltr"
+                className="flex-1 h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-right focus:bg-white focus:outline-none focus:border-slate-950"
+              />
+              <button
+                type="submit"
+                disabled={!canEditSettings}
+                className="h-10 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-lime-400 text-xs font-black whitespace-nowrap cursor-pointer"
+              >
+                تطبيق الرابط
+              </button>
+            </form>
+
+            {logoStatusMsg && (
+              <p className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2">
+                {logoStatusMsg}
+              </p>
+            )}
+          </div>
+        </div>
+
+        {/* Google Sheets Web App Integration Card */}
+        <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+            <div className="flex items-center gap-2">
+              <FileSpreadsheet className="w-5 h-5 text-emerald-600" />
+              <h2 className="text-base font-extrabold text-slate-900">
+                الربط المباشر مع Google Sheets
+              </h2>
+            </div>
+            <span
+              className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg border ${
+                effectiveGsheetUrl
+                  ? 'bg-lime-50 text-lime-900 border-lime-300'
+                  : 'bg-slate-100 text-slate-600 border-slate-200'
+              }`}
+            >
+              {effectiveGsheetUrl ? 'مُفعّل (Google Sheets)' : 'وضع محلي احتياطي'}
+            </span>
+          </div>
+
+          <p className="text-xs text-slate-600 leading-relaxed">
+            يتم إرسال تسجيلات الركاب، الكباتن، مستندات الرخص، الرحلات، وشحن المحافظ تلقائياً إلى
+            جدول Google Sheets عبر رابط Web App (مع حفظ احتياطي محلي في المتصفح دائماً).
+          </p>
+
+          <form onSubmit={handleSaveAndTestGsheets} className="space-y-3">
+            <input
+              type="url"
+              value={gsheetInput}
+              disabled={!canEditSettings}
+              onChange={(e) => setGsheetInput(e.target.value)}
+              placeholder="https://script.google.com/macros/s/.../exec"
+              dir="ltr"
+              className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono-num text-right focus:bg-white focus:outline-none focus:border-slate-950"
+            />
+            <div className="flex flex-wrap items-center gap-2">
+              <button
+                type="submit"
+                disabled={!canEditSettings || testingGsheet}
+                className="h-10 px-4 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+              >
+                {testingGsheet ? 'جاري اختبار الاتصال...' : 'حفظ واختبار الاتصال'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowAppsScript((v) => !v)}
+                className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-bold cursor-pointer"
+              >
+                {showAppsScript ? 'إخفاء كود Apps Script' : 'عرض كود Apps Script الجاهز'}
+              </button>
+            </div>
+          </form>
+
+          {gsheetStatusMsg && (
+            <p className="text-xs font-bold text-slate-800 bg-slate-100 border border-slate-200 rounded-xl px-3 py-2">
+              {gsheetStatusMsg}
+            </p>
+          )}
+
+          {showAppsScript && (
+            <div className="space-y-2 bg-slate-950 text-slate-100 rounded-xl p-3 border border-slate-800">
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-bold text-lime-400">
+                  الصق هذا الكود في Google Apps Script ثم انشره كـ Web App
+                </span>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(GSHEET_APPS_SCRIPT_CODE);
+                      setCopiedAppsScript(true);
+                      setTimeout(() => setCopiedAppsScript(false), 2500);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  {copiedAppsScript ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  <span>{copiedAppsScript ? 'تم النسخ' : 'نسخ الكود'}</span>
+                </button>
+              </div>
+              <pre
+                dir="ltr"
+                className="text-[10px] leading-relaxed overflow-x-auto text-slate-300 font-mono-num"
+              >
+                {GSHEET_APPS_SCRIPT_CODE}
+              </pre>
+            </div>
+          )}
+        </div>
+      </section>
 
       {/* Financial Transactions & Trips Ledger */}
       <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
@@ -763,7 +1543,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   filteredTrips.map((trip) => (
                     <tr key={trip.id} className="hover:bg-slate-50/80">
                       <td className="py-3 px-4">
-                        <div className="font-bold font-mono-num text-slate-900">#{trip.id}</div>
+                        <div className="flex items-center gap-1.5">
+                          <span className="font-bold font-mono-num text-slate-900">#{trip.id}</span>
+                          {trip.serviceType === 'delivery' && (
+                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-extrabold">
+                              <Package className="w-3 h-3" />
+                              <span>طرد</span>
+                            </span>
+                          )}
+                        </div>
                         <div className="text-[11px] text-slate-400 font-mono-num">
                           {trip.dateTime}
                         </div>
@@ -772,11 +1560,19 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div className="font-semibold text-slate-800">
                           {trip.pickupLabel} ← {trip.dropoffLabel}
                         </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5">
+                        <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
                           <VehicleIcon type={trip.vehicleType} className="w-3.5 h-3.5" />
                           <span>{getVehicleOption(trip.vehicleType).shortName}</span>
                           <span>·</span>
                           <span className="font-mono-num">{trip.distanceKm} كم</span>
+                          {trip.serviceType === 'delivery' && Boolean(trip.codAmount) && (
+                            <>
+                              <span>·</span>
+                              <span className="font-bold text-amber-700 font-mono-num">
+                                COD {trip.codAmount} ج.م
+                              </span>
+                            </>
+                          )}
                         </div>
                       </td>
                       <td className="py-3 px-3 font-semibold text-slate-800">
@@ -1128,7 +1924,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               {settings.welcomeBonus > 0 && (
-                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-emerald-900 text-xs font-bold text-center">
+                <div className="p-2.5 rounded-xl bg-slate-950 text-lime-400 text-xs font-bold text-center">
                   سيتم إضافة {settings.welcomeBonus} ج.م رصيد ترحيبي مجاني فور التسجيل
                 </div>
               )}
@@ -1136,7 +1932,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
                   type="submit"
-                  className="h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold cursor-pointer"
+                  className="h-11 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-sm font-black cursor-pointer"
                 >
                   تسجيل وتفعيل
                 </button>
@@ -1152,6 +1948,330 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       )}
+
+      {/* Driver Document Verification Modal */}
+      {reviewDriver && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <ShieldCheck className="w-5 h-5 text-slate-900" />
+                <h3 className="text-base font-extrabold text-slate-900">
+                  مراجعة مستند الكابتن — {reviewDriver.name}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setReviewDriver(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="bg-slate-50 rounded-xl p-3 text-xs space-y-1 border border-slate-200">
+              <div className="font-bold text-slate-900">
+                المركبة: {getVehicleOption(reviewDriver.vehicleType).name} · {reviewDriver.carModel} (
+                {reviewDriver.plateNumber})
+              </div>
+              <div className="text-slate-600">
+                المركز: {reviewDriver.centerName} · موبايل:{' '}
+                <span className="font-mono-num">{reviewDriver.phone}</span>
+              </div>
+            </div>
+
+            {reviewDriver.licenseImageDataUrl ? (
+              <div className="space-y-1.5">
+                <div className="text-xs font-bold text-slate-700">
+                  الملف المرفق: {reviewDriver.licenseFileName || 'صورة الرخصة / البطاقة'}
+                </div>
+                <img
+                  src={reviewDriver.licenseImageDataUrl}
+                  alt={`مستند كابتن ${reviewDriver.name}`}
+                  className="w-full max-h-72 object-contain rounded-xl border border-slate-200 bg-slate-950"
+                />
+              </div>
+            ) : (
+              <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
+                لم يقم هذا الكابتن برفع صورة رخصة إضافية (حساب مُعتمد مبدئياً).
+              </div>
+            )}
+
+            <div className="grid grid-cols-3 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  onReviewDriverDoc(reviewDriver.id, 'verified');
+                  setReviewDriver(null);
+                }}
+                className="h-11 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+              >
+                توثيق المستند
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  onReviewDriverDoc(reviewDriver.id, 'rejected');
+                  setReviewDriver(null);
+                }}
+                className="h-11 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+              >
+                رفض المستند
+              </button>
+              <button
+                type="button"
+                onClick={() => setReviewDriver(null)}
+                className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                إغلاق
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Reject Registration Reason Modal */}
+      {rejectTarget && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-black text-slate-950">
+                رفض طلب التسجيل — {rejectTarget.full_name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="space-y-2">
+              <label className="block text-xs font-bold text-slate-700">
+                سبب الرفض (سيُرسل للمتقدم في إشعار user.registration.rejected)
+              </label>
+              <textarea
+                rows={3}
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+                className="w-full p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold focus:bg-white focus:outline-none focus:border-slate-950"
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onRejectRegistration(rejectTarget.approval_request_id, rejectReason);
+                  setRejectTarget(null);
+                }}
+                className="h-11 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black cursor-pointer"
+              >
+                تأكيد الرفض وإرسال الإشعار
+              </button>
+              <button
+                type="button"
+                onClick={() => setRejectTarget(null)}
+                className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Preview Pending Registration Document Modal */}
+      {previewRegDoc && previewRegDoc.submitted_documents_or_details.licenseImageDataUrl && (
+        <div className="fixed inset-0 z-50 bg-slate-950/75 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-lg w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <h3 className="text-base font-black text-slate-950">
+                مستند تسجيل كابتن — {previewRegDoc.full_name}
+              </h3>
+              <button
+                type="button"
+                onClick={() => setPreviewRegDoc(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <img
+              src={previewRegDoc.submitted_documents_or_details.licenseImageDataUrl}
+              alt={`مستند ${previewRegDoc.full_name}`}
+              className="w-full max-h-80 object-contain rounded-xl bg-slate-950 border border-slate-200"
+            />
+            <div className="flex justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  onApproveRegistration(previewRegDoc.approval_request_id);
+                  setPreviewRegDoc(null);
+                }}
+                className="px-4 h-10 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+              >
+                اعتماد وتفعيل الحساب
+              </button>
+              <button
+                type="button"
+                onClick={() => setPreviewRegDoc(null)}
+                className="px-4 h-10 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                إغلاق
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Architecture Schema & Guard Self-Test Console */}
+      <section className="bg-[#0B0F19] text-white rounded-2xl border border-slate-800 overflow-hidden">
+        <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+          <div className="flex items-center gap-2.5">
+            <div className="w-9 h-9 rounded-xl bg-lime-400 text-slate-950 flex items-center justify-center shrink-0">
+              <Database className="w-4 h-4" />
+            </div>
+            <div>
+              <h2 className="text-sm sm:text-base font-black text-white">
+                مختبر الحماية، الجداول (PostgreSQL / BullMQ)، واختبارات المحرك
+              </h2>
+              <p className="text-xs text-slate-400">
+                فحص فوري لقواعد الترتيب الصارم (state_version)، TTL، التجميع (Coalescing)، وبوابة
+                اعتماد المالك
+              </p>
+            </div>
+          </div>
+
+          <div className="flex items-center gap-2 flex-wrap">
+            <button
+              type="button"
+              disabled={runningTests}
+              onClick={async () => {
+                setShowEngineLab(true);
+                setRunningTests(true);
+                const res = await runNotificationAndGateSuite();
+                setSelfTestResults(res);
+                setRunningTests(false);
+              }}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+            >
+              <FlaskConical className="w-4 h-4" />
+              <span>{runningTests ? 'جاري الفحص...' : 'تشغيل اختبارات المحرك (11/11)'}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setShowEngineLab((v) => !v)}
+              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
+            >
+              {showEngineLab ? 'إخفاء التفاصيل' : 'عرض SQL Schema والطوابير'}
+            </button>
+          </div>
+        </div>
+
+        {showEngineLab && (
+          <div className="border-t border-slate-800 p-4 sm:p-5 space-y-5">
+            {selfTestResults && (
+              <div className="space-y-2">
+                <div className="flex items-center justify-between text-xs">
+                  <span className="font-black text-lime-400">
+                    نتائج اختبار الحراس وبوابة التسجيل:
+                  </span>
+                  <span className="font-mono-num text-slate-300">
+                    {selfTestResults.filter((r) => r.passed).length} / {selfTestResults.length}{' '}
+                    PASSED
+                  </span>
+                </div>
+                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                  {selfTestResults.map((r) => (
+                    <div
+                      key={r.id}
+                      className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-2 ${
+                        r.passed
+                          ? 'border-emerald-500/40 bg-emerald-950/20 text-emerald-200'
+                          : 'border-rose-500/50 bg-rose-950/30 text-rose-200'
+                      }`}
+                    >
+                      <span dir="ltr" className="text-[11px] leading-snug">
+                        {r.name}
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 rounded font-mono-num text-[10px] font-black shrink-0 ${
+                          r.passed ? 'bg-emerald-500 text-slate-950' : 'bg-rose-600 text-white'
+                        }`}
+                      >
+                        {r.passed ? 'PASS' : 'FAIL'}
+                      </span>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            )}
+
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="space-y-2">
+                <h3 className="text-xs font-black text-lime-400">
+                  طوابير المعالجة (Redis / BullMQ Topology)
+                </h3>
+                <div className="space-y-2">
+                  {QUEUE_TOPOLOGY_SPEC.map((q) => (
+                    <div
+                      key={q.name}
+                      className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1 text-xs"
+                    >
+                      <div className="flex items-center justify-between">
+                        <span dir="ltr" className="font-mono-num font-black text-white">
+                          {q.name}
+                        </span>
+                        <span className="font-mono-num text-[11px] text-lime-400">
+                          concurrency: {q.concurrency}
+                        </span>
+                      </div>
+                      <div dir="ltr" className="text-[11px] text-amber-300 font-mono-num">
+                        {q.windowOrSla}
+                      </div>
+                      <div className="text-[11px] text-slate-400">{q.purpose}</div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+
+              <div className="space-y-2">
+                <div className="flex items-center justify-between">
+                  <h3 className="text-xs font-black text-lime-400">
+                    PostgreSQL Schema DDL (التسجيلات، التدقيق، الإشعارات)
+                  </h3>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await navigator.clipboard.writeText(SQL_SCHEMA_DDL);
+                        setCopiedSchemaDdl(true);
+                        setTimeout(() => setCopiedSchemaDdl(false), 2500);
+                      } catch {
+                        // ignore
+                      }
+                    }}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold cursor-pointer"
+                  >
+                    {copiedSchemaDdl ? (
+                      <Check className="w-3.5 h-3.5 text-lime-400" />
+                    ) : (
+                      <Copy className="w-3.5 h-3.5" />
+                    )}
+                    <span>{copiedSchemaDdl ? 'تم النسخ' : 'نسخ SQL'}</span>
+                  </button>
+                </div>
+                <pre
+                  dir="ltr"
+                  className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-[10px] leading-relaxed text-slate-300 font-mono-num max-h-80 overflow-auto"
+                >
+                  {SQL_SCHEMA_DDL}
+                </pre>
+              </div>
+            </div>
+          </div>
+        )}
+      </section>
     </div>
   );
 };

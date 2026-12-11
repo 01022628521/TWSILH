@@ -1,5 +1,7 @@
 export type AppRole = 'passenger' | 'driver' | 'admin';
 
+export type ServiceType = 'ride' | 'delivery';
+
 export type VehicleType = 'toktok' | 'motorcycle' | 'car';
 
 export type TripScope = 'internal' | 'intercity';
@@ -10,7 +12,16 @@ export type TripStatus =
   | 'arrived'
   | 'in_progress'
   | 'completed'
+  | 'arrived_pickup'
+  | 'picked_up'
+  | 'in_transit'
+  | 'arrived_dropoff'
+  | 'delivered'
+  | 'failed_delivery'
+  | 'returned'
   | 'cancelled';
+
+export type FeePayer = 'sender' | 'recipient';
 
 export type RevenueModel = 'percentage' | 'subscription';
 
@@ -18,7 +29,85 @@ export type SubscriptionCadence = 'daily' | 'monthly';
 
 export type DriverAccountStatus = 'active' | 'suspended';
 
+export type DriverDocStatus = 'pending_review' | 'verified' | 'rejected';
+
+export type StaffPermission = 'review_drivers' | 'orders_and_wallets' | 'full_admin';
+
 export type TopUpMethod = 'فودافون كاش' | 'إنستاباي' | 'نقدي بالمقر' | 'تسوية إدارية';
+
+export type RegistrationRole = 'rider' | 'captain' | 'admin';
+
+export type RegistrationStatus = 'pending_approval' | 'approved' | 'rejected';
+
+export interface RegistrationApprovalRequest {
+  approval_request_id: string;
+  applicant_id: string;
+  requested_role: RegistrationRole;
+  full_name: string;
+  phone_or_email: string;
+  submitted_documents_or_details: {
+    summary: string;
+    centerName?: string;
+    vehicleType?: VehicleType;
+    carModel?: string;
+    plateNumber?: string;
+    carColor?: string;
+    licenseFileName?: string;
+    licenseImageDataUrl?: string;
+    requestedPermission?: StaffPermission;
+    notes?: string;
+  };
+  device_info: string;
+  ip_address: string;
+  submitted_at: string;
+  status: RegistrationStatus;
+  is_active: boolean;
+  privileges: string[];
+  reviewed_at?: string;
+  reviewed_by?: string;
+  rejection_reason?: string;
+}
+
+export interface RegistrationAuditEntry {
+  audit_id: string;
+  approval_request_id: string;
+  applicant_id: string;
+  requested_role: RegistrationRole;
+  action:
+    | 'submitted'
+    | 'approved'
+    | 'rejected'
+    | 'suspicious_admin_attempt_blocked';
+  actor_id: string;
+  reason?: string;
+  device_info: string;
+  ip_address: string;
+  timestamp: string;
+}
+
+export interface PassengerProfile {
+  name: string;
+  phone: string;
+  loggedInAt: string;
+}
+
+export interface StaffProfile {
+  id: string;
+  name: string;
+  codeOrEmail: string;
+  permission: StaffPermission;
+  createdAt: string;
+  isOwner?: boolean;
+}
+
+export interface AuthSession {
+  isAuthenticated: boolean;
+  role: AppRole;
+  passenger?: PassengerProfile;
+  driverId?: string;
+  staff?: StaffProfile;
+  pendingApprovalRequestId?: string;
+}
 
 export interface KfsCenter {
   id: string;
@@ -57,8 +146,19 @@ export interface Driver {
   ratingCount: number;
   completedTrips: number;
   walletBalance: number;
+  codCashHeld?: number;
+  codCashLimit?: number;
   status: DriverAccountStatus;
   isOnline: boolean;
+  currentCenterId?: string;
+  current_zone_id?: string;
+  currentZoneName?: string;
+  currentLat?: number;
+  currentLng?: number;
+  searchRadiusKm?: number;
+  licenseImageDataUrl?: string;
+  licenseFileName?: string;
+  docStatus?: DriverDocStatus;
 }
 
 export interface DriverOffer {
@@ -89,15 +189,24 @@ export interface ChatMessage {
 
 export interface RideRequest {
   id: string;
+  serviceType?: ServiceType;
+  stateVersion?: number;
   passengerName: string;
+  passengerPhone?: string;
   passengerRating: number;
   tripScope: TripScope;
   pickupCenterId: string;
   pickupDistrict: string;
   pickupLandmark: string;
+  pickupZoneId?: string;
+  pickupLat?: number;
+  pickupLng?: number;
   dropoffCenterId: string;
   dropoffDistrict: string;
   dropoffLandmark: string;
+  dropoffZoneId?: string;
+  dropoffLat?: number;
+  dropoffLng?: number;
   vehicleType: VehicleType;
   distanceKm: number;
   estimatedMinutes: number;
@@ -113,10 +222,22 @@ export interface RideRequest {
   chatMessages: ChatMessage[];
   ratingSubmitted?: number;
   ratingComment?: string;
+  // Parcel Delivery & COD fields
+  parcelSummary?: string;
+  recipientName?: string;
+  recipientPhone?: string;
+  codEnabled?: boolean;
+  codAmount?: number;
+  feePayer?: FeePayer;
+  otpCode?: string;
+  failedOtpAttempts?: number;
+  failReason?: string;
+  returnFee?: number;
 }
 
 export interface CompletedTrip {
   id: string;
+  serviceType?: ServiceType;
   dateTime: string;
   tripScope: TripScope;
   pickupLabel: string;
@@ -129,6 +250,10 @@ export interface CompletedTrip {
   driverId: string;
   driverName: string;
   finalFare: number;
+  codAmount?: number;
+  parcelSummary?: string;
+  recipientName?: string;
+  deliveryOutcome?: 'delivered' | 'returned';
   revenueModel: RevenueModel;
   commissionRate: number;
   platformProfit: number;
@@ -159,10 +284,15 @@ export interface PlatformSettings {
   subscriptionCadence: SubscriptionCadence;
   subscriptionDailyFee: number;
   subscriptionMonthlyFee: number;
+  captainMatchRadiusKm?: number;
+  brandLogoUrl?: string;
+  gsheetWebhookUrl?: string;
 }
 
 export interface TripReceipt {
   tripId: string;
+  serviceType?: ServiceType;
+  codCollected?: number;
   totalCashCollected: number;
   commissionDeducted: number;
   commissionRate: number;

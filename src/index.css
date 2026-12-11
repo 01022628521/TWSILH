@@ -39,3 +39,39 @@
 ::-webkit-scrollbar-thumb:hover {
   background: rgba(148, 163, 184, 0.55);
 }
+
+/* Live GPS Pulsing Dot & Leaflet Overrides for Twsila */
+@keyframes twsilaGpsPulse {
+  0% {
+    transform: scale(0.85);
+    opacity: 0.85;
+  }
+  70% {
+    transform: scale(2.3);
+    opacity: 0;
+  }
+  100% {
+    transform: scale(2.3);
+    opacity: 0;
+  }
+}
+
+.twsila-gps-pulse-ring {
+  animation: twsilaGpsPulse 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.leaflet-container {
+  font-family: "Cairo", system-ui, -apple-system, sans-serif;
+  background-color: #0b0f19;
+}
+
+.twsila-div-icon {
+  background: transparent;
+  border: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .twsila-gps-pulse-ring {
+    animation: none;
+  }
+}

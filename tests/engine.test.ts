@@ -1,0 +1,488 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { NotificationDispatcher } from '../src/notifications/dispatcher.ts';
+import { runNotificationAndGateSuite } from '../src/notifications/selfTest.ts';
+import {
+  ClientPresence,
+  FallbackLogEntry,
+  NotificationPayload,
+  RenderedNotification,
+} from '../src/notifications/types.ts';
+
+test('Twsila Notification Engine & Registration Gate Core Suite', async (t) => {
+  const results = await runNotificationAndGateSuite();
+  for (const res of results) {
+    await t.test(res.name, () => {
+      assert.equal(res.passed, true, res.detail);
+    });
+  }
+});
+
+test('Timer-driven integration: 10s bid coalescing, 8s captain burst, 3s counter-offer debounce, and P0/P1 SMS escalation using mock timers', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'Date'] });
+  const startNow = 1_700_100_000_000;
+  t.mock.timers.setTime(startNow);
+
+  const inApp: RenderedNotification[] = [];
+  const pushes: Array<{ payload: NotificationPayload; rendered: RenderedNotification }> = [];
+  const fallbacks: FallbackLogEntry[] = [];
+
+  let presence: ClientPresence = {
+    user_id: 'rider-1',
+    active_route: null,
+    app_state: 'background',
+    locale: 'ar',
+  };
+
+  const dispatcher = new NotificationDispatcher({
+    now: () => Date.now(),
+    getPresence: () => presence,
+    adapters: {
+      sendInApp: (_p, r) => {
+        inApp.push(r);
+      },
+      sendPush: (payload, rendered) => {
+        pushes.push({ payload, rendered });
+      },
+      sendAdminAlert: () => {},
+      sendSmsOrWhatsApp: () => {},
+      onEscalationLogged: (entry) => fallbacks.push(entry),
+    },
+  });
+
+  // 1. Rapid bidding coalescing (10s window, min_fare + count in Arabic)
+  await dispatcher.dispatch({
+    event_id: 'BID-1',
+    trigger: 'ride.bid.received',
+    service_type: 'ride',
+    target_role: 'sender_rider',
+    target_user_id: 'rider-1',
+    state_version: 1,
+    priority: 'P2',
+    channels: ['in_app', 'push'],
+    dedupe_key: 'bid-1',
+    collapse_key: 'offers_ORD-50',
+    ttl_seconds: 300,
+    deep_link: 'twsila://order/ORD-50/offers',
+    locale: 'ar',
+    created_at: new Date().toISOString(),
+    variables: { order_id: 'ORD-50', fare: 55, captain_name: 'أحمد' },
+    metadata: { order_id: 'ORD-50', fare: 55 },
+  });
+
+  await dispatcher.dispatch({
+    event_id: 'BID-2',
+    trigger: 'ride.bid.received',
+    service_type: 'ride',
+    target_role: 'sender_rider',
+    target_user_id: 'rider-1',
+    state_version: 1,
+    priority: 'P2',
+    channels: ['in_app', 'push'],
+    dedupe_key: 'bid-2',
+    collapse_key: 'offers_ORD-50',
+    ttl_seconds: 300,
+    deep_link: 'twsila://order/ORD-50/offers',
+    locale: 'ar',
+    created_at: new Date().toISOString(),
+    variables: { order_id: 'ORD-50', fare: 40, captain_name: 'محمود' },
+    metadata: { order_id: 'ORD-50', fare: 40 },
+  });
+
+  const tickAndFlush = async (ms: number) => {
+    t.mock.timers.tick(ms);
+    await Promise.resolve();
+    await Promise.resolve();
+  };
+
+  assert.equal(pushes.length, 0, 'Push must wait 10s before coalesced emission');
+  await tickAndFlush(10_000);
+  assert.equal(pushes.length, 1, 'Expected single coalesced push after 10s');
+  assert.match(pushes[0].rendered.body, /لديك 2 عروض جديدة بدءاً من 40 ج\.م/);
+
+  // 2. Counter-offer 3s debounce settles on final fare (65 EGP)
+  const beforeCounterPushes = pushes.length;
+  await dispatcher.dispatch({
+    event_id: 'CNT-1',
+    trigger: 'ride.bid.counter_updated',
+    service_type: 'ride',
+    target_role: 'sender_rider',
+    target_user_id: 'rider-1',
+    state_version: 1,
+    priority: 'P2',
+    channels: ['in_app', 'push'],
+    dedupe_key: 'cnt-1',
+    ttl_seconds: 300,
+    deep_link: 'twsila://order/ORD-50/offers',
+    locale: 'ar',
+    created_at: new Date().toISOString(),
+    variables: { order_id: 'ORD-50', actor_id: 'rider-1', fare: 50 },
+    metadata: { order_id: 'ORD-50', actor_id: 'rider-1', fare: 50 },
+  });
+  await tickAndFlush(1_500);
+  await dispatcher.dispatch({
+    event_id: 'CNT-2',
+    trigger: 'ride.bid.counter_updated',
+    service_type: 'ride',
+    target_role: 'sender_rider',
+    target_user_id: 'rider-1',
+    state_version: 1,
+    priority: 'P2',
+    channels: ['in_app', 'push'],
+    dedupe_key: 'cnt-2',
+    ttl_seconds: 300,
+    deep_link: 'twsila://order/ORD-50/offers',
+    locale: 'ar',
+    created_at: new Date().toISOString(),
+    variables: { order_id: 'ORD-50', actor_id: 'rider-1', fare: 65 },
+    metadata: { order_id: 'ORD-50', actor_id: 'rider-1', fare: 65 },
+  });
+  await tickAndFlush(2_000);
+  assert.equal(pushes.length, beforeCounterPushes, 'Debounce timer should still be pending at 2s');
+  await tickAndFlush(1_100);
+  assert.equal(pushes.length, beforeCounterPushes + 1, 'Debounced counter offer should emit once');
+  assert.match(pushes[pushes.length - 1].rendered.body, /65/);
+
+  // 3. Captain 8s burst coalescing
+  const beforeBurstPushes = pushes.length;
+  for (let i = 1; i <= 4; i++) {
+    await dispatcher.dispatch({
+      event_id: `CAP-M-${i}`,
+      trigger: 'captain.request.matched',
+      service_type: 'ride',
+      target_role: 'captain',
+      target_user_id: 'drv-1',
+      state_version: 1,
+      priority: 'P1',
+      channels: ['in_app', 'push'],
+      dedupe_key: `cap-m-${i}`,
+      ttl_seconds: 180,
+      deep_link: `twsila://driver/requests/ORD-${i}`,
+      locale: 'ar',
+      created_at: new Date().toISOString(),
+      variables: { order_id: `ORD-${i}`, zone_name: 'دسوق', fare: 30, distance_km: 3, service_label: 'مشوار', cod_indicator: 'كاش' },
+      metadata: { order_id: `ORD-${i}`, zone_name: 'دسوق' },
+    });
+  }
+  assert.equal(pushes.length, beforeBurstPushes + 1, 'Only immediate first match push before 8s flush');
+  await tickAndFlush(8_000);
+  assert.equal(pushes.length, beforeBurstPushes + 2, 'Expected batched burst summary after 8s');
+  assert.match(pushes[pushes.length - 1].rendered.body, /3 طلبات جديدة قريبة في دسوق/);
+
+  // 4. Unacked P0 escalates to WhatsApp at 15s; unacked offline P1 escalates to SMS at 30s
+  presence = { user_id: 'owner', active_route: null, app_state: 'offline', locale: 'ar' };
+  await dispatcher.dispatch({
+    event_id: 'SOS-LIVE-1',
+    trigger: 'admin.sos.triggered',
+    service_type: 'ride',
+    target_role: 'admin',
+    target_user_id: 'owner',
+    state_version: 1,
+    priority: 'P0',
+    channels: ['in_app', 'push', 'admin_alert'],
+    dedupe_key: 'sos-live-1',
+    ttl_seconds: 86400,
+    deep_link: 'twsila://admin/sos/INC-77',
+    locale: 'ar',
+    created_at: new Date().toISOString(),
+    variables: { incident_id: 'INC-77', order_id: 'ORD-50', passenger_name: 'سارة', captain_name: 'أحمد', plate_number: '123' },
+    metadata: { incident_id: 'INC-77' },
+  });
+
+  await dispatcher.dispatch({
+    event_id: 'OTP-LIVE-1',
+    trigger: 'delivery.otp_required',
+    service_type: 'delivery',
+    target_role: 'recipient',
+    target_user_id: 'rec-99',
+    state_version: 2,
+    priority: 'P1',
+    channels: ['in_app', 'push'],
+    dedupe_key: 'otp-live-1',
+    ttl_seconds: 1800,
+    deep_link: 'twsila://delivery/PKG-99/verify',
+    locale: 'ar',
+    created_at: new Date().toISOString(),
+    variables: { order_id: 'PKG-99', captain_name: 'مصطفى', otp_code: '4829', dropoff_area: 'سخا', cod_amount: 350 },
+    metadata: { order_id: 'PKG-99' },
+  });
+
+  await tickAndFlush(15_000);
+  assert.equal(fallbacks.length, 1, 'P0 must escalate at 15s');
+  assert.equal(fallbacks[0].eventId, 'SOS-LIVE-1');
+  assert.equal(fallbacks[0].channel, 'whatsapp');
+
+  await tickAndFlush(15_000);
+  assert.equal(fallbacks.length, 2, 'Designated offline P1 must escalate at 30s');
+  assert.equal(fallbacks[1].eventId, 'OTP-LIVE-1');
+  assert.equal(fallbacks[1].channel, 'sms');
+
+  dispatcher.dispose();
+});
+
+test('Kafr El-Sheikh Smart Search fuzzy Arabic matching & strict Motorcycle < Tuk-Tuk < Car fare ordering', async () => {
+  const {
+    searchLocalKfsPlaces,
+    calculateKfsPlacesDistance,
+    calculateTieredInDriveFare,
+    reverseGeocodeKfs,
+    fetchOsrmRoute,
+    isWithinKafrElSheikh,
+  } = await import('../src/data/kfsPlaces.ts');
+
+  const uniMatches = searchLocalKfsPlaces('جامعه كفر الشيخ');
+  assert.ok(uniMatches.some((p) => p.id === 'kfs_uni'), 'Expected جامعة كفر الشيخ match with ه/ة normalization');
+
+  const baltimMatches = searchLocalKfsPlaces('مصيف بلطم');
+  assert.ok(baltimMatches.some((p) => p.id === 'baltim_resort'), 'Expected مصيف بلطيم fuzzy match');
+
+  const sidiMatches = searchLocalKfsPlaces('سيدى سالم');
+  assert.ok(sidiMatches.some((p) => p.id === 'sidi_salem_city'), 'Expected سيدي سالم match with ى/ي normalization');
+
+  const requiredVillages = [
+    ['تقسيم 4', 'kfs_taqseem4'],
+    ['محلة دياى', 'desouk_mahalet_diyay'],
+    ['برمبال', 'metobas_birimbal'],
+    ['منيه المرشد', 'metobas_meniet_morshed'],
+    ['السحايت', 'kfs_sahayt'],
+    ['كفر المرازقه', 'qellin_kafr_marazqa'],
+    ['ابشان', 'biela_abshan'],
+    ['القنطره', 'kfs_qantara'],
+    ['ميت علوان', 'kfs_meet_alwan'],
+  ] as const;
+
+  for (const [query, expectedId] of requiredVillages) {
+    const matches = searchLocalKfsPlaces(query);
+    assert.ok(
+      matches.some((m) => m.id === expectedId),
+      `Expected local dataset match for ${query} (${expectedId})`
+    );
+  }
+
+  for (const km of [2.0, 5.5, 16.0, 32.0]) {
+    const moto = calculateTieredInDriveFare(km, 'motorcycle');
+    const toktok = calculateTieredInDriveFare(km, 'toktok');
+    const car = calculateTieredInDriveFare(km, 'car');
+    assert.ok(moto < toktok && toktok < car, `Expected moto (${moto}) < toktok (${toktok}) < car (${car}) at ${km}km`);
+  }
+
+  const est = calculateKfsPlacesDistance(uniMatches[0], baltimMatches[0]);
+  assert.ok(est.distanceKm > 25 && est.estimatedMinutes >= 30);
+
+  assert.equal(isWithinKafrElSheikh(31.1107, 30.9388), true);
+  assert.equal(isWithinKafrElSheikh(30.0444, 31.2357), false); // Cairo outside KFS
+
+  // Verify reverseGeocodeKfs and fetchOsrmRoute produce clean Arabic & Haversine fallback when network unavailable
+  const originalFetch = globalThis.fetch;
+  globalThis.fetch = (async () => {
+    throw new Error('offline test mock');
+  }) as typeof fetch;
+
+  try {
+    const arimounGps = await reverseGeocodeKfs(31.138, 30.902, 'gps');
+    assert.ok(/[\u0600-\u06FF]/.test(arimounGps.name), 'Expected clean Arabic label');
+    assert.ok(!/unnamed/i.test(arimounGps.name), 'Must never emit Unnamed Road');
+    assert.ok(!/31\.138/.test(arimounGps.name), 'Must never leak raw coordinates');
+
+    // Al-Hamoul village GPS accuracy (must resolve to Hamoul, NEVER default to Kafr El Sheikh city)
+    const hamoulArabGps = await reverseGeocodeKfs(31.2985, 31.138, 'gps');
+    assert.equal(hamoulArabGps.centerId, 'hamoul');
+    assert.match(hamoulArabGps.name, /الحامول/);
+    assert.match(hamoulArabGps.name, /حامول العرب/);
+
+    const fallbackRoute = await fetchOsrmRoute(uniMatches[0], baltimMatches[0]);
+    assert.equal(fallbackRoute.source, 'haversine');
+    assert.equal(fallbackRoute.distanceKm, est.distanceKm);
+    assert.equal(fallbackRoute.geometry.length, 2);
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+test('Free-text manual location resolution & Al-Hamoul comprehensive village coverage', async () => {
+  const {
+    searchLocalKfsPlaces,
+    resolveCustomTypedLocation,
+    calculateKfsPlacesDistance,
+    calculateTieredInDriveFare,
+  } = await import('../src/data/kfsPlaces.ts');
+
+  const hamoulVillages = [
+    ['حامول العرب', 'hamoul_arab'],
+    ['الزعفران', 'hamoul_zaafaran'],
+    ['تيرة', 'hamoul_tira'],
+    ['المناوفة', 'hamoul_manawfa'],
+    ['البنائين', 'hamoul_banain'],
+    ['الكفر الشرقي', 'hamoul_kafr_sharqi'],
+    ['كوم الحجر', 'hamoul_kom_hagar'],
+    ['الأبعادية', 'hamoul_abadia'],
+    ['السحايت', 'hamoul_sahayt'],
+    ['التفتيش', 'hamoul_taftish'],
+    ['أبو سكين', 'hamoul_abu_sekeen'],
+    ['الخاشعة', 'hamoul_khashaa'],
+  ] as const;
+
+  for (const [query, expectedId] of hamoulVillages) {
+    const hits = searchLocalKfsPlaces(query, 5);
+    assert.ok(
+      hits.some((h) => h.id === expectedId),
+      `Expected Al-Hamoul village ${query} (${expectedId}) in dataset`
+    );
+  }
+
+  // 1. Custom combined entry: "الحامول - حامول العرب"
+  const customHamoulArab = resolveCustomTypedLocation('الحامول - حامول العرب');
+  assert.ok(customHamoulArab);
+  assert.equal(customHamoulArab.centerId, 'hamoul');
+  assert.equal(customHamoulArab.name, 'الحامول - حامول العرب');
+  assert.equal(customHamoulArab.isCustomAddress, true);
+  assert.ok(Math.abs(customHamoulArab.lat - 31.2985) < 0.001);
+
+  // 2. Shared village name scoped by center: "الحامول - السحايت" resolves to hamoul, not kfs_city
+  const customHamoulSahayt = resolveCustomTypedLocation('الحامول - السحايت');
+  assert.ok(customHamoulSahayt);
+  assert.equal(customHamoulSahayt.centerId, 'hamoul');
+
+  // 3. Unknown street inside known center: "الحامول - شارع المحطة الجديد"
+  const unknownStreetInHamoul = resolveCustomTypedLocation('الحامول - شارع المحطة الجديد');
+  assert.ok(unknownStreetInHamoul);
+  assert.equal(unknownStreetInHamoul.centerId, 'hamoul');
+  assert.equal(unknownStreetInHamoul.isCustomAddress, true);
+
+  // 4. Completely arbitrary custom endpoints still resolve and unlock minimum base fare (10-25 EGP)
+  const arbPickup = resolveCustomTypedLocation('أمام مخبز النور');
+  const arbDropoff = resolveCustomTypedLocation('أول كوبري الترعة', { anchor: arbPickup });
+  assert.ok(arbPickup && arbDropoff);
+  const est = calculateKfsPlacesDistance(arbPickup, arbDropoff);
+  assert.equal(est.distanceKm, 1.5);
+  assert.equal(calculateTieredInDriveFare(est.distanceKm, 'motorcycle'), 10);
+  assert.equal(calculateTieredInDriveFare(est.distanceKm, 'toktok'), 15);
+});
+
+test('Kafr El Sheikh 10-Center SVG Vector Engine & Strict Captain Proximity Dispatch', async () => {
+  const {
+    KFS_ADMIN_CENTERS_VECTOR,
+    KFS_VECTOR_ZONES,
+    getZonesByCenterId,
+    evaluateCaptainProximity,
+  } = await import('../src/data/kfsVectorZones.ts');
+
+  // 1. All 10 real administrative centers present with non-empty village/zone lists
+  assert.equal(KFS_ADMIN_CENTERS_VECTOR.length, 10);
+  const expectedCenterIds = [
+    'kfs_city',
+    'desouk',
+    'hamoul',
+    'baltim',
+    'biela',
+    'sidi_salem',
+    'qellin',
+    'fouah',
+    'metobas',
+    'riyadh',
+  ];
+  for (const cid of expectedCenterIds) {
+    assert.ok(
+      KFS_ADMIN_CENTERS_VECTOR.some((c) => c.center_id === cid),
+      `Missing center ${cid} in KFS_ADMIN_CENTERS_VECTOR`
+    );
+    assert.ok(
+      getZonesByCenterId(cid).length >= 2,
+      `Expected populated villages/zones for center ${cid}`
+    );
+  }
+  assert.ok(KFS_VECTOR_ZONES.length >= 45);
+
+  const hamoulOrder = {
+    id: 'REQ-H1',
+    passengerName: 'راكب الحامول',
+    passengerRating: 5,
+    tripScope: 'internal' as const,
+    pickupCenterId: 'hamoul',
+    pickupDistrict: 'تيرة',
+    pickupLandmark: 'أمام الوحدة الصحية',
+    pickupZoneId: 'hamoul_tira',
+    pickupLat: 31.224,
+    pickupLng: 31.186,
+    dropoffCenterId: 'hamoul',
+    dropoffDistrict: 'مدينة الحامول',
+    dropoffLandmark: 'الموقف',
+    vehicleType: 'toktok' as const,
+    distanceKm: 10.5,
+    estimatedMinutes: 18,
+    fairPrice: 35,
+    offeredFare: 35,
+    notes: '',
+    status: 'bidding' as const,
+    createdAt: 'الآن',
+    isFromPassengerMode: true,
+    chatMessages: [],
+  };
+
+  const hamoulCaptain = {
+    id: 'drv-hamoul',
+    name: 'كابتن الحامول',
+    phone: '01091234561',
+    centerName: 'الحامول',
+    vehicleType: 'toktok' as const,
+    carModel: 'توكتوك بجاج',
+    plateNumber: 'ك ف ح 318',
+    carColor: 'أصفر',
+    rating: 4.9,
+    ratingCount: 100,
+    completedTrips: 200,
+    walletBalance: 100,
+    status: 'active' as const,
+    isOnline: true,
+    current_zone_id: 'hamoul_arab',
+    currentZoneName: 'حامول العرب',
+    currentLat: 31.2985,
+    currentLng: 31.138,
+  };
+
+  const desoukCaptain = {
+    ...hamoulCaptain,
+    id: 'drv-desouk',
+    centerName: 'دسوق',
+    current_zone_id: 'desouk_ibrahim',
+    currentZoneName: 'ميدان سيدي إبراهيم الدسوقي',
+    currentLat: 31.131,
+    currentLng: 30.646,
+  };
+
+  // Same-center captain (حامول العرب -> تيرة) is ALWAYS eligible
+  const sameCenterMatch = evaluateCaptainProximity(hamoulCaptain, hamoulOrder, 10);
+  assert.equal(sameCenterMatch.sameCenter, true);
+  assert.equal(sameCenterMatch.eligible, true);
+  assert.ok(sameCenterMatch.distanceKm > 0);
+
+  // Far captain (دسوق -> تيرة بالحامول > 45 km) is strictly excluded at 5/10/15 km
+  const farMatch = evaluateCaptainProximity(desoukCaptain, hamoulOrder, 15);
+  assert.equal(farMatch.sameCenter, false);
+  assert.equal(farMatch.eligible, false);
+  assert.ok(farMatch.distanceKm > 30);
+
+  // Cross-center border proximity respects Admin radius (5 vs 15 km):
+  // KFS City center (31.1107, 30.9388) to Al-Riyad center (31.2335, 30.9468) is ~13.7 km
+  const riyadhOrder = {
+    ...hamoulOrder,
+    id: 'REQ-R1',
+    pickupCenterId: 'riyadh',
+    pickupDistrict: 'الرياض',
+    pickupZoneId: 'riyadh_city',
+    pickupLat: 31.2335,
+    pickupLng: 30.9468,
+  };
+  const kfsCaptain = {
+    ...hamoulCaptain,
+    id: 'drv-kfs',
+    centerName: 'مدينة كفر الشيخ (العاصمة)',
+    current_zone_id: 'kfs_city_center',
+    currentZoneName: 'كفر الشيخ (وسط المدينة)',
+    currentLat: 31.1107,
+    currentLng: 30.9388,
+  };
+
+  assert.equal(evaluateCaptainProximity(kfsCaptain, riyadhOrder, 10).eligible, false);
+  assert.equal(evaluateCaptainProximity(kfsCaptain, riyadhOrder, 15).eligible, true);
+});

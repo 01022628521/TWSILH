@@ -1,0 +1,2605 @@
+import { KFS_CENTERS, getCenterById } from './kfsLocations';
+import { VehicleType } from '../types';
+
+export interface KfsPlaceSuggestion {
+  id: string;
+  name: string;
+  subtitle: string;
+  centerId: string;
+  centerName: string;
+  category:
+    | 'city'
+    | 'landmark'
+    | 'station'
+    | 'village'
+    | 'university'
+    | 'hospital'
+    | 'osm'
+    | 'photon'
+    | 'pin'
+    | 'custom';
+  lat: number;
+  lng: number;
+  keywords: string[];
+  source: 'local' | 'nominatim' | 'photon' | 'pin' | 'custom';
+  isCustomAddress?: boolean;
+}
+
+// Strict Kafr El-Sheikh Governorate bounding box for Nominatim & Photon filtering
+// viewbox: left(lonMin),top(latMax),right(lonMax),bottom(latMin)
+export const KFS_BOUNDS = {
+  latMin: 30.95,
+  latMax: 31.65,
+  lngMin: 30.3,
+  lngMax: 31.4,
+};
+
+export const KFS_DEFAULT_CENTER: [number, number] = [31.1107, 30.9388];
+
+export const KFS_PLACES_DATASET: KfsPlaceSuggestion[] = [
+  // === مدينة ومركز كفر الشيخ ===
+  {
+    id: 'kfs_city_center',
+    name: 'كفر الشيخ (وسط المدينة)',
+    subtitle: 'مدينة كفر الشيخ · قلب العاصمة',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'city',
+    lat: 31.1107,
+    lng: 30.9388,
+    keywords: ['كفر الشيخ', 'وسط البلد', 'المحافظة'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_uni',
+    name: 'جامعة كفر الشيخ',
+    subtitle: 'مدينة كفر الشيخ · البوابة الرئيسية والمستشفى الجامعي',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'university',
+    lat: 31.0942,
+    lng: 30.9469,
+    keywords: ['جامعه كفر الشيخ', 'الجامعه', 'كليه', 'المستشفى الجامعي', 'طريق سخا'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_station_main',
+    name: 'موقف كفر الشيخ العمومي',
+    subtitle: 'مدينة كفر الشيخ · مجمع المواقف الرئيسي',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'station',
+    lat: 31.1088,
+    lng: 30.9502,
+    keywords: ['مجمع المواقف', 'موقف العمومي', 'موقف المحافظه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_general_hosp',
+    name: 'المستشفى العام بكفر الشيخ',
+    subtitle: 'مدينة كفر الشيخ · مستشفى كفر الشيخ العام',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'hospital',
+    lat: 31.1135,
+    lng: 30.9372,
+    keywords: ['مستشفى كفر الشيخ العام', 'المستشفي العام', 'طوارئ'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_train_station',
+    name: 'محطة قطار كفر الشيخ',
+    subtitle: 'مدينة كفر الشيخ · ميدان المحطة',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'station',
+    lat: 31.1146,
+    lng: 30.9412,
+    keywords: ['السكة الحديد', 'محطه القطار', 'القطر'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_nabawy',
+    name: 'شارع النبوي المهندس',
+    subtitle: 'مدينة كفر الشيخ · حي شرق',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'landmark',
+    lat: 31.1165,
+    lng: 30.9445,
+    keywords: ['النبوى المهندس', 'مديرية الامن', 'شارع الخليفة المأمون'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_47_square',
+    name: 'ميدان الـ 47',
+    subtitle: 'مدينة كفر الشيخ · ميدان الشهيد عبد المنعم رياض',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'landmark',
+    lat: 31.1112,
+    lng: 30.9355,
+    keywords: ['ال47', 'ميدان 47', 'ميدان النصر'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_sakha',
+    name: 'حي سخا',
+    subtitle: 'مدينة كفر الشيخ · منطقة سخا والبحوث',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'landmark',
+    lat: 31.0885,
+    lng: 30.9435,
+    keywords: ['سخا', 'بحوث سخا', 'كوبري سخا'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_taqseem4',
+    name: 'تقسيم 4',
+    subtitle: 'مدينة كفر الشيخ · حي غرب',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'landmark',
+    lat: 31.1191,
+    lng: 30.9324,
+    keywords: ['تقسيم ٤', 'تقسيم 4', 'حي غرب'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_taqseem2',
+    name: 'تقسيم 2 وتقسيم المحافظة',
+    subtitle: 'مدينة كفر الشيخ · ديوان عام المحافظة',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'landmark',
+    lat: 31.1172,
+    lng: 30.9285,
+    keywords: ['تقسيم ٢', 'تقسيم 2', 'ديوان المحافظة', 'مديرية التربيه والتعليم'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_stadium',
+    name: 'الاستاد الرياضي بكفر الشيخ',
+    subtitle: 'مدينة كفر الشيخ · طريق الاستاد',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'landmark',
+    lat: 31.1194,
+    lng: 30.9312,
+    keywords: ['استاد كفر الشيخ', 'نادي كفر الشيخ', 'الصالة المغطاة'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_qantara',
+    name: 'القنطرة البيضاء',
+    subtitle: 'مدينة كفر الشيخ · حي القنطرة',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'village',
+    lat: 31.124,
+    lng: 30.921,
+    keywords: ['القنطره', 'القنطرة البيضا'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_meet_alwan',
+    name: 'ميت علوان',
+    subtitle: 'مدينة كفر الشيخ · شرق المدينة',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'village',
+    lat: 31.1142,
+    lng: 30.9554,
+    keywords: ['ميت علوان', 'منطقة ميت علوان'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_sawalha',
+    name: 'منطقة الصوالحة',
+    subtitle: 'مدينة كفر الشيخ · حي الصوالحة',
+    centerId: 'kfs_city',
+    centerName: 'مدينة كفر الشيخ',
+    category: 'landmark',
+    lat: 31.1052,
+    lng: 30.9281,
+    keywords: ['الصوالحه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_arimoun',
+    name: 'قرية أريمون',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'مركز كفر الشيخ',
+    category: 'village',
+    lat: 31.138,
+    lng: 30.902,
+    keywords: ['اريمون', 'قريه اريمون'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_mahalet_mousa',
+    name: 'قرية محلة موسى',
+    subtitle: 'مركز كفر الشيخ · طريق الرياض',
+    centerId: 'kfs_city',
+    centerName: 'مركز كفر الشيخ',
+    category: 'village',
+    lat: 31.1582,
+    lng: 30.9321,
+    keywords: ['محله موسي', 'محلة موسي'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_hamrawy',
+    name: 'قرية الحمراوي',
+    subtitle: 'مركز كفر الشيخ · طريق المحلة',
+    centerId: 'kfs_city',
+    centerName: 'مركز كفر الشيخ',
+    category: 'village',
+    lat: 31.064,
+    lng: 30.961,
+    keywords: ['الحمراوى'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_sahayt',
+    name: 'قرية السحايت',
+    subtitle: 'مركز كفر الشيخ · طريق سيدي غازي',
+    centerId: 'kfs_city',
+    centerName: 'مركز كفر الشيخ',
+    category: 'village',
+    lat: 31.1292,
+    lng: 30.9881,
+    keywords: ['السحايت', 'قريه السحايت'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_qaraga',
+    name: 'قرية قراجة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'مركز كفر الشيخ',
+    category: 'village',
+    lat: 31.0841,
+    lng: 30.9682,
+    keywords: ['قراجه', 'قريه قراجه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_mahalet_qasab',
+    name: 'قرية محلة القصب',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'مركز كفر الشيخ',
+    category: 'village',
+    lat: 31.1065,
+    lng: 30.8892,
+    keywords: ['محله القصب'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_doqolat',
+    name: 'قرية دقلت',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'مركز كفر الشيخ',
+    category: 'village',
+    lat: 31.1485,
+    lng: 30.9712,
+    keywords: ['دقلت'],
+    source: 'local',
+  },
+
+  // === دسوق ===
+  {
+    id: 'desouk_ibrahim',
+    name: 'دسوق — ميدان سيدي إبراهيم الدسوقي',
+    subtitle: 'مدينة دسوق · المسجد الإبراهيمي',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'city',
+    lat: 31.131,
+    lng: 30.646,
+    keywords: ['دسوق', 'مسجد ابراهيم الدسوقي', 'الدسوقى'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_station',
+    name: 'موقف دسوق العمومي ومحطة القطار',
+    subtitle: 'مركز دسوق · المحطة والموقف',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'station',
+    lat: 31.136,
+    lng: 30.652,
+    keywords: ['موقف دسوق', 'محطة قطار دسوق'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_hosp',
+    name: 'مستشفى دسوق العام',
+    subtitle: 'مدينة دسوق · شارع المستشفى',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'hospital',
+    lat: 31.1338,
+    lng: 30.6502,
+    keywords: ['مستشفي دسوق'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_shabas',
+    name: 'قرية شباس الشهداء',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.158,
+    lng: 30.728,
+    keywords: ['شباس الشهداء'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_mahalet_diyay',
+    name: 'قرية محلة دياي',
+    subtitle: 'مركز دسوق · طريق النيل',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.1882,
+    lng: 30.7285,
+    keywords: ['محله دياي', 'محلة دياى'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_shaba',
+    name: 'قرية شابة',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.1065,
+    lng: 30.7082,
+    keywords: ['شابه', 'قريه شابه'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_sanhour',
+    name: 'قرية سنهور المدينة',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.168,
+    lng: 30.692,
+    keywords: ['سنهور المدينه'],
+    source: 'local',
+  },
+
+  // === الحامول ===
+  {
+    id: 'hamoul_city',
+    name: 'الحامول (وسط المدينة)',
+    subtitle: 'مركز الحامول · شارع العاشر من رمضان',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'city',
+    lat: 31.3094,
+    lng: 31.1478,
+    keywords: ['الحامول', 'العاشر من رمضان', 'مجلس مدينة الحامول'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_station',
+    name: 'موقف الحامول العمومي',
+    subtitle: 'مركز الحامول · الموقف الرئيسي',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'station',
+    lat: 31.3065,
+    lng: 31.145,
+    keywords: ['موقف الحامول'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_sugar',
+    name: 'مصنع سكر الحامول (الدلتا للسكر)',
+    subtitle: 'مركز الحامول · طريق بلطيم',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'landmark',
+    lat: 31.3315,
+    lng: 31.158,
+    keywords: ['شركة الدلتا للسكر', 'مصنع السكر'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_hosp',
+    name: 'مستشفى الحامول المركزي',
+    subtitle: 'مركز الحامول · حي المستشفى',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'hospital',
+    lat: 31.312,
+    lng: 31.151,
+    keywords: ['مستشفي الحامول'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_kafr_sharqi',
+    name: 'قرية الكفر الشرقي',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.269,
+    lng: 31.132,
+    keywords: ['الكفر الشرقى', 'الحامول'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_arab',
+    name: 'حامول العرب',
+    subtitle: 'مركز الحامول · قرية حامول العرب',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.2985,
+    lng: 31.138,
+    keywords: ['الحامول - حامول العرب', 'الحامول حامول العرب', 'قرية حامول العرب'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_zaafaran',
+    name: 'قرية الزعفران',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.3445,
+    lng: 31.119,
+    keywords: ['الزعفران', 'الحامول الزعفران'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_tira',
+    name: 'قرية تيرة',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.242,
+    lng: 31.175,
+    keywords: ['تيرة', 'تيره', 'الحامول تيرة'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_manawfa',
+    name: 'قرية المناوفة',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.318,
+    lng: 31.132,
+    keywords: ['المناوفة', 'المناوفه', 'الحامول المناوفة'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_banain',
+    name: 'قرية البنائين',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.294,
+    lng: 31.164,
+    keywords: ['البنائين', 'البناين', 'الحامول البنائين'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_kom_hagar',
+    name: 'قرية كوم الحجر',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.281,
+    lng: 31.178,
+    keywords: ['كوم الحجر', 'الحامول كوم الحجر'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_abadia',
+    name: 'قرية الأبعادية',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.351,
+    lng: 31.148,
+    keywords: ['الابعاديه', 'الأبعادية', 'الحامول الابعادية'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_sahayt',
+    name: 'السحايت (الحامول)',
+    subtitle: 'مركز الحامول · قرية السحايت',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.321,
+    lng: 31.176,
+    keywords: ['السحايت الحامول', 'عزبة السحايت', 'الحامول السحايت'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_taftish',
+    name: 'قرية التفتيش (الحامول)',
+    subtitle: 'مركز الحامول · التفتيش',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.339,
+    lng: 31.162,
+    keywords: ['التفتيش', 'تفتيش الحامول', 'الحامول التفتيش'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_abu_sekeen',
+    name: 'قرية أبو سكين',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.376,
+    lng: 31.134,
+    keywords: ['ابو سكين', 'أبو سكين', 'الحامول ابو سكين'],
+    source: 'local',
+  },
+  {
+    id: 'hamoul_khashaa',
+    name: 'قرية الخاشعة',
+    subtitle: 'مركز الحامول',
+    centerId: 'hamoul',
+    centerName: 'الحامول',
+    category: 'village',
+    lat: 31.425,
+    lng: 31.149,
+    keywords: ['الخاشعة', 'الخاشعه', 'الحامول الخاشعة'],
+    source: 'local',
+  },
+
+  // === بلطيم والبرلس ===
+  {
+    id: 'baltim_city',
+    name: 'مدينة بلطيم (السوق الرئيسي)',
+    subtitle: 'مركز البرلس · بلطيم',
+    centerId: 'baltim',
+    centerName: 'بلطيم',
+    category: 'city',
+    lat: 31.5514,
+    lng: 31.0914,
+    keywords: ['بلطيم', 'سوق بلطيم', 'البرلس'],
+    source: 'local',
+  },
+  {
+    id: 'baltim_resort',
+    name: 'مصيف بلطيم (النرجس والأمل والفنار)',
+    subtitle: 'مركز البرلس · كورنيش مصيف بلطيم',
+    centerId: 'baltim',
+    centerName: 'بلطيم',
+    category: 'landmark',
+    lat: 31.592,
+    lng: 31.119,
+    keywords: ['مصيف بلطيم', 'شاطئ النرجس', 'شاطئ الامل', 'ميدان الفنار', 'المصيف'],
+    source: 'local',
+  },
+  {
+    id: 'baltim_station',
+    name: 'موقف بلطيم العمومي',
+    subtitle: 'مركز البرلس · مدخل بلطيم',
+    centerId: 'baltim',
+    centerName: 'بلطيم',
+    category: 'station',
+    lat: 31.547,
+    lng: 31.089,
+    keywords: ['موقف بلطيم'],
+    source: 'local',
+  },
+  {
+    id: 'baltim_hosp',
+    name: 'مستشفى بلطيم التخصصي',
+    subtitle: 'مركز البرلس · بلطيم',
+    centerId: 'baltim',
+    centerName: 'بلطيم',
+    category: 'hospital',
+    lat: 31.554,
+    lng: 31.094,
+    keywords: ['مستشفي بلطيم'],
+    source: 'local',
+  },
+  {
+    id: 'borollos_borg',
+    name: 'برج البرلس',
+    subtitle: 'مركز البرلس · البوغاز والكورنيش',
+    centerId: 'baltim',
+    centerName: 'البرلس',
+    category: 'city',
+    lat: 31.578,
+    lng: 30.985,
+    keywords: ['البرلس', 'بوغاز البرلس', 'ميناء البرلس'],
+    source: 'local',
+  },
+
+  // === بيلا ===
+  {
+    id: 'biela_city',
+    name: 'بيلا (ميدان التحرير وموقف بيلا)',
+    subtitle: 'مركز بيلا · وسط المدينة ومحطة القطار',
+    centerId: 'biela',
+    centerName: 'بيلا',
+    category: 'city',
+    lat: 31.1753,
+    lng: 31.2194,
+    keywords: ['بيلا', 'موقف بيلا', 'شارع الجمهورية', 'مستشفى بيلا'],
+    source: 'local',
+  },
+  {
+    id: 'biela_abshan',
+    name: 'قرية أبشان',
+    subtitle: 'مركز بيلا · طريق كفر الشيخ بيلا',
+    centerId: 'biela',
+    centerName: 'بيلا',
+    category: 'village',
+    lat: 31.148,
+    lng: 31.116,
+    keywords: ['ابشان', 'إبشان', 'أبشان'],
+    source: 'local',
+  },
+  {
+    id: 'biela_kom_tawil',
+    name: 'قرية الكوم الطويل',
+    subtitle: 'مركز بيلا',
+    centerId: 'biela',
+    centerName: 'بيلا',
+    category: 'village',
+    lat: 31.161,
+    lng: 31.158,
+    keywords: ['الكوم الطويل', 'قريه الكوم الطويل'],
+    source: 'local',
+  },
+
+  // === سيدي سالم ===
+  {
+    id: 'sidi_salem_city',
+    name: 'سيدي سالم (الموقف وشارع 23 يوليو)',
+    subtitle: 'مركز سيدي سالم · وسط المدينة',
+    centerId: 'sidi_salem',
+    centerName: 'سيدي سالم',
+    category: 'city',
+    lat: 31.2697,
+    lng: 30.785,
+    keywords: ['سيدى سالم', 'موقف سيدي سالم', 'ميدان مجلس المدينة'],
+    source: 'local',
+  },
+  {
+    id: 'sidi_salem_hosp',
+    name: 'مستشفى سيدي سالم المركزي',
+    subtitle: 'مركز سيدي سالم',
+    centerId: 'sidi_salem',
+    centerName: 'سيدي سالم',
+    category: 'hospital',
+    lat: 31.272,
+    lng: 30.788,
+    keywords: ['مستشفي سيدي سالم'],
+    source: 'local',
+  },
+  {
+    id: 'sidi_salem_haddadi',
+    name: 'قرية الحدادي وتيدة',
+    subtitle: 'مركز سيدي سالم',
+    centerId: 'sidi_salem',
+    centerName: 'سيدي سالم',
+    category: 'village',
+    lat: 31.326,
+    lng: 30.822,
+    keywords: ['الحدادى', 'تيده'],
+    source: 'local',
+  },
+
+  // === قلين ===
+  {
+    id: 'qellin_city',
+    name: 'قلين (المحطة وموقف قلين)',
+    subtitle: 'مركز قلين · محطة القطار وشارع جمال عبد الناصر',
+    centerId: 'qellin',
+    centerName: 'قلين',
+    category: 'city',
+    lat: 31.0469,
+    lng: 30.8556,
+    keywords: ['قلين', 'قلين المحطة', 'موقف قلين', 'مستشفى قلين'],
+    source: 'local',
+  },
+  {
+    id: 'qellin_kafr_marazqa',
+    name: 'قرية كفر المرازقة',
+    subtitle: 'مركز قلين',
+    centerId: 'qellin',
+    centerName: 'قلين',
+    category: 'village',
+    lat: 31.092,
+    lng: 30.862,
+    keywords: ['كفر المرازقه', 'قريه كفر المرازقه'],
+    source: 'local',
+  },
+  {
+    id: 'qellin_shabas_omeir',
+    name: 'قرية شباس عمير',
+    subtitle: 'مركز قلين',
+    centerId: 'qellin',
+    centerName: 'قلين',
+    category: 'village',
+    lat: 31.084,
+    lng: 30.812,
+    keywords: ['شباس عمير'],
+    source: 'local',
+  },
+
+  // === فوه ===
+  {
+    id: 'fouah_city',
+    name: 'فوه (ميدان الكورنيش والموقف)',
+    subtitle: 'مركز فوه · كورنيش النيل',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'city',
+    lat: 31.2028,
+    lng: 30.5494,
+    keywords: ['فوه', 'فوة', 'موقف فوه', 'كوبري فوه'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_hosp',
+    name: 'مستشفى فوه المركزي',
+    subtitle: 'مركز فوه · شارع الفتح',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'hospital',
+    lat: 31.205,
+    lng: 30.553,
+    keywords: ['مستشفي فوه', 'فوة'],
+    source: 'local',
+  },
+
+  // === مطوبس ===
+  {
+    id: 'metobas_city',
+    name: 'مطوبس (موقف مطوبس العمومي)',
+    subtitle: 'مركز مطوبس · وسط المدينة',
+    centerId: 'metobas',
+    centerName: 'مطوبس',
+    category: 'city',
+    lat: 31.2917,
+    lng: 30.5206,
+    keywords: ['مطوبس', 'كوبري مطوبس', 'شارع بورسعيد'],
+    source: 'local',
+  },
+  {
+    id: 'metobas_birimbal',
+    name: 'قرية برمبال',
+    subtitle: 'مركز مطوبس',
+    centerId: 'metobas',
+    centerName: 'مطوبس',
+    category: 'village',
+    lat: 31.3264,
+    lng: 30.5312,
+    keywords: ['برمبال', 'قريه برمبال'],
+    source: 'local',
+  },
+  {
+    id: 'metobas_meniet_morshed',
+    name: 'قرية منية المرشد',
+    subtitle: 'مركز مطوبس',
+    centerId: 'metobas',
+    centerName: 'مطوبس',
+    category: 'village',
+    lat: 31.3622,
+    lng: 30.5021,
+    keywords: ['منيه المرشد', 'منية المرشد'],
+    source: 'local',
+  },
+  {
+    id: 'metobas_borg_mighezel',
+    name: 'برج مغيزل والجزيرة الخضراء',
+    subtitle: 'مركز مطوبس · الساحل الشمالي',
+    centerId: 'metobas',
+    centerName: 'مطوبس',
+    category: 'village',
+    lat: 31.438,
+    lng: 30.402,
+    keywords: ['برج مغيزل', 'الجزيره الخضراء'],
+    source: 'local',
+  },
+
+  // === الرياض ===
+  {
+    id: 'riyadh_city',
+    name: 'الرياض (موقف الرياض ومجلس المدينة)',
+    subtitle: 'مركز الرياض · طريق كفر الشيخ',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'city',
+    lat: 31.2367,
+    lng: 30.9469,
+    keywords: ['الرياض', 'مستشفى الرياض'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_hafeer',
+    name: 'قرية الحفير والأمل',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.345,
+    lng: 30.985,
+    keywords: ['الحفير', 'الأمل', 'الرياض'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_raseef',
+    name: 'قرية الرصيف',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.298,
+    lng: 30.935,
+    keywords: ['الرصيف', 'الرياض'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_abasha',
+    name: 'قرية العباسية',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.262,
+    lng: 30.988,
+    keywords: ['العباسيه', 'الرياض'],
+    source: 'local',
+  },
+  {
+    id: 'sidi_salem_qasaby',
+    name: 'قرية القصابي',
+    subtitle: 'مركز سيدي سالم',
+    centerId: 'sidi_salem',
+    centerName: 'سيدي سالم',
+    category: 'village',
+    lat: 31.318,
+    lng: 30.728,
+    keywords: ['القصابي', 'القصابى'],
+    source: 'local',
+  },
+  {
+    id: 'sidi_salem_warq',
+    name: 'قرية الورق ومنشأة عباس',
+    subtitle: 'مركز سيدي سالم',
+    centerId: 'sidi_salem',
+    centerName: 'سيدي سالم',
+    category: 'village',
+    lat: 31.215,
+    lng: 30.778,
+    keywords: ['الورق', 'منشأة عباس'],
+    source: 'local',
+  },
+  {
+    id: 'sidi_salem_abu_ghoneima',
+    name: 'قرية أبو غنيمة',
+    subtitle: 'مركز سيدي سالم',
+    centerId: 'sidi_salem',
+    centerName: 'سيدي سالم',
+    category: 'village',
+    lat: 31.345,
+    lng: 30.695,
+    keywords: ['ابو غنيمه', 'أبو غنيمة'],
+    source: 'local',
+  },
+  {
+    id: 'qellin_mit_deba',
+    name: 'قرية ميت الديبة',
+    subtitle: 'مركز قلين',
+    centerId: 'qellin',
+    centerName: 'قلين',
+    category: 'village',
+    lat: 31.095,
+    lng: 30.805,
+    keywords: ['ميت الديبة', 'قلين'],
+    source: 'local',
+  },
+  {
+    id: 'qellin_nashart',
+    name: 'قرية نشرت',
+    subtitle: 'مركز قلين',
+    centerId: 'qellin',
+    centerName: 'قلين',
+    category: 'village',
+    lat: 31.062,
+    lng: 30.785,
+    keywords: ['نشرت', 'قلين'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_sindion',
+    name: 'قرية سنديون',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.188,
+    lng: 30.585,
+    keywords: ['سنديون', 'فوه'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_qabrit',
+    name: 'قرية قبريط',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.228,
+    lng: 30.578,
+    keywords: ['قبريط', 'فوه'],
+    source: 'local',
+  },
+  {
+    id: 'metobas_ibyana',
+    name: 'قرية إبيانة',
+    subtitle: 'مركز مطوبس',
+    centerId: 'metobas',
+    centerName: 'مطوبس',
+    category: 'village',
+    lat: 31.348,
+    lng: 30.578,
+    keywords: ['ابيانة', 'إبيانة', 'مطوبس'],
+    source: 'local',
+  },
+  {
+    id: 'biela_hazeq',
+    name: 'قرية الحازق',
+    subtitle: 'مركز بيلا',
+    centerId: 'biela',
+    centerName: 'بيلا',
+    category: 'village',
+    lat: 31.125,
+    lng: 31.175,
+    keywords: ['الحازق', 'بيلا'],
+    source: 'local',
+  },
+  {
+    id: 'baltim_al_raba',
+    name: 'قرية الربع والشهابية',
+    subtitle: 'مركز بلطيم والبرلس',
+    centerId: 'baltim',
+    centerName: 'بلطيم',
+    category: 'village',
+    lat: 31.515,
+    lng: 31.125,
+    keywords: ['الربع', 'الشهابية', 'بلطيم'],
+    source: 'local',
+  },
+
+  // === سيدي غازي ومسير وقرى مركز كفر الشيخ ===
+  {
+    id: 'sidi_ghazi_city',
+    name: 'سيدي غازي (المسجد والسوق العمومي)',
+    subtitle: 'مدينة سيدي غازي · طريق كفر الشيخ المحلة',
+    centerId: 'sidi_ghazi',
+    centerName: 'سيدي غازي',
+    category: 'city',
+    lat: 31.1897,
+    lng: 31.0725,
+    keywords: ['سيدى غازى', 'موقف سيدي غازي', 'مسجد سيدي غازي'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_miseer',
+    name: 'مسير',
+    subtitle: 'مركز كفر الشيخ · مدينة مسير',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'city',
+    lat: 31.0625,
+    lng: 30.9965,
+    keywords: ['مسير', 'مدينه مسير'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_kafr_hamrawy',
+    name: 'قرية كفر الحمراوي',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.057,
+    lng: 30.952,
+    keywords: ['كفر الحمراوى', 'الحمراوي'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_sandala',
+    name: 'قرية صندلا',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.041,
+    lng: 30.918,
+    keywords: ['صندلا'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_defriya',
+    name: 'قرية دفرية',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.095,
+    lng: 30.905,
+    keywords: ['دفريه', 'دفرية'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_kafr_defriya',
+    name: 'قرية كفر دفرية',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.099,
+    lng: 30.912,
+    keywords: ['كفر دفريه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_shannu',
+    name: 'قرية شنو',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.052,
+    lng: 31.012,
+    keywords: ['شنو'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_qarda',
+    name: 'قرية القرضا',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.069,
+    lng: 30.922,
+    keywords: ['القرضا', 'قرضا'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_kafr_abu_tabl',
+    name: 'قرية كفر أبو طبل',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.119,
+    lng: 30.972,
+    keywords: ['كفر ابو طبل', 'أبو طبل'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_ruwayna',
+    name: 'قرية روينة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.142,
+    lng: 30.935,
+    keywords: ['روينه', 'روينة'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_khadimia',
+    name: 'قرية الخادمية',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.146,
+    lng: 30.955,
+    keywords: ['الخادميه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_abu_tamada',
+    name: 'قرية أبو تمادة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.168,
+    lng: 30.978,
+    keywords: ['ابو تماده', 'أبو تمادة'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_manshaat_safa',
+    name: 'قرية منشأة الصفا',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.078,
+    lng: 30.991,
+    keywords: ['منشاه الصفا', 'منشأة الصفا'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_marabeen',
+    name: 'قرية المرابعين',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.161,
+    lng: 31.028,
+    keywords: ['المرابعين'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_kafr_marabeen',
+    name: 'قرية كفر المرابعين',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.156,
+    lng: 31.036,
+    keywords: ['كفر المرابعين'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_nasra',
+    name: 'قرية نصرة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.124,
+    lng: 30.875,
+    keywords: ['نصره', 'نصرة'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_khodeiry',
+    name: 'قرية الخضيري',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.134,
+    lng: 30.884,
+    keywords: ['الخضيرى', 'الخضيري'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_ishaka',
+    name: 'قرية إسحاقة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.076,
+    lng: 30.892,
+    keywords: ['اسحاقه', 'إسحاقة'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_qaraha',
+    name: 'قرية قراحة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.084,
+    lng: 30.968,
+    keywords: ['قراحه', 'قراجة'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_shamarqa',
+    name: 'قرية الشمارقة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.128,
+    lng: 30.996,
+    keywords: ['الشمارقه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_batita',
+    name: 'قرية بطيطة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.149,
+    lng: 31.015,
+    keywords: ['بطيطه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_doqmeira',
+    name: 'قرية دقميرة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.174,
+    lng: 31.045,
+    keywords: ['دقميره'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_halafi',
+    name: 'قرية الحلاقي',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.163,
+    lng: 30.998,
+    keywords: ['الحلاقى', 'الحلافي'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_matboul',
+    name: 'قرية متبول',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.044,
+    lng: 30.968,
+    keywords: ['متبول'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_kafr_matboul',
+    name: 'قرية كفر متبول',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.038,
+    lng: 30.975,
+    keywords: ['كفر متبول'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_taifa',
+    name: 'قرية الطايفة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.178,
+    lng: 31.012,
+    keywords: ['الطايفه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_kafr_taifa',
+    name: 'قرية كفر الطايفة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.183,
+    lng: 31.019,
+    keywords: ['كفر الطايفه'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_minyat_miseer',
+    name: 'قرية منية مسير',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.055,
+    lng: 31.004,
+    keywords: ['منيه مسير'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_kafr_manshy_bahary',
+    name: 'قرية كفر المنشى البحري',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.196,
+    lng: 31.038,
+    keywords: ['كفر المنشي البحري', 'كفر المنشى البحرى'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_heleis',
+    name: 'قرية حليس',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.132,
+    lng: 31.022,
+    keywords: ['حليس'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_bakhaneis',
+    name: 'قرية البخانيس',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.143,
+    lng: 31.031,
+    keywords: ['البخانيس'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_hamraa',
+    name: 'قرية الحمراء',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.169,
+    lng: 31.061,
+    keywords: ['الحمرا', 'الحمراء'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_zorfa_shenawy',
+    name: 'قرية زرفة الشناوي',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.181,
+    lng: 31.055,
+    keywords: ['زرفه الشناوى', 'زرفة الشناوي'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_shawadfy_laqany',
+    name: 'قرية الشوادفي اللقاني',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.185,
+    lng: 31.064,
+    keywords: ['الشوادفى اللقانى', 'الشوادفي اللقاني'],
+    source: 'local',
+  },
+  {
+    id: 'kfs_abadia_rawda',
+    name: 'قرية أبعادية الروضة',
+    subtitle: 'مركز كفر الشيخ',
+    centerId: 'kfs_city',
+    centerName: 'كفر الشيخ',
+    category: 'village',
+    lat: 31.152,
+    lng: 30.896,
+    keywords: ['ابعاديه الروضه', 'أبعادية الروضة'],
+    source: 'local',
+  },
+
+  // === قرى إضافية في دسوق ===
+  {
+    id: 'desouk_mahalet_abu_ali',
+    name: 'قرية محلة أبو علي',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.115,
+    lng: 30.635,
+    keywords: ['محله ابو على', 'محلة أبو علي'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_gamagmoun',
+    name: 'قرية جماجمون',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.148,
+    lng: 30.688,
+    keywords: ['جماجمون'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_keniset_saradosy',
+    name: 'قرية كنيسة السرادوسي',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.153,
+    lng: 30.674,
+    keywords: ['كنيسه السرادوسى', 'كنيسة السرادوسي'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_abiouka',
+    name: 'قرية أبيوقا',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.096,
+    lng: 30.668,
+    keywords: ['ابيوقا'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_safia',
+    name: 'قرية الصافية',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.144,
+    lng: 30.712,
+    keywords: ['الصافيه'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_agouzein',
+    name: 'قرية العجوزين',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.164,
+    lng: 30.752,
+    keywords: ['العجوزين'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_shoun',
+    name: 'قرية الشون',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.124,
+    lng: 30.692,
+    keywords: ['الشون'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_shabas_melh',
+    name: 'قرية شباس الملح',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.085,
+    lng: 30.728,
+    keywords: ['شباس الملح'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_mahalet_malek',
+    name: 'قرية محلة مالك',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.098,
+    lng: 30.628,
+    keywords: ['محله مالك'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_demro_sulaiman',
+    name: 'قرية دمرو سليمان',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.184,
+    lng: 30.678,
+    keywords: ['دمرو سليمان'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_damanaka',
+    name: 'قرية دمنكة',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.174,
+    lng: 30.648,
+    keywords: ['دمنكه'],
+    source: 'local',
+  },
+  {
+    id: 'desouk_ibtu',
+    name: 'قرية إبطو',
+    subtitle: 'مركز دسوق',
+    centerId: 'desouk',
+    centerName: 'دسوق',
+    category: 'village',
+    lat: 31.188,
+    lng: 30.635,
+    keywords: ['ابطو', 'إبطو'],
+    source: 'local',
+  },
+
+  // === بلطيم والبرلس ===
+  {
+    id: 'baltim_lake_burullus',
+    name: 'بحيرة البرلس',
+    subtitle: 'مركز بلطيم والبرلس',
+    centerId: 'baltim',
+    centerName: 'بلطيم',
+    category: 'landmark',
+    lat: 31.485,
+    lng: 30.875,
+    keywords: ['بحيره البرلس'],
+    source: 'local',
+  },
+  {
+    id: 'baltim_protectorate',
+    name: 'محمية البرلس',
+    subtitle: 'مركز بلطيم والبرلس',
+    centerId: 'baltim',
+    centerName: 'بلطيم',
+    category: 'landmark',
+    lat: 31.525,
+    lng: 30.945,
+    keywords: ['محميه البرلس'],
+    source: 'local',
+  },
+
+  // === قرى إضافية في بيلا ===
+  {
+    id: 'biela_alamia',
+    name: 'قرية العلامية',
+    subtitle: 'مركز بيلا',
+    centerId: 'biela',
+    centerName: 'بيلا',
+    category: 'village',
+    lat: 31.192,
+    lng: 31.185,
+    keywords: ['العلاميه'],
+    source: 'local',
+  },
+  {
+    id: 'biela_kom_hagna',
+    name: 'قرية كوم الحجنة',
+    subtitle: 'مركز بيلا',
+    centerId: 'biela',
+    centerName: 'بيلا',
+    category: 'village',
+    lat: 31.148,
+    lng: 31.235,
+    keywords: ['كوم الحجنه'],
+    source: 'local',
+  },
+  {
+    id: 'biela_kafr_garayda',
+    name: 'قرية كفر الجرايدة',
+    subtitle: 'مركز بيلا',
+    centerId: 'biela',
+    centerName: 'بيلا',
+    category: 'village',
+    lat: 31.112,
+    lng: 31.212,
+    keywords: ['كفر الجرايده'],
+    source: 'local',
+  },
+  {
+    id: 'biela_kafr_agamy',
+    name: 'قرية كفر العجمي',
+    subtitle: 'مركز بيلا',
+    centerId: 'biela',
+    centerName: 'بيلا',
+    category: 'village',
+    lat: 31.195,
+    lng: 31.242,
+    keywords: ['كفر العجمى', 'كفر العجمي'],
+    source: 'local',
+  },
+
+  // === قرى إضافية في سيدي سالم ===
+  {
+    id: 'sidi_salem_kom',
+    name: 'قرية كوم سيدي سالم',
+    subtitle: 'مركز سيدي سالم',
+    centerId: 'sidi_salem',
+    centerName: 'سيدي سالم',
+    category: 'village',
+    lat: 31.281,
+    lng: 30.798,
+    keywords: ['كوم سيدى سالم', 'كوم سيدي سالم'],
+    source: 'local',
+  },
+  {
+    id: 'sidi_salem_tida',
+    name: 'قرية تيدة',
+    subtitle: 'مركز سيدي سالم',
+    centerId: 'sidi_salem',
+    centerName: 'سيدي سالم',
+    category: 'village',
+    lat: 31.326,
+    lng: 30.822,
+    keywords: ['تيده', 'تيدة'],
+    source: 'local',
+  },
+
+  // === قرى إضافية في قلين ===
+  {
+    id: 'qellin_manshalin',
+    name: 'قرية المنشلين',
+    subtitle: 'مركز قلين',
+    centerId: 'qellin',
+    centerName: 'قلين',
+    category: 'village',
+    lat: 31.028,
+    lng: 30.838,
+    keywords: ['المنشلين'],
+    source: 'local',
+  },
+  {
+    id: 'qellin_tawila_nashart',
+    name: 'قرية طويلة نشرت',
+    subtitle: 'مركز قلين',
+    centerId: 'qellin',
+    centerName: 'قلين',
+    category: 'village',
+    lat: 31.072,
+    lng: 30.795,
+    keywords: ['طويله نشرت'],
+    source: 'local',
+  },
+  {
+    id: 'qellin_bakatoush',
+    name: 'قرية البكاتوش',
+    subtitle: 'مركز قلين',
+    centerId: 'qellin',
+    centerName: 'قلين',
+    category: 'village',
+    lat: 31.044,
+    lng: 30.808,
+    keywords: ['البكاتوش'],
+    source: 'local',
+  },
+
+  // === قرى إضافية في فوه ===
+  {
+    id: 'fouah_minyat_ashraf',
+    name: 'قرية منية الأشراف',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.214,
+    lng: 30.562,
+    keywords: ['منيه الاشراف', 'منشية الأشراف'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_shamshira',
+    name: 'قرية شمشيرة',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.182,
+    lng: 30.538,
+    keywords: ['شمشيره'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_salmia',
+    name: 'قرية السالمية',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.191,
+    lng: 30.564,
+    keywords: ['السالميه'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_futouh',
+    name: 'قرية الفتوح',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.174,
+    lng: 30.555,
+    keywords: ['الفتوح'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_abu_deraz',
+    name: 'قرية أبو دراز',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.221,
+    lng: 30.542,
+    keywords: ['ابو دراز'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_mansha',
+    name: 'قرية المنشة',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.196,
+    lng: 30.571,
+    keywords: ['المنشه'],
+    source: 'local',
+  },
+  {
+    id: 'fouah_orban',
+    name: 'قرية عربان',
+    subtitle: 'مركز فوه',
+    centerId: 'fouah',
+    centerName: 'فوه',
+    category: 'village',
+    lat: 31.208,
+    lng: 30.588,
+    keywords: ['عربان'],
+    source: 'local',
+  },
+
+  // === قرى إضافية في الرياض ===
+  {
+    id: 'riyadh_baqloula',
+    name: 'قرية بقلولة',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.248,
+    lng: 30.922,
+    keywords: ['بقلوله'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_hasfa',
+    name: 'قرية الحصفة',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.274,
+    lng: 30.905,
+    keywords: ['الحصفه'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_abu_mostafa',
+    name: 'قرية أبو مصطفى',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.288,
+    lng: 30.964,
+    keywords: ['ابو مصطفي', 'أبو مصطفى'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_mothallath',
+    name: 'قرية المثلث',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.318,
+    lng: 30.954,
+    keywords: ['المثلث'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_raghama',
+    name: 'قرية الرغامة',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.331,
+    lng: 30.912,
+    keywords: ['الرغامه'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_farag_kobra',
+    name: 'قرية فرج الكبرى',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.309,
+    lng: 30.924,
+    keywords: ['فرج الكبري'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_barya',
+    name: 'قرية البرية',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.258,
+    lng: 30.908,
+    keywords: ['البريه'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_om_sen',
+    name: 'قرية أم سن الكبرى',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.338,
+    lng: 30.946,
+    keywords: ['ام سن الكبري'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_bashayer',
+    name: 'قرية البشائر',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.352,
+    lng: 30.968,
+    keywords: ['البشاير', 'البشائر'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_dabaa',
+    name: 'قرية الضبعة',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.269,
+    lng: 30.971,
+    keywords: ['الضبعه'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_abu_raya',
+    name: 'قرية أبو ريا',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.244,
+    lng: 30.978,
+    keywords: ['ابو ريا'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_manshaat_salama',
+    name: 'قرية منشأة سلامة',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.292,
+    lng: 30.898,
+    keywords: ['منشاه سلامه'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_omdan',
+    name: 'قرية العمدان',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.314,
+    lng: 30.982,
+    keywords: ['العمدان'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_wazaria',
+    name: 'قرية الوزارية',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.281,
+    lng: 31.008,
+    keywords: ['الوزاريه'],
+    source: 'local',
+  },
+  {
+    id: 'riyadh_aqoula',
+    name: 'قرية العاقولة',
+    subtitle: 'مركز الرياض',
+    centerId: 'riyadh',
+    centerName: 'الرياض',
+    category: 'village',
+    lat: 31.326,
+    lng: 31.014,
+    keywords: ['العاقوله'],
+    source: 'local',
+  },
+];
+
+export interface KfsVillageJsonEntry {
+  id: string;
+  name_ar: string;
+  center_id: string;
+  center_ar: string;
+  lat: number;
+  lng: number;
+}
+
+export const KFS_VILLAGES_CATALOG: KfsVillageJsonEntry[] = KFS_PLACES_DATASET.map((p) => ({
+  id: p.id,
+  name_ar: p.name,
+  center_id: p.centerId === 'sidi_ghazi' ? 'kfs_city' : p.centerId,
+  center_ar: p.centerName,
+  lat: p.lat,
+  lng: p.lng,
+}));
+
+export const KFS_CENTER_FILTER_TABS: Array<{ id: string; label: string }> = [
+  { id: 'all', label: 'الكل' },
+  { id: 'kfs_city', label: 'كفر الشيخ' },
+  { id: 'desouk', label: 'دسوق' },
+  { id: 'hamoul', label: 'الحامول' },
+  { id: 'baltim', label: 'بلطيم والبرلس' },
+  { id: 'biela', label: 'بيلا' },
+  { id: 'sidi_salem', label: 'سيدي سالم' },
+  { id: 'qellin', label: 'قلين' },
+  { id: 'fouah', label: 'فوه' },
+  { id: 'metobas', label: 'مطوبس' },
+  { id: 'riyadh', label: 'الرياض' },
+];
+
+/**
+ * Normalizes Arabic text for fuzzy matching (أ/إ/آ -> ا, ة -> ه, ى -> ي, diacritics stripped)
+ */
+export function normalizeArabicText(input: string): string {
+  return input
+    .trim()
+    .toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا')
+    .replace(/ة/g, 'ه')
+    .replace(/ى/g, 'ي')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .replace(/[^\u0621-\u064Aa-z0-9\s]/g, ' ')
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function levenshteinBounded(a: string, b: string): number {
+  if (Math.abs(a.length - b.length) > 2) return 3;
+  const dp: number[] = Array.from({ length: b.length + 1 }, (_, i) => i);
+  for (let i = 1; i <= a.length; i++) {
+    let prev = i - 1;
+    dp[0] = i;
+    for (let j = 1; j <= b.length; j++) {
+      const temp = dp[j];
+      if (a[i - 1] === b[j - 1]) {
+        dp[j] = prev;
+      } else {
+        dp[j] = 1 + Math.min(prev, dp[j], dp[j - 1]);
+      }
+      prev = temp;
+    }
+  }
+  return dp[b.length];
+}
+
+export function searchLocalKfsPlaces(
+  query: string,
+  limit = 8,
+  centerIdFilter?: string
+): KfsPlaceSuggestion[] {
+  const pool =
+    centerIdFilter && centerIdFilter !== 'all'
+      ? KFS_PLACES_DATASET.filter((item) => {
+          const cid = item.centerId === 'sidi_ghazi' ? 'kfs_city' : item.centerId;
+          return cid === centerIdFilter;
+        })
+      : KFS_PLACES_DATASET;
+
+  const normQuery = normalizeArabicText(query);
+  if (!normQuery) {
+    return pool.slice(0, limit);
+  }
+
+  const queryTokens = normQuery.split(' ').filter(Boolean);
+  const scored: { item: KfsPlaceSuggestion; score: number }[] = [];
+
+  for (const item of pool) {
+    const haystack = normalizeArabicText(
+      [item.name, item.subtitle, item.centerName, ...item.keywords].join(' ')
+    );
+    const normName = normalizeArabicText(item.name);
+
+    let score = 0;
+    if (normName === normQuery) {
+      score += 120;
+    } else if (normName.startsWith(normQuery)) {
+      score += 90;
+    } else if (normName.includes(normQuery)) {
+      score += 70;
+    } else if (haystack.includes(normQuery)) {
+      score += 55;
+    } else {
+      const hayWords = haystack.split(' ');
+      let matchedTokens = 0;
+      for (const qt of queryTokens) {
+        if (haystack.includes(qt)) {
+          matchedTokens += 1;
+          score += 22;
+        } else if (qt.length >= 3) {
+          const near = hayWords.some(
+            (hw) => hw.length >= 3 && levenshteinBounded(qt, hw) <= 1
+          );
+          if (near) {
+            matchedTokens += 1;
+            score += 12;
+          }
+        }
+      }
+      if (matchedTokens === 0 || matchedTokens < Math.ceil(queryTokens.length * 0.6)) {
+        score = 0;
+      }
+    }
+
+    if (score > 0) {
+      scored.push({ item, score });
+    }
+  }
+
+  return scored
+    .sort((a, b) => b.score - a.score)
+    .slice(0, limit)
+    .map((s) => s.item);
+}
+
+export function findNearestKfsCenterId(lat: number, lng: number): string {
+  let bestId = KFS_CENTERS[0].id;
+  let bestDist = Infinity;
+  for (const c of KFS_CENTERS) {
+    const dLat = c.lat - lat;
+    const dLng = c.lng - lng;
+    const distSq = dLat * dLat + dLng * dLng;
+    if (distSq < bestDist) {
+      bestDist = distSq;
+      bestId = c.id;
+    }
+  }
+  return bestId;
+}
+
+export function findNearestLocalPlace(
+  lat: number,
+  lng: number
+): { place: KfsPlaceSuggestion; distanceKm: number } {
+  let best = KFS_PLACES_DATASET[0];
+  let bestKm = Infinity;
+  for (const p of KFS_PLACES_DATASET) {
+    const km = haversineKm(lat, lng, p.lat, p.lng);
+    if (km < bestKm) {
+      bestKm = km;
+      best = p;
+    }
+  }
+  return { place: best, distanceKm: bestKm };
+}
+
+export function isWithinKafrElSheikh(lat: number, lng: number): boolean {
+  return (
+    lat >= KFS_BOUNDS.latMin - 0.08 &&
+    lat <= KFS_BOUNDS.latMax + 0.08 &&
+    lng >= KFS_BOUNDS.lngMin - 0.08 &&
+    lng <= KFS_BOUNDS.lngMax + 0.08
+  );
+}
+
+/**
+ * Live Photon API + Local Kafr El Sheikh Dataset search (100% free, zero API keys).
+ * Merges live OpenStreetMap/Photon hits inside Kafr El Sheikh with local villages/landmarks,
+ * falling back seamlessly to the local dataset when offline.
+ */
+export async function searchFreeLiveKfsPlaces(
+  query: string,
+  signal?: AbortSignal,
+  centerIdFilter?: string
+): Promise<KfsPlaceSuggestion[]> {
+  const localHits = searchLocalKfsPlaces(query, 8, centerIdFilter);
+  const trimmed = query.trim();
+  if (trimmed.length < 2) {
+    return localHits;
+  }
+
+  try {
+    const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(
+      `${trimmed} كفر الشيخ`
+    )}&lat=31.1107&lon=30.9388&limit=6&bbox=${KFS_BOUNDS.lngMin},${KFS_BOUNDS.latMin},${KFS_BOUNDS.lngMax},${KFS_BOUNDS.latMax}`;
+    const res = await fetch(url, { signal });
+    if (!res.ok) return localHits;
+    const json = (await res.json()) as {
+      features?: Array<{
+        geometry?: { coordinates?: [number, number] };
+        properties?: {
+          osm_id?: number | string;
+          name?: string;
+          street?: string;
+          city?: string;
+          town?: string;
+          village?: string;
+          county?: string;
+          state?: string;
+        };
+      }>;
+    };
+
+    const photonHits: KfsPlaceSuggestion[] = [];
+    for (const f of json.features || []) {
+      const coords = f.geometry?.coordinates;
+      const props = f.properties;
+      if (!coords || coords.length < 2 || !props) continue;
+      const [lng, lat] = coords;
+      if (!isWithinKafrElSheikh(lat, lng)) continue;
+      const label = [props.name, props.street, props.village || props.town || props.city]
+        .filter((s, idx, arr) => s && !/unnamed/i.test(s) && arr.indexOf(s) === idx)
+        .slice(0, 2)
+        .join(' · ');
+      if (!label) continue;
+
+      const centerId = findNearestKfsCenterId(lat, lng);
+      if (
+        centerIdFilter &&
+        centerIdFilter !== 'all' &&
+        (centerId === 'sidi_ghazi' ? 'kfs_city' : centerId) !== centerIdFilter
+      ) {
+        continue;
+      }
+      const center = getCenterById(centerId);
+      photonHits.push({
+        id: `photon_${props.osm_id || `${lat.toFixed(4)}_${lng.toFixed(4)}`}`,
+        name: label,
+        subtitle: `${center.name} · خريطة حية`,
+        centerId,
+        centerName: center.name,
+        category: 'photon',
+        lat,
+        lng,
+        keywords: [label, center.name],
+        source: 'photon',
+      });
+    }
+
+    const seenNames = new Set(localHits.map((h) => normalizeArabicText(h.name)));
+    const merged = [...localHits];
+    for (const ph of photonHits) {
+      const n = normalizeArabicText(ph.name);
+      if (!seenNames.has(n)) {
+        seenNames.add(n);
+        merged.push(ph);
+      }
+    }
+    return merged.slice(0, 12);
+  } catch {
+    return localHits;
+  }
+}
+
+/**
+ * Live OSM Nominatim Reverse Geocoding (accept-language=ar&zoom=18) with instant local Kafr El-Sheikh fallback.
+ * Never returns raw coordinates or "Unnamed Road".
+ */
+export async function reverseGeocodeKfs(
+  lat: number,
+  lng: number,
+  mode: 'gps' | 'pin' = 'gps'
+): Promise<KfsPlaceSuggestion> {
+  const nearestCenterId = findNearestKfsCenterId(lat, lng);
+  const nearestCenter = getCenterById(nearestCenterId);
+  const { place: nearestLocal, distanceKm } = findNearestLocalPlace(lat, lng);
+
+  const centerShortName = nearestCenter.name.replace(' (العاصمة)', '');
+  const cleanLocalShort = nearestLocal.name.replace(/\s*\(.*?\)\s*/g, '').trim();
+
+  const localCleanName =
+    distanceKm <= 3.5
+      ? cleanLocalShort.includes(centerShortName)
+        ? cleanLocalShort
+        : `${centerShortName} · ${cleanLocalShort}`
+      : `بالقرب من ${cleanLocalShort}`;
+  const localCleanSubtitle = `${nearestCenter.name} · ${
+    mode === 'gps' ? 'موقعك الحالي (GPS)' : 'محدد على الخريطة'
+  }`;
+
+  try {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timer = controller ? setTimeout(() => controller.abort(), 3200) : null;
+    const url = `https://nominatim.openstreetmap.org/reverse?format=jsonv2&accept-language=ar&zoom=18&lat=${encodeURIComponent(
+      lat
+    )}&lon=${encodeURIComponent(lng)}`;
+    const res = await fetch(url, { signal: controller?.signal });
+    if (timer) clearTimeout(timer);
+
+    if (res.ok) {
+      const data = (await res.json()) as {
+        name?: string;
+        address?: {
+          road?: string;
+          neighbourhood?: string;
+          suburb?: string;
+          village?: string;
+          town?: string;
+          city?: string;
+          county?: string;
+        };
+      };
+      const addr = data.address || {};
+      const streetPart =
+        addr.road && !/unnamed/i.test(addr.road) && !/طريق غير مسمى/.test(addr.road)
+          ? addr.road
+          : addr.neighbourhood || addr.suburb || data.name || '';
+      const localityPart = addr.village || addr.town || addr.city || addr.county || '';
+      const cleanParts = [streetPart, localityPart]
+        .map((s) => s.trim())
+        .filter((s, idx, arr) => s.length >= 2 && !/unnamed/i.test(s) && arr.indexOf(s) === idx);
+
+      if (cleanParts.length > 0) {
+        const nomName = cleanParts.join(' · ');
+        return {
+          id: `${mode}_nom_${lat.toFixed(4)}_${lng.toFixed(4)}`,
+          name: nomName,
+          subtitle: `${nearestCenter.name} · ${
+            mode === 'gps' ? 'موقعك الحالي (GPS)' : 'محدد على الخريطة'
+          }`,
+          centerId: nearestLocal.centerId || nearestCenterId,
+          centerName: nearestLocal.centerName || nearestCenter.name,
+          category: mode === 'pin' ? 'pin' : 'osm',
+          lat,
+          lng,
+          keywords: [...cleanParts, centerShortName],
+          source: mode === 'pin' ? 'pin' : 'nominatim',
+        };
+      }
+    }
+  } catch {
+    // Graceful offline / timeout fallback below
+  }
+
+  return {
+    id: `${mode}_${nearestLocal.id}`,
+    name: localCleanName,
+    subtitle: localCleanSubtitle,
+    centerId: nearestLocal.centerId || nearestCenterId,
+    centerName: nearestLocal.centerName || nearestCenter.name,
+    category: mode === 'pin' ? 'pin' : nearestLocal.category,
+    lat,
+    lng,
+    keywords: [cleanLocalShort, centerShortName],
+    source: mode === 'pin' ? 'pin' : 'local',
+  };
+}
+
+/**
+ * Detects if user-entered text explicitly mentions any Kafr El-Sheikh center/city.
+ */
+export function detectMentionedKfsCenter(rawText: string) {
+  const norm = normalizeArabicText(rawText);
+  if (!norm) return null;
+
+  const aliases: Array<{ tokens: string[]; centerId: string }> = [
+    { tokens: ['الحامول', 'حامول'], centerId: 'hamoul' },
+    { tokens: ['دسوق'], centerId: 'desouk' },
+    { tokens: ['بلطيم', 'البرلس'], centerId: 'baltim' },
+    { tokens: ['بيلا'], centerId: 'biela' },
+    { tokens: ['سيدي سالم', 'سيدى سالم'], centerId: 'sidi_salem' },
+    { tokens: ['قلين'], centerId: 'qellin' },
+    { tokens: ['فوه', 'فوة'], centerId: 'fouah' },
+    { tokens: ['مطوبس'], centerId: 'metobas' },
+    { tokens: ['الرياض'], centerId: 'riyadh' },
+    { tokens: ['سيدي غازي', 'سيدى غازى'], centerId: 'sidi_ghazi' },
+    { tokens: ['كفر الشيخ', 'سخا'], centerId: 'kfs_city' },
+  ];
+
+  for (const entry of aliases) {
+    if (entry.tokens.some((t) => norm.includes(normalizeArabicText(t)))) {
+      return getCenterById(entry.centerId);
+    }
+  }
+  return null;
+}
+
+/**
+ * Resolves any arbitrary user-typed location (e.g. "الحامول - حامول العرب" or "شارع الترعة")
+ * into a valid KfsPlaceSuggestion so manual entry is NEVER blocked.
+ */
+export function resolveCustomTypedLocation(
+  rawText: string,
+  options?: {
+    anchor?: { lat: number; lng: number; centerId?: string; centerName?: string } | null;
+    liveResults?: KfsPlaceSuggestion[];
+  }
+): KfsPlaceSuggestion | null {
+  const trimmed = rawText.trim();
+  if (trimmed.length < 2) return null;
+
+  const mentionedCenter = detectMentionedKfsCenter(trimmed);
+
+  // 1. Try local Kafr El Sheikh dataset across full text and dash/comma-separated segments
+  const segments = trimmed
+    .split(/[-–—،,/]+/)
+    .map((s) => s.trim())
+    .filter((s) => s.length >= 2);
+
+  let matchedLocal: KfsPlaceSuggestion | null = null;
+  for (const candidate of [...segments.slice().reverse(), trimmed]) {
+    const hits = searchLocalKfsPlaces(candidate, 5);
+    const scopedHits = mentionedCenter
+      ? hits.filter((h) => h.centerId === mentionedCenter.id)
+      : hits;
+
+    if (scopedHits.length > 0) {
+      const normCand = normalizeArabicText(candidate);
+      const exactish = scopedHits.find((h) => {
+        const normName = normalizeArabicText(h.name);
+        return (
+          normName.includes(normCand) ||
+          normCand.includes(normName) ||
+          h.keywords.some((kw) => normalizeArabicText(kw).includes(normCand))
+        );
+      });
+      if (exactish) {
+        matchedLocal = exactish;
+        break;
+      }
+    }
+  }
+
+  // Prefer live geocoding match if it closely contains the typed text and no village hit
+  const liveMatch =
+    options?.liveResults?.find((item) => {
+      const normItem = normalizeArabicText(item.name);
+      const normRaw = normalizeArabicText(trimmed);
+      return normItem.includes(normRaw) || normRaw.includes(normItem);
+    }) || null;
+
+  if (matchedLocal && (!mentionedCenter || matchedLocal.centerId === mentionedCenter.id)) {
+    return {
+      id: `custom_${matchedLocal.id}_${normalizeArabicText(trimmed).slice(0, 18)}`,
+      name: trimmed,
+      subtitle: `${matchedLocal.centerName} · تم التطابق مع (${matchedLocal.name})`,
+      centerId: matchedLocal.centerId,
+      centerName: matchedLocal.centerName,
+      category: 'custom',
+      lat: matchedLocal.lat,
+      lng: matchedLocal.lng,
+      keywords: [trimmed],
+      source: 'custom',
+      isCustomAddress: true,
+    };
+  }
+
+  if (liveMatch) {
+    return {
+      id: `custom_${liveMatch.id}`,
+      name: trimmed,
+      subtitle: liveMatch.subtitle,
+      centerId: liveMatch.centerId,
+      centerName: liveMatch.centerName,
+      category: 'custom',
+      lat: liveMatch.lat,
+      lng: liveMatch.lng,
+      keywords: [trimmed],
+      source: 'custom',
+      isCustomAddress: true,
+    };
+  }
+
+  if (mentionedCenter) {
+    return {
+      id: `custom_${mentionedCenter.id}_${normalizeArabicText(trimmed).slice(0, 18)}`,
+      name: trimmed,
+      subtitle: `${mentionedCenter.name} · عنوان محدد يدوياً`,
+      centerId: mentionedCenter.id,
+      centerName: mentionedCenter.name,
+      category: 'custom',
+      lat: mentionedCenter.lat,
+      lng: mentionedCenter.lng,
+      keywords: [trimmed],
+      source: 'custom',
+      isCustomAddress: true,
+    };
+  }
+
+  const anchorLat = options?.anchor?.lat ?? KFS_DEFAULT_CENTER[0];
+  const anchorLng = options?.anchor?.lng ?? KFS_DEFAULT_CENTER[1];
+  const anchorCenterId = options?.anchor?.centerId ?? findNearestKfsCenterId(anchorLat, anchorLng);
+  const anchorCenter = getCenterById(anchorCenterId);
+
+  return {
+    id: `custom_manual_${normalizeArabicText(trimmed).slice(0, 20)}`,
+    name: trimmed,
+    subtitle: `${anchorCenter.name} · عنوان يدوي (يمكن تحريك الدبوس للدقة)`,
+    centerId: anchorCenter.id,
+    centerName: anchorCenter.name,
+    category: 'custom',
+    lat: anchorLat,
+    lng: anchorLng,
+    keywords: [trimmed],
+    source: 'custom',
+    isCustomAddress: true,
+  };
+}
+
+function toRad(deg: number): number {
+  return (deg * Math.PI) / 180;
+}
+
+export function haversineKm(
+  lat1: number,
+  lng1: number,
+  lat2: number,
+  lng2: number
+): number {
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) *
+      Math.cos(toRad(lat2)) *
+      Math.sin(dLng / 2) *
+      Math.sin(dLng / 2);
+  const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+  return R * c;
+}
+
+/**
+ * Estimates road distance (km) & ETA (minutes) using Haversine * 1.25 road curvature factor.
+ */
+export function calculateKfsPlacesDistance(
+  from: { lat: number; lng: number; id?: string },
+  to: { lat: number; lng: number; id?: string }
+): { distanceKm: number; estimatedMinutes: number } {
+  const straightKm = haversineKm(from.lat, from.lng, to.lat, to.lng);
+  if (straightKm < 0.15) {
+    return { distanceKm: 1.5, estimatedMinutes: 6 };
+  }
+
+  const roadKm = Math.max(1.5, Math.round(straightKm * 1.25 * 10) / 10);
+  const avgSpeedKmh = roadKm <= 6 ? 24 : 44;
+  const estimatedMinutes = Math.max(6, Math.round((roadKm / avgSpeedKmh) * 60 + 3));
+
+  return { distanceKm: roadKm, estimatedMinutes };
+}
+
+/**
+ * Live OSRM Real Road Routing API with clean Haversine fallback when offline.
+ * Fetches actual road polyline geometry + distanceKm + estimatedMinutes.
+ */
+export async function fetchOsrmRoute(
+  from: { lat: number; lng: number },
+  to: { lat: number; lng: number },
+  signal?: AbortSignal
+): Promise<{
+  distanceKm: number;
+  estimatedMinutes: number;
+  geometry: [number, number][];
+  source: 'osrm' | 'haversine';
+}> {
+  const est = calculateKfsPlacesDistance(from, to);
+  try {
+    const url = `https://router.project-osrm.org/route/v1/driving/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson`;
+    const res = await fetch(url, { signal });
+    if (res.ok) {
+      const data = (await res.json()) as {
+        code?: string;
+        routes?: Array<{
+          distance?: number;
+          duration?: number;
+          geometry?: { coordinates?: [number, number][] };
+        }>;
+      };
+      const route = data.routes?.[0];
+      if (route && typeof route.distance === 'number' && typeof route.duration === 'number') {
+        const coords = (route.geometry?.coordinates || []).map(
+          ([lng, lat]) => [lat, lng] as [number, number]
+        );
+        return {
+          distanceKm: Math.max(1.2, Math.round((route.distance / 1000) * 10) / 10),
+          estimatedMinutes: Math.max(4, Math.round(route.duration / 60) + 2),
+          geometry:
+            coords.length >= 2
+              ? coords
+              : [
+                  [from.lat, from.lng],
+                  [to.lat, to.lng],
+                ],
+          source: 'osrm',
+        };
+      }
+    }
+  } catch {
+    // Graceful fallback below
+  }
+
+  return {
+    ...est,
+    geometry: [
+      [from.lat, from.lng],
+      [to.lat, to.lng],
+    ],
+    source: 'haversine',
+  };
+}
+
+/**
+ * Strict tiered pricing for Twsila Rider UI:
+ * Always guarantees: Motorcycle < Tuk-Tuk < Car
+ */
+export function calculateTieredInDriveFare(
+  distanceKm: number,
+  vehicleType: VehicleType
+): number {
+  const km = Number.isFinite(distanceKm) && distanceKm > 0 ? distanceKm : 2.5;
+  const roundTo5 = (val: number) => Math.max(10, Math.round(val / 5) * 5);
+
+  const moto = Math.max(10, roundTo5(10 + Math.max(0, km - 1.5) * 2.0));
+  const toktok = Math.max(moto + 5, roundTo5(15 + Math.max(0, km - 1.5) * 2.9));
+  const car = Math.max(toktok + 10, roundTo5(25 + Math.max(0, km - 1.5) * 4.5));
+
+  if (vehicleType === 'motorcycle') return moto;
+  if (vehicleType === 'toktok') return toktok;
+  return car;
+}

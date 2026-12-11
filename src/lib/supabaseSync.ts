@@ -12,9 +12,11 @@ import {
   Driver,
   DriverAccountStatus,
   DriverOffer,
+  FeePayer,
   PlatformSettings,
   RevenueModel,
   RideRequest,
+  ServiceType,
   SubscriptionCadence,
   TripScope,
   TripStatus,
@@ -116,8 +118,28 @@ export function mapRowToDriver(row: RowRecord): Driver {
     ratingCount: pickNum(row, ['rating_count', 'ratingCount'], 1),
     completedTrips: pickNum(row, ['completed_trips', 'completedTrips'], 0),
     walletBalance: Math.round(pickNum(row, ['wallet_balance', 'walletBalance'], 0) * 100) / 100,
+    codCashHeld:
+      row.cod_cash_held != null || row.codCashHeld != null
+        ? Math.round(pickNum(row, ['cod_cash_held', 'codCashHeld'], 0) * 100) / 100
+        : undefined,
+    codCashLimit:
+      row.cod_cash_limit != null || row.codCashLimit != null
+        ? Math.round(pickNum(row, ['cod_cash_limit', 'codCashLimit'], 2000) * 100) / 100
+        : undefined,
     status,
     isOnline: pickBool(row, ['is_online', 'isOnline'], true),
+    current_zone_id:
+      pickStr(row, ['current_zone_id', 'currentZoneId'], '') || undefined,
+    currentZoneName:
+      pickStr(row, ['current_zone_name', 'currentZoneName'], '') || undefined,
+    currentLat:
+      row.current_lat != null || row.currentLat != null
+        ? pickNum(row, ['current_lat', 'currentLat'], 0)
+        : undefined,
+    currentLng:
+      row.current_lng != null || row.currentLng != null
+        ? pickNum(row, ['current_lng', 'currentLng'], 0)
+        : undefined,
   };
 }
 
@@ -198,6 +220,8 @@ export function mapRowToRide(row: RowRecord): {
 } {
   const scopeRaw = pickStr(row, ['trip_scope', 'tripScope'], 'internal');
   const tripScope: TripScope = scopeRaw === 'intercity' ? 'intercity' : 'internal';
+  const serviceRaw = pickStr(row, ['service_type', 'serviceType'], 'ride');
+  const serviceType: ServiceType = serviceRaw === 'delivery' ? 'delivery' : 'ride';
   const vRaw = pickStr(row, ['vehicle_type', 'vehicleType'], 'toktok');
   const vehicleType: VehicleType =
     vRaw === 'toktok' || vRaw === 'motorcycle' || vRaw === 'car' ? vRaw : 'toktok';
@@ -208,6 +232,13 @@ export function mapRowToRide(row: RowRecord): {
     'arrived',
     'in_progress',
     'completed',
+    'arrived_pickup',
+    'picked_up',
+    'in_transit',
+    'arrived_dropoff',
+    'delivered',
+    'failed_delivery',
+    'returned',
     'cancelled',
   ];
   const status: TripStatus = validStatuses.includes(statusRaw as TripStatus)
@@ -223,17 +254,49 @@ export function mapRowToRide(row: RowRecord): {
   const finalFare =
     finalFareRaw != null ? pickNum(row, ['final_fare', 'finalFare'], 0) : undefined;
 
+  const feePayerRaw = pickStr(row, ['fee_payer', 'feePayer'], 'sender');
+  const feePayer: FeePayer = feePayerRaw === 'recipient' ? 'recipient' : 'sender';
+  const codEnabled = pickBool(row, ['cod_enabled', 'codEnabled'], false);
+  const codAmount =
+    row.cod_amount != null || row.codAmount != null
+      ? pickNum(row, ['cod_amount', 'codAmount'], 0)
+      : undefined;
+
   const ride: RideRequest = {
     id: pickStr(row, ['id'], `REQ-${Date.now()}`),
+    serviceType,
+    stateVersion:
+      row.state_version != null || row.stateVersion != null
+        ? pickNum(row, ['state_version', 'stateVersion'], 1)
+        : 1,
     passengerName: pickStr(row, ['passenger_name', 'passengerName'], 'راكب'),
+    passengerPhone: pickStr(row, ['passenger_phone', 'passengerPhone'], '') || undefined,
     passengerRating: pickNum(row, ['passenger_rating', 'passengerRating'], 4.9),
     tripScope,
     pickupCenterId: pickStr(row, ['pickup_center_id', 'pickupCenterId'], 'kfs_city'),
     pickupDistrict: pickStr(row, ['pickup_district', 'pickupDistrict'], ''),
     pickupLandmark: pickStr(row, ['pickup_landmark', 'pickupLandmark'], ''),
+    pickupZoneId: pickStr(row, ['pickup_zone_id', 'pickupZoneId'], '') || undefined,
+    pickupLat:
+      row.pickup_lat != null || row.pickupLat != null
+        ? pickNum(row, ['pickup_lat', 'pickupLat'], 0)
+        : undefined,
+    pickupLng:
+      row.pickup_lng != null || row.pickupLng != null
+        ? pickNum(row, ['pickup_lng', 'pickupLng'], 0)
+        : undefined,
     dropoffCenterId: pickStr(row, ['dropoff_center_id', 'dropoffCenterId'], 'kfs_city'),
     dropoffDistrict: pickStr(row, ['dropoff_district', 'dropoffDistrict'], ''),
     dropoffLandmark: pickStr(row, ['dropoff_landmark', 'dropoffLandmark'], ''),
+    dropoffZoneId: pickStr(row, ['dropoff_zone_id', 'dropoffZoneId'], '') || undefined,
+    dropoffLat:
+      row.dropoff_lat != null || row.dropoffLat != null
+        ? pickNum(row, ['dropoff_lat', 'dropoffLat'], 0)
+        : undefined,
+    dropoffLng:
+      row.dropoff_lng != null || row.dropoffLng != null
+        ? pickNum(row, ['dropoff_lng', 'dropoffLng'], 0)
+        : undefined,
     vehicleType,
     distanceKm: pickNum(row, ['distance_km', 'distanceKm'], 2.5),
     estimatedMinutes: pickNum(row, ['estimated_minutes', 'estimatedMinutes'], 8),
@@ -256,10 +319,26 @@ export function mapRowToRide(row: RowRecord): {
         ? pickNum(row, ['rating_submitted', 'ratingSubmitted'], 5)
         : undefined,
     ratingComment: pickStr(row, ['rating_comment', 'ratingComment'], '') || undefined,
+    parcelSummary: pickStr(row, ['parcel_summary', 'parcelSummary'], '') || undefined,
+    recipientName: pickStr(row, ['recipient_name', 'recipientName'], '') || undefined,
+    recipientPhone: pickStr(row, ['recipient_phone', 'recipientPhone'], '') || undefined,
+    codEnabled,
+    codAmount,
+    feePayer: serviceType === 'delivery' ? feePayer : undefined,
+    otpCode: pickStr(row, ['otp_code', 'otpCode'], '') || undefined,
+    failedOtpAttempts:
+      row.failed_otp_attempts != null || row.failedOtpAttempts != null
+        ? pickNum(row, ['failed_otp_attempts', 'failedOtpAttempts'], 0)
+        : undefined,
+    failReason: pickStr(row, ['fail_reason', 'failReason'], '') || undefined,
+    returnFee:
+      row.return_fee != null || row.returnFee != null
+        ? pickNum(row, ['return_fee', 'returnFee'], 0)
+        : undefined,
   };
 
   let completedTrip: CompletedTrip | undefined;
-  if (ride.status === 'completed') {
+  if (ride.status === 'completed' || ride.status === 'delivered' || ride.status === 'returned') {
     const pickupC = getCenterById(ride.pickupCenterId);
     const dropoffC = getCenterById(ride.dropoffCenterId);
     const revRaw = pickStr(row, ['revenue_model', 'revenueModel'], 'percentage');
@@ -279,6 +358,7 @@ export function mapRowToRide(row: RowRecord): {
 
     completedTrip = {
       id: pickStr(row, ['trip_code', 'tripCode', 'id'], ride.id),
+      serviceType,
       dateTime: pickStr(row, ['completed_at', 'date_time', 'dateTime', 'created_at'], 'الآن'),
       tripScope: ride.tripScope,
       pickupLabel: pickStr(
@@ -302,6 +382,15 @@ export function mapRowToRide(row: RowRecord): {
         ride.assignedOffer?.driverName ||
         'كابتن الشريك',
       finalFare: fare,
+      codAmount: ride.codEnabled ? ride.codAmount : undefined,
+      parcelSummary: ride.parcelSummary,
+      recipientName: ride.recipientName,
+      deliveryOutcome:
+        serviceType === 'delivery'
+          ? ride.status === 'returned'
+            ? 'returned'
+            : 'delivered'
+          : undefined,
       revenueModel,
       commissionRate: rate,
       platformProfit: profit,
@@ -445,6 +534,11 @@ export function mapRowToSettings(row: RowRecord): PlatformSettings {
       ['subscription_monthly_fee', 'subscriptionMonthlyFee'],
       INITIAL_SETTINGS.subscriptionMonthlyFee
     ),
+    captainMatchRadiusKm: pickNum(
+      row,
+      ['captain_match_radius_km', 'captainMatchRadiusKm'],
+      INITIAL_SETTINGS.captainMatchRadiusKm ?? 10
+    ),
   };
 }
 
@@ -564,7 +658,11 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
 
     for (const r of rideRows) {
       const { ride, completedTrip } = mapRowToRide(r);
-      if (ride.status === 'completed') {
+      if (
+        ride.status === 'completed' ||
+        ride.status === 'delivered' ||
+        ride.status === 'returned'
+      ) {
         if (completedTrip) completedTrips.push(completedTrip);
       } else if (ride.status !== 'cancelled') {
         if (ride.isFromPassengerMode && !passengerActiveRequest) {
