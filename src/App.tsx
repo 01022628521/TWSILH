@@ -191,9 +191,15 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    if (!supabase) {
+      setRealtimeStatus('error');
+      return;
+    }
+
+    const client = supabase;
     void hydrateFromSupabase();
 
-    const channel = supabase
+    const channel = client
       .channel('kfs-realtime-sync')
       .on(
         'postgres_changes',
@@ -334,7 +340,7 @@ export default function App() {
       });
 
     return () => {
-      void supabase.removeChannel(channel);
+      void client.removeChannel(channel);
     };
   }, [hydrateFromSupabase]);
 

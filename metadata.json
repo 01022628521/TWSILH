@@ -1,0 +1,6 @@
+{
+  "name": "توصيلة كفر الشيخ — مشاوير وتفاوض الأسعار",
+  "description": "تطبيق حجز التوكتوك والموتوسيكل والسيارة الملاكي بالتفاوض المباشر في محافظة كفر الشيخ",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

@@ -500,6 +500,21 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     settingsRowId: 'platform_config',
   };
 
+  if (!supabase) {
+    return {
+      ok: false,
+      permissionDenied: false,
+      drivers: [],
+      openRequests: [],
+      passengerActiveRequest: null,
+      completedTrips: [],
+      offers: [],
+      transactions: [],
+      settings: null,
+      schemaHints: hints,
+    };
+  }
+
   try {
     const [driversRes, ridesRes, offersRes, txRes, settingsRes] = await Promise.all([
       supabase.from('drivers').select('*'),
@@ -606,6 +621,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
 }
 
 export async function seedEmptySupabaseTables(hints: SupabaseSchemaHints): Promise<void> {
+  if (!supabase) return;
   try {
     await supabase
       .from('platform_settings')
@@ -659,6 +675,7 @@ export async function seedEmptySupabaseTables(hints: SupabaseSchemaHints): Promi
 }
 
 export async function syncUpsertDriver(driver: Driver, camel = false): Promise<void> {
+  if (!supabase) return;
   try {
     await supabase.from('drivers').upsert(mapDriverToRow(driver, camel));
   } catch {
@@ -671,6 +688,7 @@ export async function syncUpsertRide(
   completed?: CompletedTrip,
   camel = false
 ): Promise<void> {
+  if (!supabase) return;
   try {
     await supabase.from('rides').upsert(mapRideToRow(ride, completed, camel));
   } catch {
@@ -679,7 +697,7 @@ export async function syncUpsertRide(
 }
 
 export async function syncUpsertOffers(offers: DriverOffer[], camel = false): Promise<void> {
-  if (offers.length === 0) return;
+  if (!supabase || offers.length === 0) return;
   try {
     await supabase
       .from('ride_offers')
@@ -690,6 +708,7 @@ export async function syncUpsertOffers(offers: DriverOffer[], camel = false): Pr
 }
 
 export async function syncUpsertTransaction(tx: WalletTransaction, camel = false): Promise<void> {
+  if (!supabase) return;
   try {
     await supabase.from('wallet_transactions').upsert(mapTxToRow(tx, camel));
   } catch {
@@ -702,6 +721,7 @@ export async function syncUpsertSettings(
   rowId: string | number = 'platform_config',
   camel = false
 ): Promise<void> {
+  if (!supabase) return;
   try {
     await supabase
       .from('platform_settings')
