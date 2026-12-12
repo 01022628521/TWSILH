@@ -15,6 +15,7 @@ CREATE TABLE IF NOT EXISTS registration_requests (
   requested_role      registration_role NOT NULL,
   full_name           TEXT NOT NULL,
   phone_or_email      TEXT NOT NULL,
+  avatar_url          TEXT,
   submitted_details   JSONB NOT NULL DEFAULT '{}'::jsonb,
   device_info         TEXT NOT NULL,
   ip_address          INET NOT NULL,

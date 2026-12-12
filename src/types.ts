@@ -29,6 +29,27 @@ export type SubscriptionCadence = 'daily' | 'monthly';
 
 export type DriverAccountStatus = 'active' | 'suspended';
 
+export type CaptainReliabilityStatus = 'active' | 'warning' | 'suspended_review';
+
+export type TripPreferenceTag = 'ac' | 'luggage' | 'large_parcel' | 'round_trip';
+
+export type OrderPaymentMethod = 'cash' | 'instapay_vodafone';
+
+export type CashChangePreference = 'exact_change' | 'needs_change';
+
+export type PenaltyReasonType =
+  | 'captain_cancelled_no_reason'
+  | 'rider_complaint'
+  | 'captain_no_movement_3m'
+  | 'admin_manual_adjustment';
+
+export type RiderComplaintCategory =
+  | 'تأخر أو عدم التزام'
+  | 'طلب فلوس زيادة عن المتفق'
+  | 'سلوك غير لائق'
+  | 'إلغاء بدون سبب'
+  | 'مشكلة في الطرد';
+
 export type DriverDocStatus = 'pending_review' | 'verified' | 'rejected';
 
 export type StaffPermission = 'review_drivers' | 'orders_and_wallets' | 'full_admin';
@@ -52,11 +73,13 @@ export interface RegistrationApprovalRequest {
     carModel?: string;
     plateNumber?: string;
     carColor?: string;
+    avatarUrl?: string;
     licenseFileName?: string;
     licenseImageDataUrl?: string;
     requestedPermission?: StaffPermission;
     notes?: string;
   };
+  avatar_url?: string;
   device_info: string;
   ip_address: string;
   submitted_at: string;
@@ -89,6 +112,7 @@ export interface PassengerProfile {
   name: string;
   phone: string;
   loggedInAt: string;
+  defaultHidePhoneNumber?: boolean;
 }
 
 export interface StaffProfile {
@@ -156,9 +180,42 @@ export interface Driver {
   currentLat?: number;
   currentLng?: number;
   searchRadiusKm?: number;
+  avatarUrl?: string;
   licenseImageDataUrl?: string;
   licenseFileName?: string;
   docStatus?: DriverDocStatus;
+  penaltyPoints?: number;
+  reliabilityScore?: number;
+  accountStatus?: CaptainReliabilityStatus;
+  complaintsCount?: number;
+  needsAdminReview?: boolean;
+}
+
+export interface CaptainPenaltyLog {
+  id: string;
+  captainId: string;
+  captainName: string;
+  orderId?: string;
+  reasonType: PenaltyReasonType;
+  pointsDeducted: number;
+  notes: string;
+  createdBy: string;
+  createdAt: string;
+}
+
+export interface RiderComplaint {
+  id: string;
+  orderId: string;
+  riderName: string;
+  captainId: string;
+  captainName: string;
+  category: RiderComplaintCategory;
+  details: string;
+  status: 'pending' | 'penalty_applied' | 'dismissed';
+  pointsDeducted?: number;
+  createdAt: string;
+  reviewedAt?: string;
+  reviewedBy?: string;
 }
 
 export interface DriverOffer {
@@ -166,6 +223,7 @@ export interface DriverOffer {
   requestId: string;
   driverId: string;
   driverName: string;
+  avatarUrl?: string;
   carModel: string;
   plateNumber: string;
   carColor: string;
@@ -185,6 +243,56 @@ export interface ChatMessage {
   senderName: string;
   text: string;
   timestamp: string;
+  quickTag?: string;
+  isRead?: boolean;
+  senderId?: string;
+  senderRole?: 'rider' | 'captain';
+}
+
+export interface OrderMessage {
+  id: string;
+  orderId: string;
+  senderId: string;
+  senderRole: 'rider' | 'captain';
+  senderName: string;
+  messageText: string;
+  quickTag?: string;
+  createdAt: string;
+  isRead: boolean;
+}
+
+export type SupportUserRole = 'rider' | 'captain';
+
+export type SupportThreadStatus = 'open' | 'resolved';
+
+export type SupportSenderRole = 'rider' | 'captain' | 'admin';
+
+export interface SupportThread {
+  id: string;
+  userId: string;
+  userRole: SupportUserRole;
+  userName: string;
+  userPhone: string;
+  orderId?: string;
+  subjectCategory: string;
+  status: SupportThreadStatus;
+  unreadForAdmin: number;
+  unreadForUser: number;
+  lastMessagePreview: string;
+  lastMessageAt: string;
+  createdAt: string;
+}
+
+export interface SupportMessage {
+  id: string;
+  threadId: string;
+  senderId: string;
+  senderRole: SupportSenderRole;
+  senderName?: string;
+  messageText: string;
+  attachmentUrl?: string;
+  isRead: boolean;
+  createdAt: string;
 }
 
 export interface RideRequest {
@@ -193,6 +301,7 @@ export interface RideRequest {
   stateVersion?: number;
   passengerName: string;
   passengerPhone?: string;
+  hidePhoneNumber?: boolean;
   passengerRating: number;
   tripScope: TripScope;
   pickupCenterId: string;
@@ -233,6 +342,18 @@ export interface RideRequest {
   failedOtpAttempts?: number;
   failReason?: string;
   returnFee?: number;
+  // Trip preferences, payment, security PIN & 3-min movement tracking
+  tripPreferences?: TripPreferenceTag[];
+  paymentMethod?: OrderPaymentMethod;
+  cashChangePreference?: CashChangePreference;
+  tripPin?: string;
+  assignedAt?: string;
+  assignedCaptainLat?: number;
+  assignedCaptainLng?: number;
+  captainEnRouteConfirmed?: boolean;
+  noMovementWarned?: boolean;
+  noMovementWarningAt?: string;
+  autoReopenedReason?: string;
 }
 
 export interface CompletedTrip {
@@ -249,6 +370,7 @@ export interface CompletedTrip {
   passengerName: string;
   driverId: string;
   driverName: string;
+  driverAvatarUrl?: string;
   finalFare: number;
   codAmount?: number;
   parcelSummary?: string;
@@ -258,7 +380,7 @@ export interface CompletedTrip {
   commissionRate: number;
   platformProfit: number;
   driverNetProfit: number;
-  paymentMethod: 'كاش';
+  paymentMethod: 'كاش' | 'إنستاباي / فودافون كاش';
   passengerRating?: number;
   passengerComment?: string;
 }
@@ -287,11 +409,17 @@ export interface PlatformSettings {
   captainMatchRadiusKm?: number;
   brandLogoUrl?: string;
   gsheetWebhookUrl?: string;
+  unjustifiedCancelPenaltyPoints?: number;
+  complaintPenaltyPoints?: number;
+  penaltySuspendThreshold?: number;
+  complaintSuspendCountThreshold?: number;
 }
 
 export interface TripReceipt {
   tripId: string;
   serviceType?: ServiceType;
+  driverName?: string;
+  driverAvatarUrl?: string;
   codCollected?: number;
   totalCashCollected: number;
   commissionDeducted: number;

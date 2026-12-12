@@ -131,19 +131,23 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
             onClick={onOpenNotifications}
             aria-label="فتح مركز الإشعارات الفورية"
             title="مركز الإشعارات الفورية"
-            className={`relative flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
+            className={`relative flex items-center gap-1.5 min-h-[40px] px-2.5 py-1.5 rounded-lg text-xs font-bold border whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
               hasCriticalUnread
                 ? 'bg-rose-600/20 text-rose-300 border-rose-500/60 hover:bg-rose-600/30'
                 : unreadNotificationsCount > 0
-                ? 'bg-slate-800 text-lime-300 border-lime-400/40 hover:bg-slate-700'
+                ? 'bg-slate-800 text-[#A6E22E] border-[#A6E22E]/40 hover:bg-slate-700'
                 : 'bg-slate-900 text-slate-300 border-slate-700 hover:text-white hover:bg-slate-800'
             }`}
           >
-            <Bell className="w-4 h-4 shrink-0" />
+            <Bell
+              className={`w-4 h-4 shrink-0 ${
+                unreadNotificationsCount > 0 ? 'twsila-bell-shake' : ''
+              }`}
+            />
             {unreadNotificationsCount > 0 && (
               <span
                 className={`px-1.5 py-0.2 rounded text-[10px] font-mono-num font-black ${
-                  hasCriticalUnread ? 'bg-rose-500 text-white' : 'bg-lime-400 text-slate-950'
+                  hasCriticalUnread ? 'bg-rose-500 text-white' : 'bg-[#A6E22E] text-[#0F172A]'
                 }`}
               >
                 {unreadNotificationsCount}

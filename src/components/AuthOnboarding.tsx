@@ -1,12 +1,16 @@
-import React, { useState } from 'react';
+import React, { useRef, useState } from 'react';
 import {
   ArrowLeft,
   BadgeCheck,
+  Camera,
   Car,
   CheckCircle2,
   Clock,
   FileImage,
+  ImagePlus,
+  Loader2,
   Lock,
+  RefreshCw,
   ShieldAlert,
   ShieldCheck,
   Sparkles,
@@ -17,6 +21,11 @@ import {
   XCircle,
 } from 'lucide-react';
 import { KFS_CENTERS, VEHICLE_OPTIONS, getVehicleOption } from '../data/kfsLocations';
+import {
+  CompressedAvatarResult,
+  compressCaptainAvatarFile,
+  uploadCaptainAvatarToStorage,
+} from '../lib/avatarUpload';
 import { readImageFileAsDataUrl } from '../lib/gsheetsSync';
 import {
   AppRole,
@@ -28,6 +37,7 @@ import {
   VehicleType,
 } from '../types';
 import { BrandLogo } from './BrandLogo';
+import { CaptainAvatar } from './CaptainAvatar';
 import { VehicleIcon } from './VehicleIcon';
 
 interface AuthOnboardingProps {
@@ -40,6 +50,7 @@ interface AuthOnboardingProps {
     requested_role: RegistrationRole;
     full_name: string;
     phone_or_email: string;
+    avatar_url?: string;
     submitted_documents_or_details: RegistrationApprovalRequest['submitted_documents_or_details'];
     customIp?: string;
   }) => void;
@@ -114,6 +125,12 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [drvColor, setDrvColor] = useState('أسود / أصفر');
   const [licenseDataUrl, setLicenseDataUrl] = useState<string>('');
   const [licenseFileName, setLicenseFileName] = useState<string>('');
+  const [avatarCompressed, setAvatarCompressed] = useState<CompressedAvatarResult | null>(null);
+  const [avatarError, setAvatarError] = useState<string | null>(null);
+  const [isProcessingAvatar, setIsProcessingAvatar] = useState(false);
+  const [isSubmittingAvatar, setIsSubmittingAvatar] = useState(false);
+  const avatarGalleryInputRef = useRef<HTMLInputElement | null>(null);
+  const avatarCameraInputRef = useRef<HTMLInputElement | null>(null);
   const [driverError, setDriverError] = useState<string | null>(null);
   const [isReadingFile, setIsReadingFile] = useState(false);
 
@@ -150,6 +167,23 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     });
   };
 
+  const handleAvatarSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    // Reset input value so re-picking same image works smoothly
+    e.target.value = '';
+    if (!file) return;
+    setIsProcessingAvatar(true);
+    setAvatarError(null);
+    setDriverError(null);
+    const res = await compressCaptainAvatarFile(file);
+    setIsProcessingAvatar(false);
+    if (!res.ok) {
+      setAvatarError(res.error);
+      return;
+    }
+    setAvatarCompressed(res);
+  };
+
   const handleLicenseUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
@@ -165,10 +199,15 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     setLicenseFileName(res.fileName);
   };
 
-  const handleDriverRegisterSubmit = (e: React.FormEvent) => {
+  const handleDriverRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!drvName.trim() || !drvPhone.trim() || !drvModel.trim() || !drvPlate.trim()) {
       setDriverError('يرجى استكمال اسم الكابتن، الموبايل، موديل المركبة، ورقم اللوحة.');
+      return;
+    }
+    if (!avatarCompressed) {
+      setAvatarError('الصورة الشخصية للكابتن إجبارية — يرجى رفع صورة واضحة أو التقاط سيلفي.');
+      setDriverError('يرجى رفع صورة شخصية واضحة للكابتن قبل إرسال طلب التسجيل.');
       return;
     }
     if (!licenseDataUrl) {
@@ -176,11 +215,21 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       return;
     }
     setDriverError(null);
+    setAvatarError(null);
+    setIsSubmittingAvatar(true);
+
+    const uploaded = await uploadCaptainAvatarToStorage(
+      { blob: avatarCompressed.blob, dataUrl: avatarCompressed.dataUrl },
+      drvPhone.trim() || drvName.trim()
+    );
+    setIsSubmittingAvatar(false);
+
     const vehicleLabel = getVehicleOption(drvVehicleType).shortName;
     onSubmitRegistration({
       requested_role: 'captain',
       full_name: drvName.trim(),
       phone_or_email: drvPhone.trim(),
+      avatar_url: uploaded.avatarUrl,
       submitted_documents_or_details: {
         summary: `كابتن ${vehicleLabel} · ${drvModel.trim()} (${drvPlate.trim()}) · ${drvCenter}`,
         centerName: drvCenter,
@@ -188,6 +237,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
         carModel: drvModel.trim(),
         plateNumber: drvPlate.trim(),
         carColor: drvColor.trim() || 'أبيض',
+        avatarUrl: uploaded.avatarUrl,
         licenseImageDataUrl: licenseDataUrl,
         licenseFileName: licenseFileName || 'مستند_الكابتن',
       },
@@ -511,6 +561,23 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                     {pendingApprovalRequest.applicant_id}
                   </span>
                 </div>
+                {(pendingApprovalRequest.avatar_url ||
+                  pendingApprovalRequest.submitted_documents_or_details.avatarUrl) && (
+                  <div className="flex items-center gap-3 py-1.5 border-b border-slate-800/80">
+                    <CaptainAvatar
+                      avatarUrl={
+                        pendingApprovalRequest.avatar_url ||
+                        pendingApprovalRequest.submitted_documents_or_details.avatarUrl
+                      }
+                      name={pendingApprovalRequest.full_name}
+                      size="lg"
+                    />
+                    <div>
+                      <div className="text-xs font-black text-white">الصورة الشخصية المرفوعة للمراجعة</div>
+                      <div className="text-[11px] text-lime-400">مرفقة مع طلب التوثيق للمالك</div>
+                    </div>
+                  </div>
+                )}
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-slate-300">
                   <div>
                     الاسم: <strong className="text-white">{pendingApprovalRequest.full_name}</strong>
@@ -935,6 +1002,142 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         </div>
                       </div>
 
+                      {/* Mandatory Captain Profile Photo Picker (Gallery + Live Selfie) */}
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="block text-xs font-extrabold text-slate-800">
+                            الصورة الشخصية للكابتن{' '}
+                            <span className="text-rose-600 font-black">(إجبارية)</span>
+                          </label>
+                          <span className="text-[11px] font-bold text-slate-500">
+                            JPG / PNG / WEBP · حتى 5MB
+                          </span>
+                        </div>
+
+                        {/* Hidden File Inputs: Gallery & Front Camera Selfie */}
+                        <input
+                          ref={avatarGalleryInputRef}
+                          type="file"
+                          accept="image/*"
+                          onChange={handleAvatarSelected}
+                          className="sr-only"
+                        />
+                        <input
+                          ref={avatarCameraInputRef}
+                          type="file"
+                          accept="image/*"
+                          capture="user"
+                          onChange={handleAvatarSelected}
+                          className="sr-only"
+                        />
+
+                        {!avatarCompressed ? (
+                          <div className="p-3.5 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 space-y-2.5">
+                            <div className="flex items-center gap-3">
+                              <div className="w-12 h-12 rounded-full bg-[#0F172A] text-[#A6E22E] flex items-center justify-center shrink-0 ring-2 ring-[#A6E22E]/40">
+                                {isProcessingAvatar ? (
+                                  <Loader2 className="w-5 h-5 animate-spin" />
+                                ) : (
+                                  <User className="w-5 h-5" />
+                                )}
+                              </div>
+                              <div className="min-w-0">
+                                <div className="text-xs font-black text-slate-900">
+                                  {isProcessingAvatar
+                                    ? 'جاري تجهيز وضغط الصورة...'
+                                    : 'رفع صورة شخصية واضحة للكابتن'}
+                                </div>
+                                <div className="text-[11px] text-slate-600 mt-0.5">
+                                  تظهر صورتك للمالك عند المراجعة وللراكب أثناء الرحلة لزيادة الثقة والأمان.
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="grid grid-cols-2 gap-2">
+                              <button
+                                type="button"
+                                disabled={isProcessingAvatar}
+                                onClick={() => avatarCameraInputRef.current?.click()}
+                                className="min-h-[42px] px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                              >
+                                <Camera className="w-4 h-4 shrink-0" />
+                                <span>التقاط سيلفي</span>
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isProcessingAvatar}
+                                onClick={() => avatarGalleryInputRef.current?.click()}
+                                className="min-h-[42px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-900 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                              >
+                                <ImagePlus className="w-4 h-4 shrink-0 text-slate-700" />
+                                <span>اختيار من المعرض</span>
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div className="p-3 rounded-2xl border-2 border-[#A6E22E] bg-lime-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                            <div className="flex items-center gap-3 min-w-0">
+                              <img
+                                src={avatarCompressed.dataUrl}
+                                alt="معاينة الصورة الشخصية للكابتن"
+                                className="w-16 h-16 rounded-full object-cover border-2 border-[#0F172A] shadow-sm shrink-0 bg-white"
+                              />
+                              <div className="min-w-0">
+                                <div className="text-xs font-black text-[#0F172A] flex items-center gap-1">
+                                  <CheckCircle2 className="w-4 h-4 text-[#4D7805] shrink-0" />
+                                  <span>تم تجهيز الصورة الشخصية بنجاح</span>
+                                </div>
+                                <div className="text-[11px] font-bold text-slate-600 truncate mt-0.5 font-mono-num">
+                                  {avatarCompressed.fileName} · {avatarCompressed.sizeKb} KB (600px JPEG)
+                                </div>
+                              </div>
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              <button
+                                type="button"
+                                onClick={() => avatarCameraInputRef.current?.click()}
+                                className="px-2.5 h-9 rounded-xl bg-[#0F172A] text-[#A6E22E] text-[11px] font-black flex items-center gap-1 cursor-pointer"
+                                title="تصوير سيلفي جديد"
+                              >
+                                <Camera className="w-3.5 h-3.5" />
+                                <span>سيلفي</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => avatarGalleryInputRef.current?.click()}
+                                className="px-2.5 h-9 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>تغيير الصورة</span>
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setAvatarCompressed(null);
+                                  setAvatarError(null);
+                                }}
+                                className="p-2 rounded-xl hover:bg-white text-slate-500 cursor-pointer"
+                                aria-label="حذف الصورة الشخصية"
+                              >
+                                <X className="w-4 h-4" />
+                              </button>
+                            </div>
+                          </div>
+                        )}
+
+                        {!avatarCompressed && !avatarError && (
+                          <p className="text-[11px] font-bold text-amber-700">
+                            تنبيه: يجب رفع صورتك الشخصية الواضحة لتفعيل زر إرسال طلب الكابتن.
+                          </p>
+                        )}
+                        {avatarError && (
+                          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] font-bold text-rose-700">
+                            {avatarError}
+                          </div>
+                        )}
+                      </div>
+
                       {/* Driver License / ID Upload + Live Preview */}
                       <div className="space-y-2">
                         <label className="block text-xs font-extrabold text-slate-800">
@@ -1001,9 +1204,23 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
                       <button
                         type="submit"
-                        className="w-full h-13 rounded-2xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-black text-base shadow-lg shadow-lime-400/20 cursor-pointer transition-all"
+                        disabled={!avatarCompressed || isProcessingAvatar || isSubmittingAvatar}
+                        className={`w-full h-13 rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 ${
+                          !avatarCompressed || isProcessingAvatar || isSubmittingAvatar
+                            ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                            : 'bg-lime-400 hover:bg-lime-300 text-slate-950 shadow-lg shadow-lime-400/20 cursor-pointer'
+                        }`}
                       >
-                        إرسال طلب الكابتن للمراجعة والاعتماد
+                        {isSubmittingAvatar ? (
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin" />
+                            <span>جاري رفع الصورة وتقديم الطلب...</span>
+                          </>
+                        ) : !avatarCompressed ? (
+                          <span>ارفع الصورة الشخصية للكابتن أولاً للمتابعة</span>
+                        ) : (
+                          <span>إرسال طلب الكابتن للمراجعة والاعتماد</span>
+                        )}
                       </button>
                     </form>
                   )}

@@ -1,12 +1,15 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
+  Briefcase,
   Check,
   CheckCircle2,
   Clock,
   Copy,
   Crosshair,
+  EyeOff,
+  Headphones,
   KeyRound,
   Loader2,
   MapPin,
@@ -14,11 +17,15 @@ import {
   MessageSquare,
   Navigation,
   Package,
+  Phone,
   Plus,
   Power,
   Receipt,
+  Repeat,
   RotateCcw,
-  Send,
+  ShieldAlert,
+  ShieldCheck,
+  Snowflake,
   Star,
   Upload,
   User,
@@ -33,26 +40,42 @@ import {
   getVehicleOption,
   isDriverWalletBlocked,
 } from '../data/kfsLocations';
-import { isWithinKafrElSheikh, reverseGeocodeKfs } from '../data/kfsPlaces';
+import {
+  KfsPlaceSuggestion,
+  calculateKfsPlacesDistance,
+  fetchOsrmRoute,
+  haversineKm,
+  isWithinKafrElSheikh,
+  reverseGeocodeKfs,
+} from '../data/kfsPlaces';
 import {
   KFS_ADMIN_CENTERS_VECTOR,
   KfsZoneNode,
   evaluateCaptainProximity,
+  findZoneNodeById,
   getZonesByCenterId,
   resolveCaptainCoordinates,
+  resolveRequestPickupCoordinates,
 } from '../data/kfsVectorZones';
 import { readImageFileAsDataUrl } from '../lib/gsheetsSync';
 import {
   Driver,
+  OrderMessage,
   PlatformSettings,
   RideRequest,
+  SupportMessage,
+  SupportThread,
+  SupportUserRole,
+  TripPreferenceTag,
   TripReceipt,
   TripStatus,
   VehicleType,
   WalletTransaction,
 } from '../types';
-import { KafrElSheikhVectorMap } from './KafrElSheikhVectorMap';
-import { RouteSchematic } from './RouteSchematic';
+import { CaptainAvatar } from './CaptainAvatar';
+import { SupportChatModal } from './SupportChatModal';
+import { TripChatDrawer } from './TripChatDrawer';
+import { TwsilaLiveMap } from './TwsilaLiveMap';
 import { VehicleIcon } from './VehicleIcon';
 
 interface DriverModeProps {
@@ -68,8 +91,10 @@ interface DriverModeProps {
       centerName: string;
       lat: number;
       lng: number;
-    }
+    },
+    opts?: { silent?: boolean }
   ) => void;
+  onUpdateDriverRadius: (driverId: string, radiusKm: number) => void;
   onRegisterDriver: (payload: {
     name: string;
     phone: string;
@@ -83,6 +108,7 @@ interface DriverModeProps {
   }) => void;
   openRequests: RideRequest[];
   activeDriverTrip: RideRequest | null;
+  orderMessages?: OrderMessage[];
   settings: PlatformSettings;
   transactions: WalletTransaction[];
   lastReceipt: TripReceipt | null;
@@ -90,6 +116,13 @@ interface DriverModeProps {
   onAcceptAtPassengerPrice: (request: RideRequest, driver: Driver) => void;
   onSendCounterOffer: (request: RideRequest, driver: Driver, proposedFare: number) => void;
   onUpdateTripStatus: (requestId: string, nextStatus: TripStatus) => void;
+  onConfirmCaptainEnRoute?: (requestId: string) => void;
+  onCaptainCancelTrip?: (
+    requestId: string,
+    driverId: string,
+    reasonCategory: 'no_valid_reason' | 'emergency_or_rider_unreachable',
+    notes: string
+  ) => void;
   onVerifyDeliveryOtpAndComplete: (
     requestId: string,
     enteredOtp: string
@@ -99,12 +132,45 @@ interface DriverModeProps {
     reason: string,
     returnFee: number
   ) => void;
-  onSendChat: (requestId: string, text: string, sender: 'passenger' | 'driver') => void;
+  onSendChat: (
+    requestId: string,
+    text: string,
+    sender: 'passenger' | 'driver',
+    quickTag?: string
+  ) => void;
+  onMarkChatRead?: (requestId: string) => void;
   onSwitchToAdmin: () => void;
   onSwitchToPassenger: () => void;
   onReplenishRequests: () => void;
   submittedOfferRequestIds: string[];
+  supportThreads?: SupportThread[];
+  supportMessagesByThreadId?: Record<string, SupportMessage[]>;
+  onSendSupportMessage?: (payload: {
+    threadId?: string;
+    userId: string;
+    userRole: SupportUserRole;
+    userName: string;
+    userPhone: string;
+    orderId?: string;
+    subjectCategory: string;
+    senderRole: SupportUserRole;
+    messageText: string;
+    attachmentUrl?: string;
+  }) => string | void;
+  onMarkSupportThreadRead?: (threadId: string) => void;
+  onUpdateSupportThreadTopic?: (
+    threadId: string,
+    subjectCategory: string,
+    orderId?: string
+  ) => void;
 }
+
+const PREFERENCE_BADGE_MAP: Record<TripPreferenceTag, { label: string }> = {
+  ac: { label: 'تكييف' },
+  luggage: { label: 'معايا شنط' },
+  large_parcel: { label: 'طرد كبير' },
+  round_trip: { label: 'رايح جاي' },
+};
 
 export const DriverMode: React.FC<DriverModeProps> = ({
   drivers,
@@ -112,9 +178,11 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   onSelectDriverId,
   onToggleOnline,
   onUpdateDriverLocation,
+  onUpdateDriverRadius,
   onRegisterDriver,
   openRequests,
   activeDriverTrip,
+  orderMessages = [],
   settings,
   transactions,
   lastReceipt,
@@ -122,24 +190,52 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   onAcceptAtPassengerPrice,
   onSendCounterOffer,
   onUpdateTripStatus,
+  onConfirmCaptainEnRoute,
+  onCaptainCancelTrip,
   onVerifyDeliveryOtpAndComplete,
   onFailDeliveryAndReturn,
   onSendChat,
+  onMarkChatRead,
   onSwitchToAdmin,
   onSwitchToPassenger,
   onReplenishRequests,
   submittedOfferRequestIds,
+  supportThreads = [],
+  supportMessagesByThreadId = {},
+  onSendSupportMessage,
+  onMarkSupportThreadRead,
+  onUpdateSupportThreadTopic,
 }) => {
   const currentDriver = drivers.find((d) => d.id === selectedDriverId) || drivers[0];
   const [counterOfferByReq, setCounterOfferByReq] = useState<Record<string, number>>({});
   const [expandedCounterReq, setExpandedCounterReq] = useState<string | null>(null);
   const [counterError, setCounterError] = useState<string | null>(null);
   const [completingTripId, setCompletingTripId] = useState<string | null>(null);
-  const [chatText, setChatText] = useState('');
   const [showChat, setShowChat] = useState(false);
+  const [showSupportChat, setShowSupportChat] = useState(false);
 
-  // Captain Active Location & Proximity Radius State
-  const matchRadiusKm = settings.captainMatchRadiusKm ?? 10;
+  const captainSupportThreads = useMemo(
+    () =>
+      supportThreads.filter(
+        (t) => t.userRole === 'captain' && t.userId === currentDriver.id
+      ),
+    [supportThreads, currentDriver.id]
+  );
+
+  const unreadSupportCount = useMemo(
+    () =>
+      captainSupportThreads.reduce((sum, t) => sum + (t.unreadForUser || 0), 0),
+    [captainSupportThreads]
+  );
+
+  const unreadRiderMessagesCount = useMemo(
+    () => orderMessages.filter((m) => m.senderRole === 'rider' && !m.isRead).length,
+    [orderMessages]
+  );
+
+  // Captain Active Location, Live GPS & Proximity Radius State
+  const matchRadiusKm =
+    currentDriver.searchRadiusKm ?? settings.captainMatchRadiusKm ?? 10;
   const captainCoords = useMemo(
     () => resolveCaptainCoordinates(currentDriver),
     [currentDriver]
@@ -150,7 +246,71 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   );
   const [showCaptainMapPicker, setShowCaptainMapPicker] = useState(false);
   const [isLocatingCaptainGps, setIsLocatingCaptainGps] = useState(false);
+  const [liveCaptainGpsCoords, setLiveCaptainGpsCoords] = useState<{
+    lat: number;
+    lng: number;
+  } | null>(null);
   const [captainLocationNotice, setCaptainLocationNotice] = useState<string | null>(null);
+  const [captainOsrmRoute, setCaptainOsrmRoute] = useState<{
+    key: string;
+    distanceKm: number;
+    estimatedMinutes: number;
+    geometry: [number, number][];
+    source: 'osrm' | 'haversine';
+  } | null>(null);
+
+  const onUpdateLocationRef = useRef(onUpdateDriverLocation);
+  onUpdateLocationRef.current = onUpdateDriverLocation;
+  const currentDriverIdRef = useRef(currentDriver.id);
+  currentDriverIdRef.current = currentDriver.id;
+  const lastGpsSyncRef = useRef<{ time: number; lat: number; lng: number }>({
+    time: 0,
+    lat: 0,
+    lng: 0,
+  });
+
+  // Continuously update Captain's live (lat, lng) in Supabase while is_online = true
+  useEffect(() => {
+    if (!currentDriver.isOnline) return;
+    if (typeof navigator === 'undefined' || !navigator.geolocation) return;
+
+    const watchId = navigator.geolocation.watchPosition(
+      async (pos) => {
+        const { latitude, longitude } = pos.coords;
+        setLiveCaptainGpsCoords({ lat: latitude, lng: longitude });
+        if (!isWithinKafrElSheikh(latitude, longitude)) return;
+
+        const now = Date.now();
+        const prev = lastGpsSyncRef.current;
+        const movedKm =
+          prev.lat && prev.lng ? haversineKm(prev.lat, prev.lng, latitude, longitude) : Infinity;
+
+        if (now - prev.time < 8000 && movedKm < 0.03) return;
+        lastGpsSyncRef.current = { time: now, lat: latitude, lng: longitude };
+
+        const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
+        onUpdateLocationRef.current(
+          currentDriverIdRef.current,
+          {
+            zoneId: resolved.id,
+            zoneName: resolved.name,
+            centerName: resolved.centerName,
+            lat: latitude,
+            lng: longitude,
+          },
+          { silent: true }
+        );
+      },
+      () => {
+        // Fallback: captain can use manual "تحديد مكاني على الخريطة" if GPS is disabled
+      },
+      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+    );
+
+    return () => {
+      navigator.geolocation.clearWatch(watchId);
+    };
+  }, [currentDriver.isOnline, currentDriver.id]);
 
   // Delivery OTP & Return states
   const [otpInput, setOtpInput] = useState('');
@@ -158,6 +318,43 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const [showFailReturnBox, setShowFailReturnBox] = useState(false);
   const [failReason, setFailReason] = useState('المستلم لا يرد على الهاتف');
   const [returnFee, setReturnFee] = useState(15);
+
+  // 4-Digit Trip Security PIN & Captain Cancel & 3-Min Movement Timer
+  const [tripPinInput, setTripPinInput] = useState('');
+  const [tripPinError, setTripPinError] = useState<string | null>(null);
+  const [bypassTripPinForTest, setBypassTripPinForTest] = useState(false);
+  const [showCancelModal, setShowCancelModal] = useState(false);
+  const [cancelReasonCategory, setCancelReasonCategory] = useState<
+    'no_valid_reason' | 'emergency_or_rider_unreachable'
+  >('no_valid_reason');
+  const [cancelNotes, setCancelNotes] = useState('');
+  const [cancelError, setCancelError] = useState<string | null>(null);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+
+  useEffect(() => {
+    setTripPinInput('');
+    setTripPinError(null);
+    setShowCancelModal(false);
+    setCancelError(null);
+    setCancelNotes('');
+  }, [activeDriverTrip?.id, activeDriverTrip?.status]);
+
+  useEffect(() => {
+    if (
+      !activeDriverTrip ||
+      activeDriverTrip.status !== 'driver_assigned' ||
+      activeDriverTrip.captainEnRouteConfirmed
+    ) {
+      return;
+    }
+    setNowMs(Date.now());
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    return () => clearInterval(timer);
+  }, [
+    activeDriverTrip?.id,
+    activeDriverTrip?.status,
+    activeDriverTrip?.captainEnRouteConfirmed,
+  ]);
 
   // Driver Registration Modal
   const [showRegisterModal, setShowRegisterModal] = useState(false);
@@ -266,6 +463,20 @@ export const DriverMode: React.FC<DriverModeProps> = ({
     setShowCaptainMapPicker(false);
   };
 
+  const handleCaptainMapPinSelect = (
+    place: KfsPlaceSuggestion,
+    _target: 'pickup' | 'dropoff' | 'captain'
+  ) => {
+    setCaptainLocationNotice(null);
+    onUpdateDriverLocation(currentDriver.id, {
+      zoneId: place.id,
+      zoneName: place.name,
+      centerName: place.centerName,
+      lat: place.lat,
+      lng: place.lng,
+    });
+  };
+
   const handleCaptainCenterChange = (nextCenterId: string) => {
     setCaptainLocationNotice(null);
     const centerObj = KFS_ADMIN_CENTERS_VECTOR.find((c) => c.center_id === nextCenterId);
@@ -300,16 +511,21 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const handleCaptainGps = () => {
     setCaptainLocationNotice(null);
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setCaptainLocationNotice('تعذر الوصول للـ GPS — اختر مركزك وقريتك من القائمة أو الخريطة.');
+      setCaptainLocationNotice(
+        'تعذر الوصول للـ GPS — اضغط «تحديد مكاني على الخريطة» أو اختر قريتك.'
+      );
       return;
     }
     setIsLocatingCaptainGps(true);
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         const { latitude, longitude } = pos.coords;
+        setLiveCaptainGpsCoords({ lat: latitude, lng: longitude });
         if (!isWithinKafrElSheikh(latitude, longitude)) {
           setIsLocatingCaptainGps(false);
-          setCaptainLocationNotice('موقعك الحالي خارج نطاق محافظة كفر الشيخ — حدد منطقتك يدوياً.');
+          setCaptainLocationNotice(
+            'موقعك الحالي خارج نطاق محافظة كفر الشيخ — استخدم «تحديد مكاني على الخريطة».'
+          );
           return;
         }
         const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
@@ -318,17 +534,109 @@ export const DriverMode: React.FC<DriverModeProps> = ({
           zoneId: resolved.id,
           zoneName: resolved.name,
           centerName: resolved.centerName,
-          lat: resolved.lat,
-          lng: resolved.lng,
+          lat: latitude,
+          lng: longitude,
         });
       },
       () => {
         setIsLocatingCaptainGps(false);
-        setCaptainLocationNotice('تعذر تحديد GPS تلقائياً — اختر مركزك وقريتك من القائمة أو الخريطة.');
+        setCaptainLocationNotice(
+          'تعذر تحديد GPS تلقائياً — اضغط «تحديد مكاني على الخريطة» لتثبيت موقعك.'
+        );
       },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
     );
   };
+
+  // Active Trip Map Coordinates & OSRM Live Route from Captain Pin to Rider Pickup Pin
+  const isActiveTripInProgress = Boolean(
+    activeDriverTrip &&
+      activeDriverTrip.status !== 'completed' &&
+      activeDriverTrip.status !== 'delivered' &&
+      activeDriverTrip.status !== 'returned'
+  );
+
+  const activeTripPickupPin = useMemo(() => {
+    if (!isActiveTripInProgress || !activeDriverTrip) return null;
+    const pCoords = resolveRequestPickupCoordinates(activeDriverTrip);
+    return {
+      lat: pCoords.lat,
+      lng: pCoords.lng,
+      label: `${getCenterById(activeDriverTrip.pickupCenterId).name} · ${
+        activeDriverTrip.pickupDistrict
+      }`,
+    };
+  }, [isActiveTripInProgress, activeDriverTrip]);
+
+  const activeTripDropoffPin = useMemo(() => {
+    if (!isActiveTripInProgress || !activeDriverTrip) return null;
+    const dropCenter = getCenterById(activeDriverTrip.dropoffCenterId);
+    const dropZone = findZoneNodeById(activeDriverTrip.dropoffZoneId);
+    return {
+      lat: activeDriverTrip.dropoffLat ?? dropZone?.lat ?? dropCenter.lat,
+      lng: activeDriverTrip.dropoffLng ?? dropZone?.lng ?? dropCenter.lng,
+      label: `${dropCenter.name} · ${activeDriverTrip.dropoffDistrict}`,
+    };
+  }, [isActiveTripInProgress, activeDriverTrip]);
+
+  const captainRouteKey = useMemo(() => {
+    if (!activeTripPickupPin) return null;
+    return `${captainCoords.lat.toFixed(4)},${captainCoords.lng.toFixed(
+      4
+    )}->${activeTripPickupPin.lat.toFixed(4)},${activeTripPickupPin.lng.toFixed(4)}`;
+  }, [captainCoords.lat, captainCoords.lng, activeTripPickupPin]);
+
+  useEffect(() => {
+    if (!activeTripPickupPin || !captainRouteKey) {
+      setCaptainOsrmRoute(null);
+      return;
+    }
+
+    const controller = new AbortController();
+    const timer = setTimeout(async () => {
+      const result = await fetchOsrmRoute(
+        { lat: captainCoords.lat, lng: captainCoords.lng },
+        { lat: activeTripPickupPin.lat, lng: activeTripPickupPin.lng },
+        controller.signal
+      );
+      if (!controller.signal.aborted) {
+        setCaptainOsrmRoute({
+          key: captainRouteKey,
+          ...result,
+        });
+      }
+    }, 150);
+
+    return () => {
+      clearTimeout(timer);
+      controller.abort();
+    };
+  }, [captainCoords.lat, captainCoords.lng, activeTripPickupPin, captainRouteKey]);
+
+  const captainPickupFallbackEst = useMemo(() => {
+    if (!activeTripPickupPin) return null;
+    return calculateKfsPlacesDistance(
+      { lat: captainCoords.lat, lng: captainCoords.lng },
+      { lat: activeTripPickupPin.lat, lng: activeTripPickupPin.lng }
+    );
+  }, [captainCoords.lat, captainCoords.lng, activeTripPickupPin]);
+
+  const captainPickupRouteGeometry =
+    captainOsrmRoute && captainRouteKey && captainOsrmRoute.key === captainRouteKey
+      ? captainOsrmRoute.geometry
+      : null;
+  const captainPickupRouteSource =
+    captainOsrmRoute && captainRouteKey && captainOsrmRoute.key === captainRouteKey
+      ? captainOsrmRoute.source
+      : 'haversine';
+  const captainToPickupDistanceKm =
+    captainOsrmRoute && captainRouteKey && captainOsrmRoute.key === captainRouteKey
+      ? captainOsrmRoute.distanceKm
+      : captainPickupFallbackEst?.distanceKm ?? null;
+  const captainToPickupMinutes =
+    captainOsrmRoute && captainRouteKey && captainOsrmRoute.key === captainRouteKey
+      ? captainOsrmRoute.estimatedMinutes
+      : captainPickupFallbackEst?.estimatedMinutes ?? null;
 
   const whatsappMessage = [
     `مرحباً إدارة Twsila (أحمد عبدالحميد)، أرغب في تأكيد شحن محفظتي:`,
@@ -353,9 +661,12 @@ export const DriverMode: React.FC<DriverModeProps> = ({
         <div className="bg-[#0B0F19] text-white p-4 space-y-3 shrink-0 border-b border-slate-800">
           <div className="flex items-center justify-between gap-2">
             <div className="flex items-center gap-2 min-w-0 flex-1">
-              <div className="w-9 h-9 rounded-xl bg-lime-400 text-slate-950 flex items-center justify-center font-extrabold text-sm shrink-0">
-                <VehicleIcon type={currentDriver.vehicleType} className="w-5 h-5" />
-              </div>
+              <CaptainAvatar
+                avatarUrl={currentDriver.avatarUrl}
+                name={currentDriver.name}
+                size="sm"
+                verified={currentDriver.docStatus === 'verified'}
+              />
               <div className="min-w-0 flex-1">
                 <label htmlFor="driver-select" className="sr-only">
                   اختر حساب الكابتن للتجربة
@@ -374,6 +685,22 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 </select>
               </div>
             </div>
+
+            <button
+              type="button"
+              onClick={() => setShowSupportChat(true)}
+              title="تواصل مع الإدارة"
+              aria-label="تواصل مع الإدارة"
+              className="relative min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-[#A6E22E]/40 text-[#A6E22E] text-[11px] font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+            >
+              <Headphones className="w-4 h-4 shrink-0" />
+              <span className="hidden sm:inline">الإدارة</span>
+              {unreadSupportCount > 0 && (
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#A6E22E] text-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center">
+                  {unreadSupportCount}
+                </span>
+              )}
+            </button>
 
             <button
               type="button"
@@ -450,17 +777,82 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowTopUpModal(true)}
-              className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-            >
-              <Plus className="w-3.5 h-3.5" />
-              <span>شحن المحفظة</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowTopUpModal(true)}
+                className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <Plus className="w-3.5 h-3.5" />
+                <span>شحن المحفظة</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowSupportChat(true)}
+                className="relative flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[#A6E22E] text-xs font-black whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+              >
+                <Headphones className="w-3.5 h-3.5" />
+                <span>تواصل مع الإدارة</span>
+                {unreadSupportCount > 0 && (
+                  <span className="px-1.5 py-0.2 rounded-full bg-[#A6E22E] text-[#0F172A] text-[10px] font-black font-mono-num">
+                    {unreadSupportCount}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
 
-          {/* Captain Active Zone & Proximity Selector */}
+          {/* Captain Reliability Score & Penalty Points Bar */}
+          {(() => {
+            const penaltyPts = currentDriver.penaltyPoints ?? 0;
+            const reliability = currentDriver.reliabilityScore ?? 100;
+            const accStatus = currentDriver.accountStatus ?? 'active';
+            return (
+              <div className="bg-slate-900/90 rounded-xl px-3.5 py-2 flex items-center justify-between gap-2 border border-slate-800 text-[11px]">
+                <div className="flex items-center gap-2 min-w-0">
+                  {accStatus === 'suspended_review' || accStatus === 'warning' ? (
+                    <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
+                  ) : (
+                    <ShieldCheck className="w-4 h-4 text-[#A6E22E] shrink-0" />
+                  )}
+                  <span className="text-slate-300 font-bold truncate">
+                    الالتزام:{' '}
+                    <strong className="text-white font-mono-num">{reliability}%</strong>
+                  </span>
+                  <span className="text-slate-500">·</span>
+                  <span className="text-slate-300 font-bold">
+                    نقاط الجزاء:{' '}
+                    <strong
+                      className={`font-mono-num ${
+                        penaltyPts >= (settings.penaltySuspendThreshold ?? 50)
+                          ? 'text-rose-400'
+                          : penaltyPts > 0
+                          ? 'text-amber-300'
+                          : 'text-[#A6E22E]'
+                      }`}
+                    >
+                      {penaltyPts}
+                    </strong>
+                  </span>
+                </div>
+                {accStatus === 'suspended_review' ? (
+                  <span className="px-2 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-700 text-[10px] font-black shrink-0">
+                    موقوف للمراجعة
+                  </span>
+                ) : accStatus === 'warning' ? (
+                  <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700 text-[10px] font-black shrink-0">
+                    تنبيه التزام
+                  </span>
+                ) : (
+                  <span className="text-[10px] font-bold text-[#A6E22E] shrink-0">
+                    حساب ممتاز
+                  </span>
+                )}
+              </div>
+            );
+          })()}
+
+          {/* Captain Active Zone, Proximity Radius (5/10/15 km) & Live Location Controls */}
           <div className="bg-slate-900 rounded-xl p-3 border border-slate-800 space-y-2">
             <div className="flex items-center justify-between gap-2">
               <div className="flex items-center gap-1.5 min-w-0">
@@ -469,9 +861,22 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   منطقتك: <strong className="text-white">{captainCoords.zoneLabel}</strong>
                 </span>
               </div>
-              <span className="text-[10px] font-black font-mono-num px-2 py-0.5 rounded-md bg-[#A6E22E]/20 text-[#A6E22E] shrink-0">
-                نطاق {matchRadiusKm} كم
-              </span>
+              <div className="flex items-center gap-1 shrink-0" role="group" aria-label="نطاق البحث">
+                {[5, 10, 15].map((rKm) => (
+                  <button
+                    key={rKm}
+                    type="button"
+                    onClick={() => onUpdateDriverRadius(currentDriver.id, rKm)}
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-black font-mono-num transition-colors cursor-pointer ${
+                      matchRadiusKm === rKm
+                        ? 'bg-[#A6E22E] text-[#0B0F19]'
+                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
+                    }`}
+                  >
+                    {rKm} كم
+                  </button>
+                ))}
+              </div>
             </div>
 
             <div className="grid grid-cols-2 gap-1.5">
@@ -518,7 +923,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 ) : (
                   <Crosshair className="w-3.5 h-3.5" />
                 )}
-                <span>تحديد موقعي GPS</span>
+                <span>موقعي الحالي GPS</span>
               </button>
               <button
                 type="button"
@@ -530,10 +935,10 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 }`}
               >
                 <MapPin className="w-3.5 h-3.5" />
-                <span>{showCaptainMapPicker ? 'إخفاء الخريطة' : 'اختر على الخريطة'}</span>
+                <span>{showCaptainMapPicker ? 'إخفاء الخريطة' : 'تحديد مكاني على الخريطة'}</span>
               </button>
               <div className="hidden lg:flex items-center justify-center text-[10px] font-semibold text-slate-400">
-                أو اضغط مباشرة على الخريطة ←
+                أو «تحديد مكاني على الخريطة» ←
               </div>
             </div>
 
@@ -547,9 +952,9 @@ export const DriverMode: React.FC<DriverModeProps> = ({
 
         {/* Scrollable Body */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50">
-          {showCaptainMapPicker && (
+          {showCaptainMapPicker && !isActiveTripInProgress && (
             <div className="lg:hidden">
-              <KafrElSheikhVectorMap
+              <TwsilaLiveMap
                 mode="captain"
                 compactMobile
                 captainLocation={{
@@ -560,7 +965,35 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   label: captainCoords.zoneLabel,
                 }}
                 captainRadiusKm={matchRadiusKm}
-                onSelectZoneNode={(node) => handleCaptainZoneNodeSelect(node)}
+                nearbyOrders={openRequests}
+                liveGpsCoords={liveCaptainGpsCoords}
+                onPinMoveSelect={handleCaptainMapPinSelect}
+                onQuickGps={handleCaptainGps}
+                isLocatingGps={isLocatingCaptainGps}
+              />
+            </div>
+          )}
+
+          {isActiveTripInProgress && activeDriverTrip && (
+            <div className="lg:hidden">
+              <TwsilaLiveMap
+                mode="captain"
+                compactMobile
+                isActiveTrip
+                captainLocation={{
+                  lat: captainCoords.lat,
+                  lng: captainCoords.lng,
+                  centerId: captainCoords.centerId,
+                  zoneId: captainCoords.zoneId,
+                  label: captainCoords.zoneLabel,
+                }}
+                activeTripPickup={activeTripPickupPin}
+                activeTripDropoff={activeTripDropoffPin}
+                routeGeometry={captainPickupRouteGeometry}
+                routeSource={captainPickupRouteSource}
+                liveGpsCoords={liveCaptainGpsCoords}
+                distanceKm={captainToPickupDistanceKm}
+                estimatedMinutes={captainToPickupMinutes}
                 onQuickGps={handleCaptainGps}
                 isLocatingGps={isLocatingCaptainGps}
               />
@@ -603,11 +1036,31 @@ export const DriverMode: React.FC<DriverModeProps> = ({
             <div className="bg-rose-50 border border-rose-200 rounded-2xl p-4 space-y-2">
               <div className="flex items-center gap-2 text-rose-900 font-extrabold text-sm">
                 <AlertTriangle className="w-5 h-5 text-rose-600" />
-                <span>تم إيقاف حساب الكابتن مؤقتاً</span>
+                <span>
+                  {currentDriver.accountStatus === 'suspended_review'
+                    ? 'تم إيقاف الحساب للمراجعة بسبب نقاط الجزاء / الشكاوى'
+                    : 'تم إيقاف حساب الكابتن مؤقتاً'}
+                </span>
               </div>
               <p className="text-xs text-rose-700">
-                يرجى تفعيل الحساب من جدول إدارة الكباتن في لوحة الإدارة.
+                نقاط الجزاء الحالية: {currentDriver.penaltyPoints ?? 0} · الشكاوى:{' '}
+                {currentDriver.complaintsCount ?? 0}. يرجى المراجعة وتفعيل الحساب من لوحة الإدارة.
               </p>
+            </div>
+          )}
+
+          {!isSuspended && currentDriver.accountStatus === 'warning' && (
+            <div className="bg-amber-50 border border-amber-300 rounded-2xl p-3.5 flex items-start gap-2.5">
+              <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+              <div className="space-y-0.5 text-xs">
+                <div className="font-extrabold text-amber-900">
+                  تنبيه التزام الكابتن ({currentDriver.penaltyPoints ?? 0} /{' '}
+                  {settings.penaltySuspendThreshold ?? 50} نقطة)
+                </div>
+                <p className="text-amber-800 leading-relaxed">
+                  يرجى التحرك فور قبول الطلب وعدم الإلغاء بدون عذر لتجنب الإيقاف التلقائي للمراجعة.
+                </p>
+              </div>
             </div>
           )}
 
@@ -627,8 +1080,21 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 </button>
               </div>
 
-              <div className="text-xs text-slate-500">
-                {lastReceipt.pickupLabel} ← {lastReceipt.dropoffLabel}
+              <div className="flex items-center gap-2.5 p-2.5 rounded-xl bg-slate-50 border border-slate-100">
+                <CaptainAvatar
+                  avatarUrl={lastReceipt.driverAvatarUrl || currentDriver.avatarUrl}
+                  name={lastReceipt.driverName || currentDriver.name}
+                  size="sm"
+                  verified
+                />
+                <div className="min-w-0">
+                  <div className="text-xs font-black text-slate-900 truncate">
+                    كابتن {lastReceipt.driverName || currentDriver.name}
+                  </div>
+                  <div className="text-[11px] text-slate-500 truncate">
+                    {lastReceipt.pickupLabel} ← {lastReceipt.dropoffLabel}
+                  </div>
+                </div>
               </div>
 
               <div className="bg-slate-50 rounded-xl p-3 space-y-2 text-xs border border-slate-100">
@@ -772,6 +1238,114 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   ملاحظة: {activeDriverTrip.notes}
                 </div>
               )}
+
+              {/* Payment Method, Cash Change & Trip Preferences Badges */}
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px]">
+                <span
+                  className={`inline-flex items-center gap-1 px-2.5 py-1 rounded-lg font-extrabold border ${
+                    activeDriverTrip.paymentMethod === 'instapay_vodafone'
+                      ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                      : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                  }`}
+                >
+                  <Banknote className="w-3.5 h-3.5" />
+                  <span>
+                    {activeDriverTrip.paymentMethod === 'instapay_vodafone'
+                      ? 'إنستاباي / فودافون كاش'
+                      : 'الدفع كاش'}
+                  </span>
+                </span>
+                {activeDriverTrip.paymentMethod !== 'instapay_vodafone' &&
+                  activeDriverTrip.cashChangePreference && (
+                    <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-100 text-slate-800 border border-slate-200 font-bold">
+                      {activeDriverTrip.cashChangePreference === 'exact_change'
+                        ? 'معاه فكة'
+                        : 'محتاج فكة (100/200)'}
+                    </span>
+                  )}
+                {(activeDriverTrip.tripPreferences || []).map((pref) => (
+                  <span
+                    key={pref}
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#A6E22E]/25 text-slate-900 border border-[#A6E22E]/60 font-extrabold"
+                  >
+                    {pref === 'ac' && <Snowflake className="w-3 h-3 text-sky-700" />}
+                    {pref === 'luggage' && <Briefcase className="w-3 h-3 text-amber-700" />}
+                    {pref === 'large_parcel' && <Package className="w-3 h-3 text-amber-700" />}
+                    {pref === 'round_trip' && <Repeat className="w-3 h-3 text-emerald-700" />}
+                    <span>{PREFERENCE_BADGE_MAP[pref]?.label || pref}</span>
+                  </span>
+                ))}
+              </div>
+
+              {/* 3-Minute Movement Countdown & En-Route Confirmation */}
+              {activeDriverTrip.status === 'driver_assigned' &&
+                (() => {
+                  const parsedAssignedAt = activeDriverTrip.assignedAt
+                    ? Date.parse(activeDriverTrip.assignedAt)
+                    : NaN;
+                  const assignedAtMs = Number.isFinite(parsedAssignedAt)
+                    ? parsedAssignedAt
+                    : nowMs;
+                  const elapsedSec = Math.max(0, Math.floor((nowMs - assignedAtMs) / 1000));
+                  const remainingSec = Math.max(0, 180 - elapsedSec);
+                  const mins = Math.floor(remainingSec / 60);
+                  const secs = remainingSec % 60;
+                  const formatted = `${mins}:${String(secs).padStart(2, '0')}`;
+
+                  if (activeDriverTrip.captainEnRouteConfirmed) {
+                    return (
+                      <div className="px-3 py-2 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center gap-2 text-xs font-extrabold text-emerald-800">
+                        <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
+                        <span>تم تأكيد بدء التحرك نحو نقطة الالتقاء</span>
+                      </div>
+                    );
+                  }
+
+                  return (
+                    <div
+                      className={`p-3 rounded-xl border space-y-2 ${
+                        activeDriverTrip.noMovementWarned || remainingSec <= 45
+                          ? 'bg-rose-50 border-rose-300'
+                          : 'bg-amber-50 border-amber-200'
+                      }`}
+                    >
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span
+                          className={`font-extrabold flex items-center gap-1.5 ${
+                            activeDriverTrip.noMovementWarned || remainingSec <= 45
+                              ? 'text-rose-900'
+                              : 'text-amber-900'
+                          }`}
+                        >
+                          <Clock className="w-4 h-4 shrink-0" />
+                          <span>
+                            {activeDriverTrip.noMovementWarned
+                              ? 'تحذير: لم تتحرك خلال 3 دقائق — جاري إعادة فتح الطلب!'
+                              : 'مهلة بدء التحرك نحو الراكب'}
+                          </span>
+                        </span>
+                        <span
+                          dir="ltr"
+                          className={`px-2 py-0.5 rounded-lg font-mono-num font-black text-xs ${
+                            activeDriverTrip.noMovementWarned || remainingSec <= 45
+                              ? 'bg-rose-600 text-white'
+                              : 'bg-amber-200 text-amber-950'
+                          }`}
+                        >
+                          {formatted}
+                        </span>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => onConfirmCaptainEnRoute?.(activeDriverTrip.id)}
+                        className="w-full h-9 rounded-lg bg-[#A6E22E] hover:bg-[#96d124] text-[#0B0F19] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                      >
+                        <Navigation className="w-3.5 h-3.5" />
+                        <span>بدأت التحرك نحو الراكب</span>
+                      </button>
+                    </div>
+                  );
+                })()}
 
               {/* Execution buttons split cleanly by Ride vs Parcel Delivery */}
               {activeDriverTrip.serviceType === 'delivery' ? (
@@ -942,13 +1516,73 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   )}
 
                   {activeDriverTrip.status === 'arrived' && (
-                    <button
-                      type="button"
-                      onClick={() => onUpdateTripStatus(activeDriverTrip.id, 'in_progress')}
-                      className="w-full h-12 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-extrabold cursor-pointer transition-colors"
-                    >
-                      بدء المشوار الآن
-                    </button>
+                    <div className="p-3.5 rounded-xl bg-slate-900 text-white space-y-3">
+                      <div className="flex items-center justify-between gap-2 text-xs">
+                        <span className="font-bold flex items-center gap-1.5 text-[#A6E22E]">
+                          <KeyRound className="w-4 h-4" />
+                          <span>كود أمان المشوار من الراكب (4 أرقام)</span>
+                        </span>
+                        {activeDriverTrip.tripPin && (
+                          <span className="text-[10px] text-slate-400 font-mono-num">
+                            (كود التجربة: {activeDriverTrip.tripPin})
+                          </span>
+                        )}
+                      </div>
+
+                      <div className="flex items-center gap-2">
+                        <input
+                          type="text"
+                          inputMode="numeric"
+                          maxLength={4}
+                          disabled={bypassTripPinForTest}
+                          value={tripPinInput}
+                          onChange={(e) => {
+                            setTripPinInput(e.target.value.replace(/\D/g, ''));
+                            setTripPinError(null);
+                          }}
+                          placeholder="0000"
+                          className="w-28 h-11 text-center text-lg font-mono-num font-black tracking-widest rounded-xl bg-slate-800 border border-slate-700 text-[#A6E22E] focus:outline-none focus:border-[#A6E22E] disabled:opacity-50"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const expected = activeDriverTrip.tripPin || '';
+                            if (
+                              !bypassTripPinForTest &&
+                              expected &&
+                              tripPinInput.trim() !== expected
+                            ) {
+                              setTripPinError(
+                                'كود الأمان غير صحيح — اطلب الـ 4 أرقام الظاهرة لدى الراكب.'
+                              );
+                              return;
+                            }
+                            setTripPinError(null);
+                            onUpdateTripStatus(activeDriverTrip.id, 'in_progress');
+                          }}
+                          className="flex-1 h-11 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black cursor-pointer transition-colors"
+                        >
+                          بدء المشوار الآن
+                        </button>
+                      </div>
+
+                      <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                        <input
+                          type="checkbox"
+                          checked={bypassTripPinForTest}
+                          onChange={(e) => {
+                            setBypassTripPinForTest(e.target.checked);
+                            setTripPinError(null);
+                          }}
+                          className="rounded border-slate-600 accent-[#A6E22E]"
+                        />
+                        <span>تخطي الكود (للتجربة السريعة)</span>
+                      </label>
+
+                      {tripPinError && (
+                        <p className="text-xs font-bold text-rose-400">{tripPinError}</p>
+                      )}
+                    </div>
                   )}
 
                   {activeDriverTrip.status === 'in_progress' && (
@@ -967,7 +1601,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     >
                       {completingTripId === activeDriverTrip.id
                         ? 'جاري تسوية المشوار...'
-                        : `إنهاء المشوار وتحصيل الكاش (${
+                        : `إنهاء المشوار وتحصيل (${
                             activeDriverTrip.finalFare ?? activeDriverTrip.offeredFare
                           } ج.م)`}
                     </button>
@@ -975,71 +1609,123 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 </div>
               )}
 
-              <div className="pt-2 border-t border-slate-100 space-y-2">
+              {(activeDriverTrip.status === 'driver_assigned' ||
+                activeDriverTrip.status === 'arrived' ||
+                activeDriverTrip.status === 'arrived_pickup') && (
                 <button
                   type="button"
-                  onClick={() => setShowChat((v) => !v)}
-                  className="w-full h-10 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                  onClick={() => {
+                    setCancelError(null);
+                    setShowCancelModal(true);
+                  }}
+                  className="w-full h-10 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-extrabold cursor-pointer transition-colors"
                 >
-                  <MessageSquare className="w-4 h-4 text-emerald-600" />
-                  <span>محادثة الراكب ({activeDriverTrip.chatMessages.length})</span>
+                  إلغاء الرحلة وإعادة فتح الطلب
                 </button>
+              )}
 
-                {showChat && (
-                  <div className="space-y-2">
-                    <div className="max-h-36 overflow-y-auto space-y-1.5 p-2 bg-slate-50 rounded-xl">
-                      {activeDriverTrip.chatMessages.length === 0 ? (
-                        <p className="text-[11px] text-slate-400 text-center py-2">
-                          لا توجد رسائل بعد
-                        </p>
-                      ) : (
-                        activeDriverTrip.chatMessages.map((msg) => (
-                          <div
-                            key={msg.id}
-                            className={`flex flex-col ${
-                              msg.sender === 'driver' ? 'items-start' : 'items-end'
-                            }`}
-                          >
-                            <div
-                              className={`px-3 py-1.5 rounded-xl text-xs ${
-                                msg.sender === 'driver'
-                                  ? 'bg-slate-900 text-white'
-                                  : 'bg-white border border-slate-200 text-slate-800'
-                              }`}
-                            >
-                              {msg.text}
-                            </div>
-                          </div>
-                        ))
-                      )}
-                    </div>
-                    <form
-                      onSubmit={(e) => {
-                        e.preventDefault();
-                        if (!chatText.trim()) return;
-                        onSendChat(activeDriverTrip.id, chatText.trim(), 'driver');
-                        setChatText('');
-                      }}
-                      className="flex items-center gap-2"
+              {/* Rider Phone Privacy Enforcement + Realtime In-App Chat Fallback */}
+              {(() => {
+                const isRiderPhoneHidden =
+                  activeDriverTrip.hidePhoneNumber !== false ||
+                  !activeDriverTrip.passengerPhone;
+                const totalMsgs = Math.max(
+                  orderMessages.length,
+                  activeDriverTrip.chatMessages.length
+                );
+
+                return (
+                  <div className="pt-2.5 border-t border-slate-100 space-y-2.5">
+                    {isRiderPhoneHidden ? (
+                      <div className="space-y-2">
+                        <div className="px-3 py-2 rounded-xl bg-slate-100 border border-slate-200 flex items-center gap-2 text-xs font-bold text-slate-700">
+                          <EyeOff className="w-4 h-4 text-slate-500 shrink-0" />
+                          <span>رقم مخفي لحماية الخصوصية</span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowChat(true);
+                            onMarkChatRead?.(activeDriverTrip.id);
+                          }}
+                          className="w-full min-h-[46px] rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] text-[#0F172A] text-xs font-black flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#A6E22E]/30 transition-colors"
+                        >
+                          <MessageSquare className="w-4 h-4" />
+                          <span>مراسلة الراكب (شات)</span>
+                          {unreadRiderMessagesCount > 0 ? (
+                            <span className="px-1.5 py-0.2 rounded-full bg-[#0F172A] text-[#A6E22E] text-[10px] font-mono-num animate-pulse">
+                              {unreadRiderMessagesCount}
+                            </span>
+                          ) : totalMsgs > 0 ? (
+                            <span className="text-[10px] font-mono-num opacity-80">
+                              ({totalMsgs})
+                            </span>
+                          ) : null}
+                        </button>
+                      </div>
+                    ) : (
+                      <div className="grid grid-cols-2 gap-2">
+                        <a
+                          href={`tel:${activeDriverTrip.passengerPhone}`}
+                          className="min-h-[44px] rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <Phone className="w-4 h-4 text-[#A6E22E]" />
+                          <span>اتصال ({activeDriverTrip.passengerPhone})</span>
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowChat(true);
+                            onMarkChatRead?.(activeDriverTrip.id);
+                          }}
+                          className="min-h-[44px] rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <MessageSquare className="w-4 h-4" />
+                          <span>شات</span>
+                          {unreadRiderMessagesCount > 0 ? (
+                            <span className="px-1.5 py-0.2 rounded-full bg-[#0F172A] text-[#A6E22E] text-[10px] font-mono-num animate-pulse">
+                              {unreadRiderMessagesCount}
+                            </span>
+                          ) : totalMsgs > 0 ? (
+                            <span className="text-[10px] font-mono-num opacity-80">
+                              ({totalMsgs})
+                            </span>
+                          ) : null}
+                        </button>
+                      </div>
+                    )}
+
+                    <TripChatDrawer
+                      isOpen={showChat}
+                      onClose={() => setShowChat(false)}
+                      orderId={activeDriverTrip.id}
+                      viewerRole="captain"
+                      counterpartName={activeDriverTrip.passengerName}
+                      hidePhoneNumber={isRiderPhoneHidden}
+                      orderMessages={orderMessages}
+                      legacyChatMessages={activeDriverTrip.chatMessages}
+                      onSendMessage={(text, quickTag) =>
+                        onSendChat(activeDriverTrip.id, text, 'driver', quickTag)
+                      }
+                      onMarkRead={() => onMarkChatRead?.(activeDriverTrip.id)}
+                    />
+
+                    <button
+                      type="button"
+                      onClick={() => setShowSupportChat(true)}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
                     >
-                      <input
-                        type="text"
-                        value={chatText}
-                        onChange={(e) => setChatText(e.target.value)}
-                        placeholder="أرسل رسالة للراكب..."
-                        className="flex-1 h-10 px-3 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-slate-900"
-                      />
-                      <button
-                        type="submit"
-                        aria-label="إرسال"
-                        className="w-10 h-10 rounded-xl bg-slate-900 text-white flex items-center justify-center cursor-pointer"
-                      >
-                        <Send className="w-4 h-4" />
-                      </button>
-                    </form>
+                      <Headphones className="w-4 h-4" />
+                      <span>تواصل مع الإدارة بخصوص الرحلة #{activeDriverTrip.id}</span>
+                      {unreadSupportCount > 0 && (
+                        <span className="px-1.5 py-0.5 rounded-full bg-[#A6E22E] text-[#0F172A] text-[10px] font-black font-mono-num">
+                          {unreadSupportCount}
+                        </span>
+                      )}
+                    </button>
                   </div>
-                )}
-              </div>
+                );
+              })()}
             </div>
           ) : (
             /* AVAILABLE RIDE REQUESTS FEED */
@@ -1228,6 +1914,49 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                         <div className="text-[11px] text-slate-600">ملاحظة: {req.notes}</div>
                       )}
 
+                      {/* Payment & Trip Preferences Badges on Incoming Offer Card */}
+                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
+                        <span
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-extrabold border ${
+                            req.paymentMethod === 'instapay_vodafone'
+                              ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
+                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
+                          }`}
+                        >
+                          <Banknote className="w-3 h-3" />
+                          <span>
+                            {req.paymentMethod === 'instapay_vodafone'
+                              ? 'إنستاباي / فودافون كاش'
+                              : 'كاش'}
+                          </span>
+                        </span>
+                        {req.paymentMethod !== 'instapay_vodafone' && req.cashChangePreference && (
+                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 font-bold">
+                            {req.cashChangePreference === 'exact_change'
+                              ? 'معاه فكة'
+                              : 'محتاج فكة (100/200)'}
+                          </span>
+                        )}
+                        {(req.tripPreferences || []).map((pref) => (
+                          <span
+                            key={pref}
+                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#A6E22E]/25 text-slate-900 border border-[#A6E22E]/60 font-extrabold"
+                          >
+                            {pref === 'ac' && <Snowflake className="w-2.5 h-2.5 text-sky-700" />}
+                            {pref === 'luggage' && (
+                              <Briefcase className="w-2.5 h-2.5 text-amber-700" />
+                            )}
+                            {pref === 'large_parcel' && (
+                              <Package className="w-2.5 h-2.5 text-amber-700" />
+                            )}
+                            {pref === 'round_trip' && (
+                              <Repeat className="w-2.5 h-2.5 text-emerald-700" />
+                            )}
+                            <span>{PREFERENCE_BADGE_MAP[pref]?.label || pref}</span>
+                          </span>
+                        ))}
+                      </div>
+
                       {isToktokIntercityBlocked ? (
                         <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-900">
                           مشوار سفر بين المراكز — غير متاح لفئة التوكتوك
@@ -1349,22 +2078,30 @@ export const DriverMode: React.FC<DriverModeProps> = ({
 
       {/* Desktop Companion Panel */}
       <aside className="hidden lg:flex flex-1 max-w-xl flex-col gap-5">
-        {activeDriverTrip ? (
-          <RouteSchematic
-            tripScope={activeDriverTrip.tripScope}
-            pickupCenterId={activeDriverTrip.pickupCenterId}
-            pickupDistrict={activeDriverTrip.pickupDistrict}
-            pickupLandmark={activeDriverTrip.pickupLandmark}
-            dropoffCenterId={activeDriverTrip.dropoffCenterId}
-            dropoffDistrict={activeDriverTrip.dropoffDistrict}
-            dropoffLandmark={activeDriverTrip.dropoffLandmark}
-            distanceKm={activeDriverTrip.distanceKm}
-            estimatedMinutes={activeDriverTrip.estimatedMinutes}
+        {isActiveTripInProgress && activeDriverTrip ? (
+          <TwsilaLiveMap
+            mode="captain"
             isActiveTrip
+            captainLocation={{
+              lat: captainCoords.lat,
+              lng: captainCoords.lng,
+              centerId: captainCoords.centerId,
+              zoneId: captainCoords.zoneId,
+              label: captainCoords.zoneLabel,
+            }}
+            activeTripPickup={activeTripPickupPin}
+            activeTripDropoff={activeTripDropoffPin}
+            routeGeometry={captainPickupRouteGeometry}
+            routeSource={captainPickupRouteSource}
+            liveGpsCoords={liveCaptainGpsCoords}
+            distanceKm={captainToPickupDistanceKm}
+            estimatedMinutes={captainToPickupMinutes}
+            onQuickGps={handleCaptainGps}
+            isLocatingGps={isLocatingCaptainGps}
           />
         ) : (
           <>
-            <KafrElSheikhVectorMap
+            <TwsilaLiveMap
               mode="captain"
               captainLocation={{
                 lat: captainCoords.lat,
@@ -1374,7 +2111,9 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 label: captainCoords.zoneLabel,
               }}
               captainRadiusKm={matchRadiusKm}
-              onSelectZoneNode={(node) => handleCaptainZoneNodeSelect(node)}
+              nearbyOrders={openRequests}
+              liveGpsCoords={liveCaptainGpsCoords}
+              onPinMoveSelect={handleCaptainMapPinSelect}
               onQuickGps={handleCaptainGps}
               isLocatingGps={isLocatingCaptainGps}
             />
@@ -1389,11 +2128,17 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   ★ {currentDriver.rating} ({currentDriver.ratingCount} تقييم)
                 </span>
               </div>
-              <div className="grid grid-cols-3 gap-3 pt-1">
+              <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
                 <div className="p-3 rounded-xl bg-slate-800/80 border border-slate-700/60">
                   <div className="text-[11px] text-slate-400">الفئة والموديل</div>
                   <div className="text-xs font-bold mt-0.5 truncate">
                     {currentVehicleOpt.shortName} · {currentDriver.carModel}
+                  </div>
+                </div>
+                <div className="p-3 rounded-xl bg-slate-800/80 border border-slate-700/60">
+                  <div className="text-[11px] text-slate-400">نسبة الالتزام</div>
+                  <div className="text-sm font-extrabold font-mono-num text-[#A6E22E] mt-0.5">
+                    {currentDriver.reliabilityScore ?? 100}% ({currentDriver.penaltyPoints ?? 0} جزاء)
                   </div>
                 </div>
                 <div className="p-3 rounded-xl bg-slate-800/80 border border-slate-700/60">
@@ -1782,6 +2527,154 @@ export const DriverMode: React.FC<DriverModeProps> = ({
             </div>
           </div>
         </div>
+      )}
+
+      {/* Captain Cancel Trip & Penalty Warning Modal */}
+      {showCancelModal && activeDriverTrip && (
+        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <ShieldAlert className="w-5 h-5 text-rose-600" />
+                <h3 className="text-base font-extrabold text-slate-900">
+                  إلغاء الرحلة #{activeDriverTrip.id}
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowCancelModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="space-y-2.5 text-xs">
+              <label
+                className={`block p-3 rounded-xl border cursor-pointer transition-colors ${
+                  cancelReasonCategory === 'no_valid_reason'
+                    ? 'bg-rose-50 border-rose-400 text-rose-950'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-extrabold">
+                  <input
+                    type="radio"
+                    name="captainCancelReason"
+                    checked={cancelReasonCategory === 'no_valid_reason'}
+                    onChange={() => {
+                      setCancelReasonCategory('no_valid_reason');
+                      setCancelError(null);
+                    }}
+                    className="accent-rose-600"
+                  />
+                  <span>إلغاء بدون عذر قهري / تغيير رأي</span>
+                </div>
+                <p className="text-[11px] text-rose-700 mt-1 mr-5">
+                  سيتم خصم{' '}
+                  <strong className="font-mono-num">
+                    {settings.unjustifiedCancelPenaltyPoints ?? 10} نقاط
+                  </strong>{' '}
+                  من تقييم التزامك فوراً وإعادة فتح الطلب للراكب مجاناً.
+                </p>
+              </label>
+
+              <label
+                className={`block p-3 rounded-xl border cursor-pointer transition-colors ${
+                  cancelReasonCategory === 'emergency_or_rider_unreachable'
+                    ? 'bg-amber-50 border-amber-400 text-amber-950'
+                    : 'bg-slate-50 border-slate-200 text-slate-700'
+                }`}
+              >
+                <div className="flex items-center gap-2 font-extrabold">
+                  <input
+                    type="radio"
+                    name="captainCancelReason"
+                    checked={cancelReasonCategory === 'emergency_or_rider_unreachable'}
+                    onChange={() => {
+                      setCancelReasonCategory('emergency_or_rider_unreachable');
+                      setCancelError(null);
+                    }}
+                    className="accent-amber-600"
+                  />
+                  <span>الراكب لا يرد / عطل طارئ في المركبة</span>
+                </div>
+                <p className="text-[11px] text-amber-800 mt-1 mr-5">
+                  يتطلب كتابة السبب بوضوح لتجنب خصم النقاط (تُراجع من الإدارة).
+                </p>
+              </label>
+
+              <div>
+                <label className="block text-xs font-bold text-slate-700 mb-1">
+                  توضيح السبب {cancelReasonCategory === 'emergency_or_rider_unreachable' ? '(إجباري)' : '(اختياري)'}
+                </label>
+                <textarea
+                  rows={2}
+                  value={cancelNotes}
+                  onChange={(e) => {
+                    setCancelNotes(e.target.value);
+                    setCancelError(null);
+                  }}
+                  placeholder="اكتب السبب باختصار..."
+                  className="w-full p-2.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-slate-900"
+                />
+              </div>
+
+              {cancelError && (
+                <p className="text-xs font-bold text-rose-600">{cancelError}</p>
+              )}
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => {
+                  if (
+                    cancelReasonCategory === 'emergency_or_rider_unreachable' &&
+                    cancelNotes.trim().length < 5
+                  ) {
+                    setCancelError('يرجى كتابة سبب واضح لا يقل عن 5 أحرف.');
+                    return;
+                  }
+                  onCaptainCancelTrip?.(
+                    activeDriverTrip.id,
+                    currentDriver.id,
+                    cancelReasonCategory,
+                    cancelNotes.trim()
+                  );
+                  setShowCancelModal(false);
+                }}
+                className="h-11 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black cursor-pointer"
+              >
+                تأكيد الإلغاء وإعادة الفتح
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowCancelModal(false)}
+                className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                تراجع والالتزام بالرحلة
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {onSendSupportMessage && (
+        <SupportChatModal
+          isOpen={showSupportChat}
+          onClose={() => setShowSupportChat(false)}
+          userRole="captain"
+          userId={currentDriver.id}
+          userName={currentDriver.name}
+          userPhone={currentDriver.phone}
+          activeOrderId={activeDriverTrip?.id}
+          threads={captainSupportThreads}
+          messagesByThreadId={supportMessagesByThreadId}
+          onSendMessage={onSendSupportMessage}
+          onMarkThreadRead={(threadId) => onMarkSupportThreadRead?.(threadId)}
+          onUpdateThreadTopic={onUpdateSupportThreadTopic}
+        />
       )}
     </div>
   );

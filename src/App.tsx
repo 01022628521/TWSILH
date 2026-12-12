@@ -23,21 +23,35 @@ import {
   INITIAL_TRANSACTIONS,
 } from './data/seedData';
 import { resolveGsheetWebhookUrl, sendToGoogleSheets } from './lib/gsheetsSync';
+import { sanitizeSupportAttachmentUrl } from './lib/supportAttachment';
 import { SupabaseRealtimeStatus, supabase } from './lib/supabase';
 import {
   RowRecord,
   SupabaseSchemaHints,
   fetchAllSupabaseState,
   mapRowToDriver,
+  mapRowToComplaint,
   mapRowToOffer,
+  mapRowToOrderMessage,
+  mapRowToPenaltyLog,
   mapRowToRide,
   mapRowToSettings,
+  mapRowToSupportMessage,
+  mapRowToSupportThread,
   mapRowToTx,
   seedEmptySupabaseTables,
+  syncInsertOrderMessage,
+  syncInsertPenaltyLog,
+  syncInsertSupportMessage,
+  syncMarkOrderMessagesRead,
+  syncMarkSupportMessagesRead,
   syncUpsertDriver,
   syncUpsertOffers,
+  syncUpsertRegistrationRequest,
+  syncUpsertRiderComplaint,
   syncUpsertRide,
   syncUpsertSettings,
+  syncUpsertSupportThread,
   syncUpsertTransaction,
 } from './lib/supabaseSync';
 import { NotificationDispatcher } from './notifications/dispatcher';
@@ -62,25 +76,48 @@ import {
 import {
   AppRole,
   AuthSession,
+  CaptainPenaltyLog,
+  CaptainReliabilityStatus,
+  CashChangePreference,
   CompletedTrip,
   Driver,
   DriverDocStatus,
   DriverOffer,
   FeePayer,
+  OrderMessage,
+  OrderPaymentMethod,
+  PenaltyReasonType,
   PlatformSettings,
   RegistrationApprovalRequest,
   RegistrationAuditEntry,
   RegistrationRole,
   RideRequest,
+  RiderComplaint,
+  RiderComplaintCategory,
   ServiceType,
   StaffProfile,
+  SupportMessage,
+  SupportThread,
+  SupportUserRole,
   TopUpMethod,
+  TripPreferenceTag,
   TripReceipt,
   TripScope,
   TripStatus,
   VehicleType,
   WalletTransaction,
 } from './types';
+
+function calcDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const R = 6371;
+  const dLat = toRad(lat2 - lat1);
+  const dLng = toRad(lng2 - lng1);
+  const a =
+    Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 
 function upsertById<T extends { id: string }>(list: T[], item: T, prepend = true): T[] {
   const exists = list.some((entry) => entry.id === item.id);
@@ -92,6 +129,8 @@ function upsertById<T extends { id: string }>(list: T[], item: T, prepend = true
 
 const STORAGE_KEY = 'twsilh_kfs_state_v3';
 const LEGACY_STORAGE_KEY = 'tawseela_kfs_state_v2';
+const SUPPORT_THREADS_KEY = 'twsilh_support_threads_v1';
+const SUPPORT_MESSAGES_KEY = 'twsilh_support_messages_v1';
 
 interface PersistedState {
   drivers: Driver[];
@@ -106,6 +145,8 @@ interface PersistedState {
   authSession: AuthSession;
   registrationRequests: RegistrationApprovalRequest[];
   registrationAuditLog: RegistrationAuditEntry[];
+  penaltyLogs: CaptainPenaltyLog[];
+  riderComplaints: RiderComplaint[];
 }
 
 function getFormattedNow(): string {
@@ -166,6 +207,8 @@ function loadInitialState(): PersistedState {
           registrationAuditLog: Array.isArray(parsed.registrationAuditLog)
             ? parsed.registrationAuditLog
             : [],
+          penaltyLogs: Array.isArray(parsed.penaltyLogs) ? parsed.penaltyLogs : [],
+          riderComplaints: Array.isArray(parsed.riderComplaints) ? parsed.riderComplaints : [],
           settings: {
             ...INITIAL_SETTINGS,
             ...parsed.settings,
@@ -189,6 +232,8 @@ function loadInitialState(): PersistedState {
     authSession: DEFAULT_AUTH_SESSION,
     registrationRequests: [],
     registrationAuditLog: [],
+    penaltyLogs: [],
+    riderComplaints: [],
   };
 }
 
@@ -212,10 +257,43 @@ export default function App() {
   const [pushPermission, setPushPermission] = useState<
     NotificationPermission | 'unsupported'
   >(getBrowserPushPermission);
+  const [orderMessagesByOrderId, setOrderMessagesByOrderId] = useState<
+    Record<string, OrderMessage[]>
+  >({});
+  const [supportThreads, setSupportThreads] = useState<SupportThread[]>(() => {
+    try {
+      const raw = localStorage.getItem(SUPPORT_THREADS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) return parsed as SupportThread[];
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return [];
+  });
+  const [supportMessagesByThreadId, setSupportMessagesByThreadId] = useState<
+    Record<string, SupportMessage[]>
+  >(() => {
+    try {
+      const raw = localStorage.getItem(SUPPORT_MESSAGES_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw);
+        if (parsed && typeof parsed === 'object') {
+          return parsed as Record<string, SupportMessage[]>;
+        }
+      }
+    } catch {
+      // ignore storage errors
+    }
+    return {};
+  });
 
   const completingIdsRef = useRef<Set<string>>(new Set());
   const soundEnabledRef = useRef(soundEnabled);
   soundEnabledRef.current = soundEnabled;
+  const supportThreadsRef = useRef<SupportThread[]>(supportThreads);
+  supportThreadsRef.current = supportThreads;
 
   const presenceRef = useRef<ClientPresence>({
     user_id: 'guest',
@@ -228,10 +306,23 @@ export default function App() {
     driversCamel: false,
     ridesCamel: false,
     offersCamel: false,
+    orderMessagesCamel: false,
     txCamel: false,
     settingsCamel: false,
     settingsRowId: 'platform_config',
   });
+  const captainProximityRef = useRef<{
+    selectedDriver: Driver | null;
+    radiusKm: number;
+    minWalletLimit: number;
+    activeRole: AppRole;
+  }>({
+    selectedDriver: null,
+    radiusKm: 10,
+    minWalletLimit: 0,
+    activeRole: 'passenger',
+  });
+  const alertedRealtimeRideIdsRef = useRef<Set<string>>(new Set());
 
   useEffect(() => {
     try {
@@ -240,6 +331,25 @@ export default function App() {
       // ignore quota errors
     }
   }, [state]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SUPPORT_THREADS_KEY, JSON.stringify(supportThreads));
+    } catch {
+      // ignore quota errors
+    }
+  }, [supportThreads]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        SUPPORT_MESSAGES_KEY,
+        JSON.stringify(supportMessagesByThreadId)
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }, [supportMessagesByThreadId]);
 
   const showToast = useCallback((msg: string) => {
     setToastMsg(msg);
@@ -532,6 +642,42 @@ export default function App() {
       return;
     }
 
+    if (res.orderMessages.length > 0) {
+      const grouped: Record<string, OrderMessage[]> = {};
+      for (const m of res.orderMessages) {
+        if (!grouped[m.orderId]) grouped[m.orderId] = [];
+        grouped[m.orderId].push(m);
+      }
+      setOrderMessagesByOrderId(grouped);
+    }
+
+    if (res.supportThreads.length > 0) {
+      setSupportThreads((prev) => {
+        const merged = [...prev];
+        for (const t of res.supportThreads) {
+          const idx = merged.findIndex((item) => item.id === t.id);
+          if (idx === -1) merged.push(t);
+          else merged[idx] = t;
+        }
+        return merged;
+      });
+    }
+
+    if (res.supportMessages.length > 0) {
+      setSupportMessagesByThreadId((prev) => {
+        const next: Record<string, SupportMessage[]> = { ...prev };
+        for (const m of res.supportMessages) {
+          const existing = next[m.threadId] || [];
+          if (!existing.some((item) => item.id === m.id)) {
+            next[m.threadId] = [...existing, m].sort(
+              (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+            );
+          }
+        }
+        return next;
+      });
+    }
+
     setState((prev) => {
       const nextDrivers = res.drivers.length > 0 ? res.drivers : prev.drivers;
       const validDriverId = nextDrivers.some((d) => d.id === prev.selectedDriverId)
@@ -546,6 +692,9 @@ export default function App() {
         completedTrips: res.completedTrips,
         passengerOffers: res.offers,
         transactions: res.transactions,
+        penaltyLogs: res.penaltyLogs.length > 0 ? res.penaltyLogs : prev.penaltyLogs,
+        riderComplaints:
+          res.riderComplaints.length > 0 ? res.riderComplaints : prev.riderComplaints,
         settings: res.settings ?? prev.settings,
         selectedDriverId: validDriverId,
       };
@@ -601,6 +750,60 @@ export default function App() {
             return;
           }
           const { ride, completedTrip } = mapRowToRide(payload.new as RowRecord);
+          if (
+            ride.status === 'bidding' &&
+            (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') &&
+            !alertedRealtimeRideIdsRef.current.has(ride.id)
+          ) {
+            const ctx = captainProximityRef.current;
+            const drv = ctx.selectedDriver;
+            if (
+              drv &&
+              drv.status === 'active' &&
+              drv.isOnline &&
+              !isDriverWalletBlocked(drv.walletBalance, ctx.minWalletLimit) &&
+              drv.vehicleType === ride.vehicleType
+            ) {
+              const prox = evaluateCaptainProximity(drv, ride, ctx.radiusKm);
+              if (prox.eligible) {
+                alertedRealtimeRideIdsRef.current.add(ride.id);
+                const isDeliveryOrder = ride.serviceType === 'delivery';
+                const pickupSum = `${getCenterById(ride.pickupCenterId).name} - ${ride.pickupDistrict}`;
+                const dropoffSum = `${getCenterById(ride.dropoffCenterId).name} - ${ride.dropoffDistrict}`;
+                emitNotification(
+                  isDeliveryOrder ? 'captain.delivery.matched' : 'captain.request.matched',
+                  {
+                    targetUserId: drv.id,
+                    targetRole: 'captain',
+                    serviceType: isDeliveryOrder ? 'delivery' : 'ride',
+                    stateVersion: ride.stateVersion ?? 1,
+                    dedupeKey: `rt_match:${ride.id}:${drv.id}`,
+                    metadata: {
+                      order_id: ride.id,
+                      zone_name: getCenterById(ride.pickupCenterId).name,
+                      pickup_summary: pickupSum,
+                      dropoff_summary: dropoffSum,
+                      distance_km: ride.distanceKm,
+                      pickup_distance_km: prox.distanceKm,
+                      captain_zone: prox.driverZoneLabel,
+                      fare: ride.offeredFare,
+                      parcel_summary: ride.parcelSummary,
+                      cod_amount: ride.codAmount ?? 0,
+                      service_label: isDeliveryOrder ? 'توصيل طرد' : 'مشوار',
+                      cod_indicator: ride.codEnabled
+                        ? `COD ${ride.codAmount ?? 0} ج.م`
+                        : 'كاش مباشر',
+                    },
+                  }
+                );
+                if (ctx.activeRole === 'driver') {
+                  showToast(
+                    `طلب جديد في نطاقك (${prox.distanceKm} كم): ${ride.pickupDistrict} (${ride.offeredFare} ج.م)`
+                  );
+                }
+              }
+            }
+          }
           setState((prev) => {
             if (
               ride.status === 'completed' ||
@@ -697,6 +900,157 @@ export default function App() {
           }));
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'order_messages' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const incoming = mapRowToOrderMessage(payload.new as RowRecord);
+          if (!incoming.orderId) return;
+          let isBrandNew = false;
+          setOrderMessagesByOrderId((prev) => {
+            const existing = prev[incoming.orderId] || [];
+            const idx = existing.findIndex((m) => m.id === incoming.id);
+            if (idx === -1) {
+              isBrandNew = true;
+              return {
+                ...prev,
+                [incoming.orderId]: [...existing, incoming],
+              };
+            }
+            const copy = [...existing];
+            copy[idx] = incoming;
+            return {
+              ...prev,
+              [incoming.orderId]: copy,
+            };
+          });
+
+          if (payload.eventType === 'INSERT' && isBrandNew) {
+            const ctx = captainProximityRef.current;
+            const isForActiveViewer =
+              (ctx.activeRole === 'passenger' && incoming.senderRole === 'captain') ||
+              (ctx.activeRole === 'driver' && incoming.senderRole === 'rider');
+            if (isForActiveViewer) {
+              showToast(`رسالة جديدة من ${incoming.senderName}: ${incoming.messageText}`);
+            }
+            emitNotification('trip.chat.message_received', {
+              targetUserId:
+                incoming.senderRole === 'captain' ? 'passenger' : ctx.selectedDriver?.id || 'driver',
+              targetRole: incoming.senderRole === 'captain' ? 'sender_rider' : 'captain',
+              serviceType: 'ride',
+              stateVersion: Date.now(),
+              dedupeKey: `chat:${incoming.id}`,
+              metadata: {
+                order_id: incoming.orderId,
+                sender_name: incoming.senderName,
+                message_preview: incoming.messageText,
+              },
+            });
+          }
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'captain_penalty_logs' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const incoming = mapRowToPenaltyLog(payload.new as RowRecord);
+          setState((prev) => ({
+            ...prev,
+            penaltyLogs: upsertById(prev.penaltyLogs, incoming, true),
+          }));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'rider_complaints' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const incoming = mapRowToComplaint(payload.new as RowRecord);
+          setState((prev) => ({
+            ...prev,
+            riderComplaints: upsertById(prev.riderComplaints, incoming, true),
+          }));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'support_threads' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const incoming = mapRowToSupportThread(payload.new as RowRecord);
+          setSupportThreads((prev) => upsertById(prev, incoming, true));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'support_messages' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') return;
+          const incoming = mapRowToSupportMessage(payload.new as RowRecord);
+          let isBrandNew = false;
+          setSupportMessagesByThreadId((prev) => {
+            const existing = prev[incoming.threadId] || [];
+            const idx = existing.findIndex((m) => m.id === incoming.id);
+            if (idx === -1) {
+              isBrandNew = true;
+              return {
+                ...prev,
+                [incoming.threadId]: [...existing, incoming].sort(
+                  (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+                ),
+              };
+            }
+            const copy = [...existing];
+            copy[idx] = incoming;
+            return {
+              ...prev,
+              [incoming.threadId]: copy,
+            };
+          });
+
+          if (payload.eventType === 'INSERT' && isBrandNew) {
+            const ctx = captainProximityRef.current;
+            if (incoming.senderRole === 'admin') {
+              if (ctx.activeRole !== 'admin') {
+                showToast(`رد جديد من الإدارة: ${incoming.messageText}`);
+              }
+              emitNotification('user.support.admin_replied', {
+                targetUserId: incoming.threadId,
+                targetRole: 'sender_rider',
+                serviceType: 'ride',
+                stateVersion: Date.now(),
+                dedupeKey: `support_out:${incoming.id}`,
+                metadata: {
+                  thread_id: incoming.threadId,
+                  message_preview: incoming.messageText.slice(0, 80),
+                },
+              });
+            } else {
+              if (ctx.activeRole === 'admin') {
+                showToast(
+                  `رسالة دعم جديدة من ${incoming.senderName || 'مستخدم'}: ${incoming.messageText}`
+                );
+              }
+              emitNotification('admin.support.new_message', {
+                targetUserId: 'admin',
+                targetRole: 'admin',
+                serviceType: 'ride',
+                stateVersion: Date.now(),
+                dedupeKey: `support_in:${incoming.id}`,
+                metadata: {
+                  thread_id: incoming.threadId,
+                  sender_name: incoming.senderName || 'مستخدم',
+                  user_role_label:
+                    incoming.senderRole === 'captain' ? 'كابتن' : 'راكب',
+                  message_preview: incoming.messageText.slice(0, 80),
+                },
+              });
+            }
+          }
+        }
+      )
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
           setRealtimeStatus('connected');
@@ -708,7 +1062,7 @@ export default function App() {
     return () => {
       void client.removeChannel(channel);
     };
-  }, [hydrateFromSupabase]);
+  }, [hydrateFromSupabase, emitNotification, showToast]);
 
   const handleResetDemo = () => {
     if (dispatcherRef.current) {
@@ -733,6 +1087,8 @@ export default function App() {
       authSession: state.authSession,
       registrationRequests: [],
       registrationAuditLog: [],
+      penaltyLogs: [],
+      riderComplaints: [],
     };
     setState(fresh);
     setLastReceipt(null);
@@ -746,6 +1102,7 @@ export default function App() {
     requested_role: RegistrationRole;
     full_name: string;
     phone_or_email: string;
+    avatar_url?: string;
     submitted_documents_or_details: RegistrationApprovalRequest['submitted_documents_or_details'];
     customIp?: string;
   }) => {
@@ -762,10 +1119,13 @@ export default function App() {
       requested_role: payload.requested_role,
       full_name: payload.full_name,
       phone_or_email: payload.phone_or_email,
+      avatar_url: payload.avatar_url || payload.submitted_documents_or_details.avatarUrl,
       submitted_documents_or_details: payload.submitted_documents_or_details,
       device_info: deviceInfo,
       ip_address: ipAddress,
     });
+
+    void syncUpsertRegistrationRequest(res.request);
 
     const nextRequests = gate.getAllRequests();
     const nextAudit = [...gate.getAuditLog()];
@@ -829,6 +1189,7 @@ export default function App() {
           walletBalance: bonusAmount,
           status: 'active',
           isOnline: true,
+          avatarUrl: approvedReq.avatar_url || details.avatarUrl,
           licenseImageDataUrl: details.licenseImageDataUrl,
           licenseFileName: details.licenseFileName,
           docStatus: 'verified',
@@ -891,6 +1252,7 @@ export default function App() {
       });
     }
 
+    void syncUpsertRegistrationRequest(approvedReq);
     showToast(`تم اعتماد حساب ${approvedReq.full_name} وتفعيله بنجاح`);
   };
 
@@ -904,6 +1266,9 @@ export default function App() {
       return;
     }
 
+    if (res.request) {
+      void syncUpsertRegistrationRequest(res.request);
+    }
     const nextRequests = gate.getAllRequests();
     const nextAudit = [...gate.getAuditLog()];
     setState((prev) => ({
@@ -1220,6 +1585,7 @@ export default function App() {
         requestId: request.id,
         driverId: idx === 0 && matchingReal ? matchingReal.id : `sim-${request.vehicleType}-${idx}`,
         driverName: idx === 0 && matchingReal ? matchingReal.name : sim.name,
+        avatarUrl: idx === 0 && matchingReal ? matchingReal.avatarUrl : undefined,
         carModel: idx === 0 && matchingReal ? matchingReal.carModel : sim.model,
         plateNumber: idx === 0 && matchingReal ? matchingReal.plateNumber : sim.plate,
         carColor: idx === 0 && matchingReal ? matchingReal.carColor : sim.color,
@@ -1263,6 +1629,10 @@ export default function App() {
     codEnabled?: boolean;
     codAmount?: number;
     feePayer?: FeePayer;
+    hidePhoneNumber?: boolean;
+    tripPreferences?: TripPreferenceTag[];
+    paymentMethod?: OrderPaymentMethod;
+    cashChangePreference?: CashChangePreference;
   }) => {
     const fallbackEst = estimateKfsRoute({
       tripScope: payload.tripScope,
@@ -1289,9 +1659,15 @@ export default function App() {
     const sanitizedFare = Math.max(10, Math.round(Number(payload.offeredFare) || 0));
     const passengerName = state.authSession.passenger?.name || 'أنت (الراكب)';
     const passengerPhone = state.authSession.passenger?.phone;
+    const hidePhoneNumber =
+      payload.hidePhoneNumber ??
+      state.authSession.passenger?.defaultHidePhoneNumber ??
+      true;
     const isDelivery = payload.serviceType === 'delivery';
     const orderId = `${isDelivery ? 'PKG' : 'REQ'}-${Math.floor(100 + Math.random() * 899)}`;
     const otpCode = isDelivery ? String(Math.floor(1000 + Math.random() * 9000)) : undefined;
+    const tripPin = String(Math.floor(1000 + Math.random() * 9000));
+    const paymentMethod: OrderPaymentMethod = payload.paymentMethod ?? 'cash';
 
     const newReq: RideRequest = {
       id: orderId,
@@ -1299,6 +1675,7 @@ export default function App() {
       stateVersion: 1,
       passengerName,
       passengerPhone,
+      hidePhoneNumber,
       passengerRating: 4.9,
       tripScope: payload.tripScope,
       pickupCenterId: payload.pickupCenterId,
@@ -1323,6 +1700,11 @@ export default function App() {
       createdAt: 'الآن',
       isFromPassengerMode: true,
       chatMessages: [],
+      tripPreferences: payload.tripPreferences ?? [],
+      paymentMethod,
+      cashChangePreference:
+        paymentMethod === 'cash' ? payload.cashChangePreference : undefined,
+      tripPin,
       ...(isDelivery
         ? {
             parcelSummary: payload.parcelSummary,
@@ -1349,6 +1731,15 @@ export default function App() {
       ...prev,
       passengerActiveRequest: newReq,
       passengerOffers: simOffers,
+      authSession: prev.authSession.passenger
+        ? {
+            ...prev.authSession,
+            passenger: {
+              ...prev.authSession.passenger,
+              defaultHidePhoneNumber: hidePhoneNumber,
+            },
+          }
+        : prev.authSession,
     }));
     void syncUpsertRide(newReq, undefined, schemaHintsRef.current.ridesCamel);
     void syncUpsertOffers(simOffers, schemaHintsRef.current.offersCamel);
@@ -1392,15 +1783,17 @@ export default function App() {
       }
     );
 
-    // Strict Proximity Filtering: Notify ONLY online captains in the same center OR within captainMatchRadiusKm
-    const eligibleDrivers = state.drivers.filter(
-      (d) =>
+    // Strict Proximity Filtering: Notify ONLY online captains in the same center OR within captain's chosen radius
+    const eligibleDrivers = state.drivers.filter((d) => {
+      const drvRadius = d.searchRadiusKm ?? matchRadiusKm;
+      return (
         d.status === 'active' &&
         d.isOnline &&
         !isDriverWalletBlocked(d.walletBalance, state.settings.minWalletLimit) &&
         d.vehicleType === newReq.vehicleType &&
-        evaluateCaptainProximity(d, newReq, matchRadiusKm).eligible
-    );
+        evaluateCaptainProximity(d, newReq, drvRadius).eligible
+      );
+    });
 
     if (eligibleDrivers.length === 0) {
       emitNotification('admin.zone.surge_unfulfilled', {
@@ -1417,7 +1810,9 @@ export default function App() {
       });
     } else {
       eligibleDrivers.forEach((drv) => {
-        const prox = evaluateCaptainProximity(drv, newReq, matchRadiusKm);
+        const drvRadius = drv.searchRadiusKm ?? matchRadiusKm;
+        const prox = evaluateCaptainProximity(drv, newReq, drvRadius);
+        alertedRealtimeRideIdsRef.current.add(newReq.id);
         emitNotification(
           isDelivery ? 'captain.delivery.matched' : 'captain.request.matched',
           {
@@ -1570,6 +1965,11 @@ export default function App() {
   const handleAcceptOffer = (offer: DriverOffer) => {
     const safeProposedFare = Math.max(10, Number(offer.proposedFare) || 0);
     const currentReq = state.passengerActiveRequest;
+    const assignedDriver = state.drivers.find((d) => d.id === offer.driverId);
+    const nowIso = new Date().toISOString();
+    const ensuredTripPin =
+      currentReq?.tripPin || String(Math.floor(1000 + Math.random() * 9000));
+
     if (
       currentReq &&
       currentReq.status === 'bidding' &&
@@ -1588,6 +1988,14 @@ export default function App() {
         assignedDriverId: offer.driverId,
         assignedOffer: { ...offer, status: 'accepted', proposedFare: safeProposedFare },
         finalFare: safeProposedFare,
+        tripPin: ensuredTripPin,
+        assignedAt: nowIso,
+        assignedCaptainLat: assignedDriver?.currentLat,
+        assignedCaptainLng: assignedDriver?.currentLng,
+        captainEnRouteConfirmed: false,
+        noMovementWarned: false,
+        noMovementWarningAt: undefined,
+        autoReopenedReason: undefined,
       };
       void syncUpsertRide(updatedReq, undefined, schemaHintsRef.current.ridesCamel);
       void syncUpsertOffers(updatedOffers, schemaHintsRef.current.offersCamel);
@@ -1658,6 +2066,14 @@ export default function App() {
         assignedDriverId: offer.driverId,
         assignedOffer: { ...offer, status: 'accepted', proposedFare: safeProposedFare },
         finalFare: safeProposedFare,
+        tripPin: prev.passengerActiveRequest.tripPin || ensuredTripPin,
+        assignedAt: nowIso,
+        assignedCaptainLat: assignedDriver?.currentLat,
+        assignedCaptainLng: assignedDriver?.currentLng,
+        captainEnRouteConfirmed: false,
+        noMovementWarned: false,
+        noMovementWarningAt: undefined,
+        autoReopenedReason: undefined,
       };
       return {
         ...prev,
@@ -1756,6 +2172,7 @@ export default function App() {
       driverName: realDriver
         ? realDriver.name
         : tripToFinish.assignedOffer?.driverName || 'كابتن الشريك',
+      driverAvatarUrl: realDriver?.avatarUrl || tripToFinish.assignedOffer?.avatarUrl,
       finalFare,
       codAmount: codCollected > 0 ? codCollected : undefined,
       parcelSummary: tripToFinish.parcelSummary,
@@ -1769,7 +2186,10 @@ export default function App() {
       commissionRate: revenueModel === 'percentage' ? safeRate : 0,
       platformProfit: commissionAmount,
       driverNetProfit,
-      paymentMethod: 'كاش',
+      paymentMethod:
+        tripToFinish.paymentMethod === 'instapay_vodafone'
+          ? 'إنستاباي / فودافون كاش'
+          : 'كاش',
     };
 
     let updatedDrivers = prev.drivers;
@@ -1816,6 +2236,8 @@ export default function App() {
       receipt = {
         tripId: tripCode,
         serviceType: tripToFinish.serviceType ?? 'ride',
+        driverName: realDriver.name,
+        driverAvatarUrl: realDriver.avatarUrl,
         codCollected: codCollected > 0 ? codCollected : undefined,
         totalCashCollected: finalFare,
         commissionDeducted: commissionAmount,
@@ -2302,30 +2724,145 @@ export default function App() {
     showToast('تم إطلاق تنبيه الطوارئ العاجل P0 لإدارة Twsila!');
   };
 
-  const handleSendChat = (
-    requestId: string,
-    text: string,
-    sender: 'passenger' | 'driver'
-  ) => {
+  const handleUpdateDefaultPhonePrivacy = (hidePhone: boolean) => {
+    setState((prev) => ({
+      ...prev,
+      authSession: prev.authSession.passenger
+        ? {
+            ...prev.authSession,
+            passenger: {
+              ...prev.authSession.passenger,
+              defaultHidePhoneNumber: hidePhone,
+            },
+          }
+        : prev.authSession,
+    }));
+  };
+
+  const handleToggleRidePhonePrivacy = (requestId: string) => {
     const currentTarget =
       state.passengerActiveRequest?.id === requestId
         ? state.passengerActiveRequest
         : state.openRequests.find((r) => r.id === requestId);
+    if (!currentTarget) return;
+
+    const nextHide = !(currentTarget.hidePhoneNumber ?? true);
+    const updated: RideRequest = {
+      ...currentTarget,
+      hidePhoneNumber: nextHide,
+      stateVersion: (currentTarget.stateVersion ?? 1) + 1,
+    };
+
+    void syncUpsertRide(updated, undefined, schemaHintsRef.current.ridesCamel);
+    setState((prev) => ({
+      ...prev,
+      passengerActiveRequest:
+        prev.passengerActiveRequest?.id === requestId
+          ? updated
+          : prev.passengerActiveRequest,
+      openRequests: prev.openRequests.map((r) => (r.id === requestId ? updated : r)),
+      authSession: prev.authSession.passenger
+        ? {
+            ...prev.authSession,
+            passenger: {
+              ...prev.authSession.passenger,
+              defaultHidePhoneNumber: nextHide,
+            },
+          }
+        : prev.authSession,
+    }));
+
+    showToast(
+      nextHide
+        ? 'تم إخفاء رقمك عن الكابتن — التواصل عبر الشات فقط'
+        : 'تم إظهار رقمك للكابتن للاتصال المباشر'
+    );
+  };
+
+  const handleMarkTripChatRead = useCallback(
+    (requestId: string, readerRole: 'rider' | 'captain') => {
+      const senderToMark = readerRole === 'rider' ? 'captain' : 'rider';
+      setOrderMessagesByOrderId((prev) => {
+        const list = prev[requestId];
+        if (!list || !list.some((m) => m.senderRole === senderToMark && !m.isRead)) {
+          return prev;
+        }
+        return {
+          ...prev,
+          [requestId]: list.map((m) =>
+            m.senderRole === senderToMark ? { ...m, isRead: true } : m
+          ),
+        };
+      });
+      void syncMarkOrderMessagesRead(
+        requestId,
+        readerRole,
+        schemaHintsRef.current.orderMessagesCamel
+      );
+    },
+    []
+  );
+
+  const handleSendChat = (
+    requestId: string,
+    text: string,
+    sender: 'passenger' | 'driver',
+    quickTag?: string
+  ) => {
+    const trimmed = text.trim();
+    if (!trimmed) return;
+
+    const currentTarget =
+      state.passengerActiveRequest?.id === requestId
+        ? state.passengerActiveRequest
+        : state.openRequests.find((r) => r.id === requestId);
+
+    const senderRole: 'rider' | 'captain' =
+      sender === 'passenger' ? 'rider' : 'captain';
+    const senderName =
+      sender === 'passenger'
+        ? currentTarget?.passengerName || state.authSession.passenger?.name || 'الراكب'
+        : currentTarget?.assignedOffer?.driverName || selectedDriver?.name || 'الكابتن';
+    const senderId =
+      sender === 'passenger'
+        ? currentTarget?.passengerPhone || 'passenger'
+        : currentTarget?.assignedDriverId || state.selectedDriverId;
+    const msgId = `MSG-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+    const nowIso = new Date().toISOString();
+
+    const orderMsg: OrderMessage = {
+      id: msgId,
+      orderId: requestId,
+      senderId,
+      senderRole,
+      senderName,
+      messageText: trimmed,
+      quickTag,
+      createdAt: nowIso,
+      isRead: false,
+    };
+
+    setOrderMessagesByOrderId((prev) => ({
+      ...prev,
+      [requestId]: [...(prev[requestId] || []), orderMsg],
+    }));
+    void syncInsertOrderMessage(orderMsg, schemaHintsRef.current.orderMessagesCamel);
+
     if (currentTarget) {
-      const senderName =
-        sender === 'passenger'
-          ? currentTarget.passengerName
-          : currentTarget.assignedOffer?.driverName || 'الكابتن';
-      const msg = {
-        id: `MSG-${Date.now()}`,
+      const legacyMsg = {
+        id: msgId,
         sender,
         senderName,
-        text,
+        text: trimmed,
         timestamp: getShortTime(),
+        quickTag,
+        isRead: false,
+        senderId,
+        senderRole,
       };
-      const updated = {
+      const updated: RideRequest = {
         ...currentTarget,
-        chatMessages: [...currentTarget.chatMessages, msg],
+        chatMessages: [...currentTarget.chatMessages, legacyMsg],
       };
       void syncUpsertRide(updated, undefined, schemaHintsRef.current.ridesCamel);
 
@@ -2337,8 +2874,300 @@ export default function App() {
             : prev.passengerActiveRequest,
         openRequests: prev.openRequests.map((r) => (r.id === requestId ? updated : r)),
       }));
+
+      emitNotification('trip.chat.message_received', {
+        targetUserId:
+          sender === 'passenger'
+            ? currentTarget.assignedDriverId || state.selectedDriverId
+            : currentTarget.passengerPhone || 'passenger',
+        targetRole: sender === 'passenger' ? 'captain' : 'sender_rider',
+        serviceType: currentTarget.serviceType ?? 'ride',
+        stateVersion: Date.now(),
+        dedupeKey: `chat:${msgId}`,
+        metadata: {
+          order_id: requestId,
+          sender_name: senderName,
+          message_preview: trimmed,
+        },
+      });
     }
   };
+
+  // REAL-TIME SUPPORT CHAT HANDLERS (Rider <-> Admin & Captain <-> Admin)
+  const handleSendSupportMessage = useCallback(
+    (payload: {
+      threadId?: string;
+      userId: string;
+      userRole: SupportUserRole;
+      userName: string;
+      userPhone: string;
+      orderId?: string;
+      subjectCategory: string;
+      senderRole: SupportUserRole;
+      messageText: string;
+      attachmentUrl?: string;
+    }): string => {
+      const trimmed = payload.messageText.trim();
+      const sanitizedAttachment = payload.attachmentUrl
+        ? sanitizeSupportAttachmentUrl(payload.attachmentUrl) || undefined
+        : undefined;
+      if (!trimmed && !sanitizedAttachment) return payload.threadId || '';
+
+      const nowIso = new Date().toISOString();
+      const targetThreadId =
+        payload.threadId ||
+        `SUP-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const msgId = `SMSG-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const preview =
+        trimmed || (sanitizedAttachment ? '📷 صورة مرفقة' : 'رسالة جديدة');
+
+      const existingThread = supportThreadsRef.current.find(
+        (t) => t.id === targetThreadId
+      );
+      const updatedThread: SupportThread = existingThread
+        ? {
+            ...existingThread,
+            orderId: payload.orderId || existingThread.orderId,
+            subjectCategory:
+              payload.subjectCategory || existingThread.subjectCategory,
+            status: 'open',
+            unreadForAdmin: (existingThread.unreadForAdmin || 0) + 1,
+            unreadForUser: 0,
+            lastMessagePreview: preview,
+            lastMessageAt: nowIso,
+          }
+        : {
+            id: targetThreadId,
+            userId: payload.userId,
+            userRole: payload.userRole,
+            userName: payload.userName,
+            userPhone: payload.userPhone,
+            orderId: payload.orderId || undefined,
+            subjectCategory: payload.subjectCategory || 'استفسار عام',
+            status: 'open',
+            unreadForAdmin: 1,
+            unreadForUser: 0,
+            lastMessagePreview: preview,
+            lastMessageAt: nowIso,
+            createdAt: nowIso,
+          };
+
+      setSupportThreads((prev) => [
+        updatedThread,
+        ...prev.filter((t) => t.id !== targetThreadId),
+      ]);
+
+      const msg: SupportMessage = {
+        id: msgId,
+        threadId: targetThreadId,
+        senderId: payload.userId,
+        senderRole: payload.senderRole,
+        senderName: payload.userName,
+        messageText: trimmed || 'صورة مرفقة',
+        attachmentUrl: sanitizedAttachment,
+        isRead: false,
+        createdAt: nowIso,
+      };
+
+      setSupportMessagesByThreadId((prev) => {
+        const existing = prev[targetThreadId] || [];
+        if (existing.some((m) => m.id === msg.id)) return prev;
+        return {
+          ...prev,
+          [targetThreadId]: [...existing, msg],
+        };
+      });
+
+      void syncUpsertSupportThread(updatedThread);
+      void syncInsertSupportMessage(msg);
+
+      emitNotification('admin.support.new_message', {
+        targetUserId: 'admin',
+        targetRole: 'admin',
+        serviceType: 'ride',
+        stateVersion: Date.now(),
+        dedupeKey: `support_in:${msgId}`,
+        metadata: {
+          thread_id: targetThreadId,
+          order_id: payload.orderId || '',
+          sender_name: payload.userName,
+          user_role_label: payload.userRole === 'captain' ? 'كابتن' : 'راكب',
+          message_preview: preview.slice(0, 80),
+        },
+      });
+
+      return targetThreadId;
+    },
+    [emitNotification]
+  );
+
+  const handleSendAdminSupportReply = useCallback(
+    (payload: {
+      threadId: string;
+      messageText: string;
+      attachmentUrl?: string;
+      senderName?: string;
+    }) => {
+      const trimmed = payload.messageText.trim();
+      const sanitizedAttachment = payload.attachmentUrl
+        ? sanitizeSupportAttachmentUrl(payload.attachmentUrl) || undefined
+        : undefined;
+      if (!trimmed && !sanitizedAttachment) return;
+
+      const nowIso = new Date().toISOString();
+      const msgId = `SMSG-${Date.now()}-${Math.floor(Math.random() * 1000)}`;
+      const preview =
+        trimmed || (sanitizedAttachment ? '📷 مرفق من الإدارة' : 'رد الإدارة');
+
+      const existingThread = supportThreadsRef.current.find(
+        (t) => t.id === payload.threadId
+      );
+      const targetThread: SupportThread | undefined = existingThread
+        ? {
+            ...existingThread,
+            unreadForAdmin: 0,
+            unreadForUser: (existingThread.unreadForUser || 0) + 1,
+            lastMessagePreview: preview,
+            lastMessageAt: nowIso,
+          }
+        : undefined;
+
+      if (targetThread) {
+        setSupportThreads((prev) =>
+          prev.map((t) => (t.id === payload.threadId ? targetThread : t))
+        );
+      }
+
+      const adminId = state.authSession.staff?.id || 'ADMIN-TWSILA';
+      const adminDisplayName =
+        payload.senderName || state.authSession.staff?.name || 'إدارة Twsila';
+
+      const msg: SupportMessage = {
+        id: msgId,
+        threadId: payload.threadId,
+        senderId: adminId,
+        senderRole: 'admin',
+        senderName: adminDisplayName,
+        messageText: trimmed || 'مرفق صورة من الإدارة',
+        attachmentUrl: sanitizedAttachment,
+        isRead: false,
+        createdAt: nowIso,
+      };
+
+      setSupportMessagesByThreadId((prev) => {
+        const existing = prev[payload.threadId] || [];
+        if (existing.some((m) => m.id === msg.id)) return prev;
+        return {
+          ...prev,
+          [payload.threadId]: [...existing, msg],
+        };
+      });
+
+      if (targetThread) {
+        void syncUpsertSupportThread(targetThread);
+      }
+      void syncInsertSupportMessage(msg);
+
+      emitNotification('user.support.admin_replied', {
+        targetUserId: targetThread?.userId || payload.threadId,
+        targetRole: targetThread?.userRole === 'captain' ? 'captain' : 'sender_rider',
+        serviceType: 'ride',
+        stateVersion: Date.now(),
+        dedupeKey: `support_out:${msgId}`,
+        metadata: {
+          thread_id: payload.threadId,
+          order_id: targetThread?.orderId || '',
+          message_preview: preview.slice(0, 80),
+        },
+      });
+    },
+    [emitNotification, state.authSession.staff]
+  );
+
+  const handleMarkSupportThreadRead = useCallback(
+    (threadId: string, readerRole: 'user' | 'admin') => {
+      setSupportThreads((prev) =>
+        prev.map((t) => {
+          if (t.id !== threadId) return t;
+          return readerRole === 'admin'
+            ? { ...t, unreadForAdmin: 0 }
+            : { ...t, unreadForUser: 0 };
+        })
+      );
+      setSupportMessagesByThreadId((prev) => {
+        const list = prev[threadId];
+        if (!list) return prev;
+        return {
+          ...prev,
+          [threadId]: list.map((m) => {
+            if (readerRole === 'admin' && m.senderRole !== 'admin' && !m.isRead) {
+              return { ...m, isRead: true };
+            }
+            if (readerRole === 'user' && m.senderRole === 'admin' && !m.isRead) {
+              return { ...m, isRead: true };
+            }
+            return m;
+          }),
+        };
+      });
+      void syncMarkSupportMessagesRead(threadId, readerRole);
+    },
+    []
+  );
+
+  const handleUpdateSupportThreadTopic = useCallback(
+    (threadId: string, subjectCategory: string, orderId?: string) => {
+      const existing = supportThreadsRef.current.find((t) => t.id === threadId);
+      if (!existing) return;
+      const updated: SupportThread = {
+        ...existing,
+        subjectCategory,
+        orderId: orderId !== undefined ? orderId || undefined : existing.orderId,
+      };
+      setSupportThreads((prev) =>
+        prev.map((t) => (t.id === threadId ? updated : t))
+      );
+      void syncUpsertSupportThread(updated);
+    },
+    []
+  );
+
+  const handleResolveSupportThread = useCallback(
+    (threadId: string) => {
+      const existing = supportThreadsRef.current.find((t) => t.id === threadId);
+      if (existing) {
+        const updated: SupportThread = {
+          ...existing,
+          status: 'resolved',
+          unreadForAdmin: 0,
+        };
+        setSupportThreads((prev) =>
+          prev.map((t) => (t.id === threadId ? updated : t))
+        );
+        void syncUpsertSupportThread(updated);
+      }
+      showToast('تم إغلاق محادثة الدعم وتحديدها كمحلولة ✓');
+    },
+    [showToast]
+  );
+
+  const handleReopenSupportThread = useCallback(
+    (threadId: string) => {
+      const existing = supportThreadsRef.current.find((t) => t.id === threadId);
+      if (existing) {
+        const updated: SupportThread = {
+          ...existing,
+          status: 'open',
+        };
+        setSupportThreads((prev) =>
+          prev.map((t) => (t.id === threadId ? updated : t))
+        );
+        void syncUpsertSupportThread(updated);
+      }
+      showToast('تمت إعادة فتح محادثة الدعم');
+    },
+    [showToast]
+  );
 
   const handleSubmitRating = (stars: number, comment: string) => {
     const req = state.passengerActiveRequest;
@@ -2429,7 +3258,8 @@ export default function App() {
       centerName: string;
       lat: number;
       lng: number;
-    }
+    },
+    opts?: { silent?: boolean }
   ) => {
     const target = state.drivers.find((d) => d.id === driverId);
     const updatedDriver: Driver | null = target
@@ -2460,7 +3290,26 @@ export default function App() {
     if (updatedDriver) {
       void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
     }
-    showToast(`تم تحديث موقعك النشط إلى: ${location.centerName} · ${location.zoneName}`);
+    if (!opts?.silent) {
+      showToast(`تم تحديث موقعك النشط إلى: ${location.centerName} · ${location.zoneName}`);
+    }
+  };
+
+  const handleUpdateDriverRadius = (driverId: string, radiusKm: number) => {
+    const target = state.drivers.find((d) => d.id === driverId);
+    const updatedDriver: Driver | null = target
+      ? { ...target, searchRadiusKm: radiusKm }
+      : null;
+    setState((prev) => ({
+      ...prev,
+      drivers: prev.drivers.map((d) =>
+        d.id === driverId ? { ...d, searchRadiusKm: radiusKm } : d
+      ),
+    }));
+    if (updatedDriver) {
+      void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
+    }
+    showToast(`تم ضبط نطاق استقبال الطلبات إلى ${radiusKm} كم`);
   };
 
   const handleRegisterDriver = (
@@ -2581,6 +3430,7 @@ export default function App() {
     requestId: req.id,
     driverId: driver.id,
     driverName: driver.name,
+    avatarUrl: driver.avatarUrl,
     carModel: driver.carModel,
     plateNumber: driver.plateNumber,
     carColor: driver.carColor,
@@ -2636,6 +3486,9 @@ export default function App() {
     } else {
       const nextVer = (req.stateVersion ?? 1) + 1;
       const acceptedOffer: DriverOffer = { ...offer, status: 'accepted' };
+      const nowIso = new Date().toISOString();
+      const ensuredTripPin =
+        req.tripPin || String(Math.floor(1000 + Math.random() * 9000));
       const updatedReq: RideRequest = {
         ...req,
         stateVersion: nextVer,
@@ -2643,6 +3496,14 @@ export default function App() {
         assignedDriverId: driver.id,
         assignedOffer: acceptedOffer,
         finalFare: safeFare,
+        tripPin: ensuredTripPin,
+        assignedAt: nowIso,
+        assignedCaptainLat: driver.currentLat,
+        assignedCaptainLng: driver.currentLng,
+        captainEnRouteConfirmed: false,
+        noMovementWarned: false,
+        noMovementWarningAt: undefined,
+        autoReopenedReason: undefined,
       };
       setState((prev) => ({
         ...prev,
@@ -2716,6 +3577,9 @@ export default function App() {
     } else {
       const nextVer = (req.stateVersion ?? 1) + 1;
       const acceptedOffer: DriverOffer = { ...offer, status: 'accepted' };
+      const nowIso = new Date().toISOString();
+      const ensuredTripPin =
+        req.tripPin || String(Math.floor(1000 + Math.random() * 9000));
       const updatedReq: RideRequest = {
         ...req,
         stateVersion: nextVer,
@@ -2723,6 +3587,14 @@ export default function App() {
         assignedDriverId: driver.id,
         assignedOffer: acceptedOffer,
         finalFare: safeFare,
+        tripPin: ensuredTripPin,
+        assignedAt: nowIso,
+        assignedCaptainLat: driver.currentLat,
+        assignedCaptainLng: driver.currentLng,
+        captainEnRouteConfirmed: false,
+        noMovementWarned: false,
+        noMovementWarningAt: undefined,
+        autoReopenedReason: undefined,
       };
       setState((prev) => ({
         ...prev,
@@ -2747,6 +3619,513 @@ export default function App() {
       showToast(`وافق العميل ${req.passengerName} على عرضك (${safeFare} ج.م)`);
     }
   };
+
+  // CAPTAIN PENALTY POINTS & RIDER COMPLAINT ENGINE
+  const applyCaptainPenalty = useCallback(
+    (
+      captainId: string,
+      pointsToDeduct: number,
+      reasonType: PenaltyReasonType,
+      notes: string,
+      createdBy: string,
+      orderId?: string
+    ) => {
+      const safePoints = Math.max(0, Math.round(Number(pointsToDeduct) || 0));
+      if (!captainId || safePoints === 0) return;
+
+      const targetDriver = state.drivers.find((d) => d.id === captainId);
+      if (!targetDriver) return;
+
+      const suspendThreshold = state.settings.penaltySuspendThreshold ?? 50;
+      const complaintThreshold = state.settings.complaintSuspendCountThreshold ?? 3;
+      const nextPenaltyPoints = (targetDriver.penaltyPoints ?? 0) + safePoints;
+      const nextReliabilityScore = Math.max(0, 100 - nextPenaltyPoints);
+      const currentComplaints = targetDriver.complaintsCount ?? 0;
+      const shouldSuspend =
+        nextPenaltyPoints >= suspendThreshold || currentComplaints >= complaintThreshold;
+      const nextAccountStatus: CaptainReliabilityStatus = shouldSuspend
+        ? 'suspended_review'
+        : nextPenaltyPoints >= 20
+        ? 'warning'
+        : 'active';
+
+      const updatedDriver: Driver = {
+        ...targetDriver,
+        penaltyPoints: nextPenaltyPoints,
+        reliabilityScore: nextReliabilityScore,
+        accountStatus: nextAccountStatus,
+        needsAdminReview: shouldSuspend ? true : targetDriver.needsAdminReview,
+        status: shouldSuspend ? 'suspended' : targetDriver.status,
+      };
+
+      const logEntry: CaptainPenaltyLog = {
+        id: `PEN-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+        captainId: targetDriver.id,
+        captainName: targetDriver.name,
+        orderId,
+        reasonType,
+        pointsDeducted: safePoints,
+        notes,
+        createdBy,
+        createdAt: new Date().toISOString(),
+      };
+
+      setState((prev) => ({
+        ...prev,
+        drivers: prev.drivers.map((d) => (d.id === captainId ? updatedDriver : d)),
+        penaltyLogs: [logEntry, ...prev.penaltyLogs],
+      }));
+      void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
+      void syncInsertPenaltyLog(logEntry);
+
+      const reasonLabel =
+        reasonType === 'captain_cancelled_no_reason'
+          ? 'إلغاء رحلة بدون عذر'
+          : reasonType === 'rider_complaint'
+          ? 'شكوى راكب معتمدة'
+          : reasonType === 'captain_no_movement_3m'
+          ? 'عدم التحرك خلال 3 دقائق'
+          : 'تعديل إداري';
+
+      emitNotification('captain.penalty.deducted', {
+        targetUserId: targetDriver.id,
+        targetRole: 'captain',
+        serviceType: 'account',
+        stateVersion: Date.now(),
+        dedupeKey: `penalty:${logEntry.id}`,
+        metadata: {
+          points_deducted: safePoints,
+          reason_label: reasonLabel,
+          reliability_score: nextReliabilityScore,
+          total_penalty_points: nextPenaltyPoints,
+        },
+      });
+
+      if (shouldSuspend) {
+        emitNotification('admin.quality.repeated_issues', {
+          targetUserId: 'admin',
+          targetRole: 'admin',
+          serviceType: 'account',
+          stateVersion: Date.now(),
+          dedupeKey: `suspend_review:${targetDriver.id}:${nextPenaltyPoints}`,
+          metadata: {
+            account_id: targetDriver.id,
+            account_name: targetDriver.name,
+            issue_count: Math.max(currentComplaints, Math.ceil(nextPenaltyPoints / 10)),
+            issue_detail: `بلغ الكابتن ${nextPenaltyPoints} نقطة خصم (${currentComplaints} شكاوى) — حسابه موقوف للمراجعة`,
+          },
+        });
+      }
+    },
+    [emitNotification, state.drivers, state.settings.complaintSuspendCountThreshold, state.settings.penaltySuspendThreshold]
+  );
+
+  const handleConfirmCaptainEnRoute = (requestId: string) => {
+    const target =
+      state.passengerActiveRequest?.id === requestId
+        ? state.passengerActiveRequest
+        : state.openRequests.find((r) => r.id === requestId);
+    if (!target || target.status !== 'driver_assigned') return;
+
+    const updated: RideRequest = {
+      ...target,
+      captainEnRouteConfirmed: true,
+      noMovementWarned: false,
+    };
+    setState((prev) => ({
+      ...prev,
+      passengerActiveRequest:
+        prev.passengerActiveRequest?.id === requestId ? updated : prev.passengerActiveRequest,
+      openRequests: prev.openRequests.map((r) => (r.id === requestId ? updated : r)),
+    }));
+    void syncUpsertRide(updated, undefined, schemaHintsRef.current.ridesCamel);
+    showToast('تم تأكيد تحركك نحو نقطة الانطلاق وإيقاف مؤقت الـ 3 دقائق');
+  };
+
+  const handleCaptainCancelTrip = (
+    requestId: string,
+    driverId: string,
+    reasonCategory: 'no_valid_reason' | 'emergency_or_rider_unreachable',
+    notes: string
+  ) => {
+    const target =
+      state.passengerActiveRequest?.id === requestId
+        ? state.passengerActiveRequest
+        : state.openRequests.find((r) => r.id === requestId);
+    if (!target || target.assignedDriverId !== driverId) return;
+
+    const driver = state.drivers.find((d) => d.id === driverId);
+    const nextVer = (target.stateVersion ?? 1) + 1;
+    const reopened: RideRequest = {
+      ...target,
+      stateVersion: nextVer,
+      status: 'bidding',
+      assignedDriverId: undefined,
+      assignedOffer: undefined,
+      finalFare: undefined,
+      assignedAt: undefined,
+      assignedCaptainLat: undefined,
+      assignedCaptainLng: undefined,
+      captainEnRouteConfirmed: false,
+      noMovementWarned: false,
+      noMovementWarningAt: undefined,
+      autoReopenedReason: 'captain_cancelled',
+    };
+
+    const updatedOffers = state.passengerOffers.map((o) =>
+      o.requestId === requestId && o.driverId === driverId
+        ? { ...o, status: 'rejected' as const }
+        : o
+    );
+
+    setState((prev) => ({
+      ...prev,
+      passengerActiveRequest:
+        prev.passengerActiveRequest?.id === requestId ? reopened : prev.passengerActiveRequest,
+      openRequests: prev.openRequests.map((r) => (r.id === requestId ? reopened : r)),
+      passengerOffers: updatedOffers,
+    }));
+    void syncUpsertRide(reopened, undefined, schemaHintsRef.current.ridesCamel);
+    void syncUpsertOffers(updatedOffers, schemaHintsRef.current.offersCamel);
+
+    emitNotification('ride.captain.cancelled_reopened', {
+      targetUserId: target.passengerPhone || 'passenger',
+      targetRole: 'sender_rider',
+      serviceType: target.serviceType ?? 'ride',
+      stateVersion: nextVer,
+      dedupeKey: `cap_cancel:${requestId}:${nextVer}`,
+      metadata: {
+        order_id: requestId,
+        captain_name: driver?.name || 'الكابتن',
+        cancel_reason:
+          notes.trim() ||
+          (reasonCategory === 'no_valid_reason' ? 'إلغاء من الكابتن' : 'ظرف طارئ / تعذر الوصول للراكب'),
+      },
+      explicitStatus: 'bidding',
+    });
+    dispatcherRef.current?.resetOrderState(requestId);
+
+    if (reasonCategory === 'no_valid_reason') {
+      const pts = state.settings.unjustifiedCancelPenaltyPoints ?? 10;
+      applyCaptainPenalty(
+        driverId,
+        pts,
+        'captain_cancelled_no_reason',
+        notes.trim() || 'إلغاء الرحلة بعد القبول بدون عذر مقبول',
+        driverId,
+        requestId
+      );
+      showToast(`تم إلغاء الرحلة وإعادتها للبحث · تم خصم -${pts} نقطة التزام من حسابك`);
+    } else {
+      showToast('تم إلغاء الرحلة لعذر طارئ وإعادتها للبحث عن كابتن آخر');
+    }
+  };
+
+  const handleSubmitRiderComplaint = (payload: {
+    orderId: string;
+    captainId: string;
+    captainName: string;
+    category: RiderComplaintCategory;
+    details: string;
+  }) => {
+    const complaintId = `CMP-${Date.now()}-${Math.floor(Math.random() * 999)}`;
+    const riderName = state.authSession.passenger?.name || 'راكب Twsila';
+    const newComplaint: RiderComplaint = {
+      id: complaintId,
+      orderId: payload.orderId,
+      riderName,
+      captainId: payload.captainId,
+      captainName: payload.captainName,
+      category: payload.category,
+      details: payload.details.trim() || payload.category,
+      status: 'pending',
+      createdAt: new Date().toISOString(),
+    };
+
+    const targetDriver = state.drivers.find((d) => d.id === payload.captainId);
+    const complaintThreshold = state.settings.complaintSuspendCountThreshold ?? 3;
+    let updatedDriver: Driver | undefined;
+    if (targetDriver) {
+      const nextCount = (targetDriver.complaintsCount ?? 0) + 1;
+      const hitLimit = nextCount >= complaintThreshold;
+      updatedDriver = {
+        ...targetDriver,
+        complaintsCount: nextCount,
+        needsAdminReview: hitLimit ? true : targetDriver.needsAdminReview,
+        accountStatus: hitLimit ? 'suspended_review' : targetDriver.accountStatus ?? 'active',
+        status: hitLimit ? 'suspended' : targetDriver.status,
+      };
+    }
+
+    setState((prev) => ({
+      ...prev,
+      riderComplaints: [newComplaint, ...prev.riderComplaints],
+      drivers: updatedDriver
+        ? prev.drivers.map((d) => (d.id === updatedDriver!.id ? updatedDriver! : d))
+        : prev.drivers,
+    }));
+
+    void syncUpsertRiderComplaint(newComplaint);
+    if (updatedDriver) {
+      void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
+    }
+
+    emitNotification('admin.quality.repeated_issues', {
+      targetUserId: 'admin',
+      targetRole: 'admin',
+      serviceType: 'ride',
+      stateVersion: Date.now(),
+      dedupeKey: `complaint:${complaintId}`,
+      metadata: {
+        account_id: payload.captainId,
+        account_name: payload.captainName,
+        issue_count: updatedDriver?.complaintsCount ?? 1,
+        issue_detail: `شكوى راكب (${payload.category}) على الطلب #${payload.orderId}`,
+      },
+    });
+    showToast('تم إرسال شكواك لإدارة Twsila للمراجعة واتخاذ الإجراء اللازم');
+  };
+
+  const handleConfirmComplaintPenalty = (complaintId: string, customPoints?: number) => {
+    const complaint = state.riderComplaints.find((c) => c.id === complaintId);
+    if (!complaint || complaint.status !== 'pending') return;
+    const pts = customPoints ?? state.settings.complaintPenaltyPoints ?? 15;
+    const reviewer = state.authSession.staff?.name || 'الإدارة';
+
+    const updatedComplaint: RiderComplaint = {
+      ...complaint,
+      status: 'penalty_applied',
+      pointsDeducted: pts,
+      reviewedAt: new Date().toISOString(),
+      reviewedBy: reviewer,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      riderComplaints: prev.riderComplaints.map((c) =>
+        c.id === complaintId ? updatedComplaint : c
+      ),
+    }));
+    void syncUpsertRiderComplaint(updatedComplaint);
+    applyCaptainPenalty(
+      complaint.captainId,
+      pts,
+      'rider_complaint',
+      `شكوى راكب (${complaint.category}): ${complaint.details}`,
+      reviewer,
+      complaint.orderId
+    );
+    showToast(`تم اعتماد الشكوى وخصم -${pts} نقطة التزام من كابتن ${complaint.captainName}`);
+  };
+
+  const handleDismissComplaint = (complaintId: string) => {
+    const complaint = state.riderComplaints.find((c) => c.id === complaintId);
+    if (!complaint || complaint.status !== 'pending') return;
+    const updatedComplaint: RiderComplaint = {
+      ...complaint,
+      status: 'dismissed',
+      reviewedAt: new Date().toISOString(),
+      reviewedBy: state.authSession.staff?.name || 'الإدارة',
+    };
+    setState((prev) => ({
+      ...prev,
+      riderComplaints: prev.riderComplaints.map((c) =>
+        c.id === complaintId ? updatedComplaint : c
+      ),
+    }));
+    void syncUpsertRiderComplaint(updatedComplaint);
+    showToast('تم حفظ الشكوى دون خصم نقاط');
+  };
+
+  const handleAdminManualPenalty = (captainId: string, points: number, notes: string) => {
+    applyCaptainPenalty(
+      captainId,
+      points,
+      'admin_manual_adjustment',
+      notes.trim() || 'خصم نقاط إداري',
+      state.authSession.staff?.name || 'الإدارة'
+    );
+    showToast(`تم خصم -${points} نقطة التزام من الكابتن`);
+  };
+
+  const handleAdminResetCaptainPenalties = (captainId: string) => {
+    const target = state.drivers.find((d) => d.id === captainId);
+    if (!target) return;
+    const updated: Driver = {
+      ...target,
+      penaltyPoints: 0,
+      reliabilityScore: 100,
+      complaintsCount: 0,
+      needsAdminReview: false,
+      accountStatus: 'active',
+      status: 'active',
+    };
+    setState((prev) => ({
+      ...prev,
+      drivers: prev.drivers.map((d) => (d.id === captainId ? updated : d)),
+    }));
+    void syncUpsertDriver(updated, schemaHintsRef.current.driversCamel);
+    showToast(`تم تصفير نقاط الخصم وإعادة تفعيل حساب كابتن ${target.name}`);
+  };
+
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+
+  useEffect(() => {
+    const MOVEMENT_TIMEOUT_MS = 180_000; // 3 minutes
+    const GRACE_AFTER_WARNING_MS = 30_000; // 30s grace after warning alert
+
+    const timer = setInterval(() => {
+      const curr = latestStateRef.current;
+      const nowMs = Date.now();
+      const candidates: RideRequest[] = [
+        ...(curr.passengerActiveRequest ? [curr.passengerActiveRequest] : []),
+        ...curr.openRequests,
+      ].filter((r) => r.status === 'driver_assigned' && Boolean(r.assignedAt));
+
+      if (candidates.length === 0) return;
+
+      for (const req of candidates) {
+        if (req.captainEnRouteConfirmed) continue;
+        const assignedMs = Date.parse(req.assignedAt || '');
+        if (!Number.isFinite(assignedMs)) continue;
+
+        const drv = curr.drivers.find((d) => d.id === req.assignedDriverId);
+        if (
+          drv &&
+          req.assignedCaptainLat != null &&
+          req.assignedCaptainLng != null &&
+          drv.currentLat != null &&
+          drv.currentLng != null
+        ) {
+          const movedKm = calcDistanceKm(
+            req.assignedCaptainLat,
+            req.assignedCaptainLng,
+            drv.currentLat,
+            drv.currentLng
+          );
+          if (movedKm >= 0.08) {
+            const movedReq: RideRequest = {
+              ...req,
+              captainEnRouteConfirmed: true,
+              noMovementWarned: false,
+            };
+            setState((prev) => ({
+              ...prev,
+              passengerActiveRequest:
+                prev.passengerActiveRequest?.id === req.id
+                  ? movedReq
+                  : prev.passengerActiveRequest,
+              openRequests: prev.openRequests.map((r) =>
+                r.id === req.id ? movedReq : r
+              ),
+            }));
+            void syncUpsertRide(movedReq, undefined, schemaHintsRef.current.ridesCamel);
+            continue;
+          }
+        }
+
+        const elapsedMs = nowMs - assignedMs;
+        if (elapsedMs >= MOVEMENT_TIMEOUT_MS && !req.noMovementWarned) {
+          const warnAtIso = new Date(nowMs).toISOString();
+          const warnedReq: RideRequest = {
+            ...req,
+            noMovementWarned: true,
+            noMovementWarningAt: warnAtIso,
+          };
+          setState((prev) => ({
+            ...prev,
+            passengerActiveRequest:
+              prev.passengerActiveRequest?.id === req.id
+                ? warnedReq
+                : prev.passengerActiveRequest,
+            openRequests: prev.openRequests.map((r) =>
+              r.id === req.id ? warnedReq : r
+            ),
+          }));
+          void syncUpsertRide(warnedReq, undefined, schemaHintsRef.current.ridesCamel);
+
+          if (req.assignedDriverId) {
+            emitNotification('captain.no_movement.warning', {
+              targetUserId: req.assignedDriverId,
+              targetRole: 'captain',
+              serviceType: req.serviceType ?? 'ride',
+              stateVersion: (req.stateVersion ?? 1) + 1,
+              dedupeKey: `nomove_warn:${req.id}:${req.assignedDriverId}`,
+              metadata: {
+                order_id: req.id,
+              },
+            });
+          }
+          showToast(
+            `تنبيه للكابتن: تحرك نحو نقطة الانطلاق خلال 3 دقائق للطلب #${req.id} أو سيتم تحويل الطلب تلقائياً`
+          );
+          continue;
+        }
+
+        const warnMs = req.noMovementWarningAt ? Date.parse(req.noMovementWarningAt) : NaN;
+        const graceExpired =
+          req.noMovementWarned &&
+          ((Number.isFinite(warnMs) && nowMs - warnMs >= GRACE_AFTER_WARNING_MS) ||
+            elapsedMs >= MOVEMENT_TIMEOUT_MS + GRACE_AFTER_WARNING_MS);
+
+        if (graceExpired) {
+          const nextVer = (req.stateVersion ?? 1) + 1;
+          const reopenedReq: RideRequest = {
+            ...req,
+            stateVersion: nextVer,
+            status: 'bidding',
+            assignedDriverId: undefined,
+            assignedOffer: undefined,
+            finalFare: undefined,
+            assignedAt: undefined,
+            assignedCaptainLat: undefined,
+            assignedCaptainLng: undefined,
+            captainEnRouteConfirmed: false,
+            noMovementWarned: false,
+            noMovementWarningAt: undefined,
+            autoReopenedReason: 'captain_no_movement_3m',
+          };
+          const updatedOffers = curr.passengerOffers.map((o) =>
+            o.requestId === req.id && o.driverId === req.assignedDriverId
+              ? { ...o, status: 'rejected' as const }
+              : o
+          );
+          setState((prev) => ({
+            ...prev,
+            passengerActiveRequest:
+              prev.passengerActiveRequest?.id === req.id
+                ? reopenedReq
+                : prev.passengerActiveRequest,
+            openRequests: prev.openRequests.map((r) =>
+              r.id === req.id ? reopenedReq : r
+            ),
+            passengerOffers: updatedOffers,
+          }));
+          void syncUpsertRide(reopenedReq, undefined, schemaHintsRef.current.ridesCamel);
+          void syncUpsertOffers(updatedOffers, schemaHintsRef.current.offersCamel);
+
+          emitNotification('ride.captain.reassigned_no_movement', {
+            targetUserId: req.passengerPhone || 'passenger',
+            targetRole: 'sender_rider',
+            serviceType: req.serviceType ?? 'ride',
+            stateVersion: nextVer,
+            dedupeKey: `auto_reopen:${req.id}:${nextVer}`,
+            metadata: {
+              order_id: req.id,
+            },
+            explicitStatus: 'bidding',
+          });
+          dispatcherRef.current?.resetOrderState(req.id);
+          showToast(
+            `تم إعادة فتح الطلب #${req.id} تلقائياً لعدم تحرك الكابتن خلال 3 دقائق (بدون أي رسوم على الراكب)`
+          );
+        }
+      }
+    }, 5000);
+
+    return () => clearInterval(timer);
+  }, [emitNotification, showToast]);
 
   // ADMIN ACTIONS
   const handleSaveSettings = (next: PlatformSettings) => {
@@ -2985,9 +4364,19 @@ export default function App() {
     [state.drivers, state.selectedDriverId]
   );
 
-  // Strict vehicle-type + proximity matching: only same center OR within admin-configured radius (default 10km)
+  const activeCaptainRadiusKm =
+    selectedDriver.searchRadiusKm ?? state.settings.captainMatchRadiusKm ?? 10;
+
+  captainProximityRef.current = {
+    selectedDriver,
+    radiusKm: activeCaptainRadiusKm,
+    minWalletLimit: state.settings.minWalletLimit,
+    activeRole,
+  };
+
+  // Strict vehicle-type + proximity matching: only same center OR within captain's chosen radius (5 / 10 / 15 km)
   const driverFeedRequests = useMemo(() => {
-    const radiusKm = state.settings.captainMatchRadiusKm ?? 10;
+    const radiusKm = activeCaptainRadiusKm;
     const candidates: Array<{ req: RideRequest; distanceKm: number }> = [];
 
     const tryPush = (req: RideRequest) => {
@@ -3013,7 +4402,7 @@ export default function App() {
     state.passengerActiveRequest,
     state.openRequests,
     selectedDriver,
-    state.settings.captainMatchRadiusKm,
+    activeCaptainRadiusKm,
   ]);
 
   const pendingPassengerOffers = useMemo(
@@ -3061,6 +4450,8 @@ export default function App() {
       setActiveRole('driver');
     } else if (item.deepLink.startsWith('twsila://admin')) {
       setActiveRole('admin');
+    } else if (item.deepLink.startsWith('twsila://support')) {
+      setActiveRole(item.targetRole === 'captain' ? 'driver' : 'passenger');
     } else if (
       item.deepLink.startsWith('twsila://order') ||
       item.deepLink.startsWith('twsila://delivery')
@@ -3261,6 +4652,11 @@ export default function App() {
             drivers={state.drivers}
             settings={state.settings}
             passengerProfile={state.authSession.passenger}
+            orderMessages={
+              state.passengerActiveRequest
+                ? orderMessagesByOrderId[state.passengerActiveRequest.id] || []
+                : []
+            }
             onCreateRequest={handleCreatePassengerRequest}
             onUpdateOfferedFare={handleUpdatePassengerFare}
             onCancelRequest={handleCancelPassengerRequest}
@@ -3270,14 +4666,25 @@ export default function App() {
               state.passengerActiveRequest &&
               handleUpdateTripStatus(state.passengerActiveRequest.id, nextStatus)
             }
-            onSendChat={(text, sender) =>
+            onTogglePhonePrivacy={(reqId) => handleToggleRidePhonePrivacy(reqId)}
+            onUpdateDefaultPhonePrivacy={handleUpdateDefaultPhonePrivacy}
+            onSendChat={(text, sender, quickTag) =>
               state.passengerActiveRequest &&
-              handleSendChat(state.passengerActiveRequest.id, text, sender)
+              handleSendChat(state.passengerActiveRequest.id, text, sender, quickTag)
             }
+            onMarkChatRead={(reqId) => handleMarkTripChatRead(reqId, 'rider')}
             onSubmitRating={handleSubmitRating}
             onSkipRating={handleSkipRating}
             onSwitchToDriver={() => setActiveRole('driver')}
             onTriggerSOS={handleTriggerSOS}
+            onSubmitComplaint={handleSubmitRiderComplaint}
+            supportThreads={supportThreads}
+            supportMessagesByThreadId={supportMessagesByThreadId}
+            onSendSupportMessage={handleSendSupportMessage}
+            onMarkSupportThreadRead={(threadId) =>
+              handleMarkSupportThreadRead(threadId, 'user')
+            }
+            onUpdateSupportThreadTopic={handleUpdateSupportThreadTopic}
           />
         )}
 
@@ -3291,9 +4698,15 @@ export default function App() {
             }}
             onToggleOnline={handleToggleDriverOnline}
             onUpdateDriverLocation={handleUpdateDriverLocation}
+            onUpdateDriverRadius={handleUpdateDriverRadius}
             onRegisterDriver={(payload) => handleRegisterDriver(payload, false)}
             openRequests={driverFeedRequests}
             activeDriverTrip={activeDriverTrip}
+            orderMessages={
+              activeDriverTrip
+                ? orderMessagesByOrderId[activeDriverTrip.id] || []
+                : []
+            }
             settings={state.settings}
             transactions={state.transactions}
             lastReceipt={lastReceipt}
@@ -3301,13 +4714,23 @@ export default function App() {
             onAcceptAtPassengerPrice={handleDriverAcceptAtPassengerPrice}
             onSendCounterOffer={handleDriverSendCounterOffer}
             onUpdateTripStatus={handleUpdateTripStatus}
+            onConfirmCaptainEnRoute={handleConfirmCaptainEnRoute}
+            onCaptainCancelTrip={handleCaptainCancelTrip}
             onVerifyDeliveryOtpAndComplete={handleVerifyDeliveryOtpAndComplete}
             onFailDeliveryAndReturn={handleFailDeliveryAndReturn}
             onSendChat={handleSendChat}
+            onMarkChatRead={(reqId) => handleMarkTripChatRead(reqId, 'captain')}
             onSwitchToAdmin={() => setActiveRole('admin')}
             onSwitchToPassenger={() => setActiveRole('passenger')}
             onReplenishRequests={handleReplenishRequests}
             submittedOfferRequestIds={submittedOfferRequestIds}
+            supportThreads={supportThreads}
+            supportMessagesByThreadId={supportMessagesByThreadId}
+            onSendSupportMessage={handleSendSupportMessage}
+            onMarkSupportThreadRead={(threadId) =>
+              handleMarkSupportThreadRead(threadId, 'user')
+            }
+            onUpdateSupportThreadTopic={handleUpdateSupportThreadTopic}
           />
         )}
 
@@ -3322,6 +4745,8 @@ export default function App() {
             adminAlerts={adminAlerts}
             registrationRequests={state.registrationRequests}
             registrationAuditLog={state.registrationAuditLog}
+            penaltyLogs={state.penaltyLogs}
+            riderComplaints={state.riderComplaints}
             onApproveRegistration={handleApproveRegistration}
             onRejectRegistration={handleRejectRegistration}
             onSimulateSecurityAttempt={handleSimulateSecurityAttempt}
@@ -3333,12 +4758,24 @@ export default function App() {
             onToggleDriverStatus={handleToggleDriverStatus}
             onReviewDriverDoc={handleReviewDriverDoc}
             onChargeSubscription={handleChargeSubscription}
+            onConfirmComplaintPenalty={handleConfirmComplaintPenalty}
+            onDismissComplaint={handleDismissComplaint}
+            onAdminManualPenalty={handleAdminManualPenalty}
+            onResetCaptainPenalties={handleAdminResetCaptainPenalties}
             onRegisterDriver={(payload) => handleRegisterDriver(payload, false)}
             supabasePermissionDenied={supabasePermissionDenied}
             onRetrySupabaseSync={() => {
               void hydrateFromSupabase();
               showToast('جاري إعادة مزامنة الجداول مع Supabase...');
             }}
+            supportThreads={supportThreads}
+            supportMessagesByThreadId={supportMessagesByThreadId}
+            onSendAdminSupportReply={handleSendAdminSupportReply}
+            onMarkSupportThreadReadByAdmin={(threadId) =>
+              handleMarkSupportThreadRead(threadId, 'admin')
+            }
+            onResolveSupportThread={handleResolveSupportThread}
+            onReopenSupportThread={handleReopenSupportThread}
           />
         )}
       </main>

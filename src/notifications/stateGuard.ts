@@ -56,6 +56,8 @@ const TRIGGER_IMPLIED_STATUS: Record<string, OrderLifecycleStatus> = {
   'ride.trip.completed': 'completed',
   'ride.request.cancelled': 'cancelled',
   'ride.ride.cancelled': 'cancelled',
+  'ride.captain.reassigned_no_movement': 'bidding',
+  'ride.captain.cancelled_reopened': 'bidding',
 
   'delivery.searching.started': 'bidding',
   'delivery.courier.assigned': 'driver_assigned',
@@ -159,6 +161,15 @@ export class OrderStateGuard {
       const isFailureToReturn =
         existing.lastStatus === 'failed_delivery' && nextStatus === 'returned';
 
+      // Allow explicit order reopen back to bidding when captain fails to move or cancels before trip start
+      const isExplicitReopen =
+        nextStatus === 'bidding' &&
+        (existing.lastStatus === 'driver_assigned' ||
+          existing.lastStatus === 'arrived' ||
+          existing.lastStatus === 'arrived_pickup') &&
+        (trigger === 'ride.captain.reassigned_no_movement' ||
+          trigger === 'ride.captain.cancelled_reopened');
+
       // Cannot revert or advance from terminal states
       const isPrevTerminal =
         existing.lastStatus === 'completed' ||
@@ -172,6 +183,7 @@ export class OrderStateGuard {
 
       if (
         !isFailureToReturn &&
+        !isExplicitReopen &&
         prevRank !== undefined &&
         nextRank !== undefined &&
         nextRank < prevRank

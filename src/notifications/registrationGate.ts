@@ -32,6 +32,7 @@ export interface SubmitRegistrationInput {
   requested_role: RegistrationRole;
   full_name: string;
   phone_or_email: string;
+  avatar_url?: string;
   submitted_documents_or_details: RegistrationApprovalRequest['submitted_documents_or_details'];
   device_info: string;
   ip_address: string;
@@ -108,6 +109,9 @@ export class RegistrationApprovalGate {
       input.applicant_id ||
       `USR-${currentMs}-${Math.floor(1000 + Math.random() * 8999)}`;
 
+    const resolvedAvatarUrl =
+      input.avatar_url || input.submitted_documents_or_details.avatarUrl || undefined;
+
     // CRITICAL GATE: Always enforce pending_approval, is_active: false, privileges: [] for EVERY role
     const request: RegistrationApprovalRequest = {
       approval_request_id: approvalRequestId,
@@ -117,7 +121,9 @@ export class RegistrationApprovalGate {
       phone_or_email: input.phone_or_email.trim(),
       submitted_documents_or_details: {
         ...input.submitted_documents_or_details,
+        ...(resolvedAvatarUrl ? { avatarUrl: resolvedAvatarUrl } : {}),
       },
+      ...(resolvedAvatarUrl ? { avatar_url: resolvedAvatarUrl } : {}),
       device_info: input.device_info || 'Unknown Device',
       ip_address: input.ip_address || '127.0.0.1',
       submitted_at: new Date(currentMs).toISOString(),

@@ -13,6 +13,7 @@ import {
   Plus,
   Route,
 } from 'lucide-react';
+import { KFS_CENTERS } from '../data/kfsLocations';
 import {
   KFS_DEFAULT_CENTER,
   KfsPlaceSuggestion,
@@ -20,6 +21,7 @@ import {
   reverseGeocodeKfs,
 } from '../data/kfsPlaces';
 import { Driver, RideRequest } from '../types';
+import { buildMapVehicleMarkerHtml } from './VehicleIcon';
 
 export type MapLayerStyle = 'street' | 'satellite';
 
@@ -67,6 +69,180 @@ function escapeHtml(text: string): string {
     .replace(/"/g, '&quot;');
 }
 
+function isValidLatLng(lat: unknown, lng: unknown): boolean {
+  return (
+    typeof lat === 'number' &&
+    Number.isFinite(lat) &&
+    typeof lng === 'number' &&
+    Number.isFinite(lng) &&
+    Math.abs(lat) <= 90 &&
+    Math.abs(lng) <= 180
+  );
+}
+
+function hasMapSize(map: L.Map): boolean {
+  const container = map.getContainer();
+  if (!container || container.clientWidth <= 0 || container.clientHeight <= 0) {
+    return false;
+  }
+  const size = map.getSize();
+  return Number.isFinite(size.x) && Number.isFinite(size.y) && size.x > 0 && size.y > 0;
+}
+
+function safeFlyTo(
+  map: L.Map,
+  lat: number,
+  lng: number,
+  zoom: number,
+  duration = 0.7,
+  programmaticRef?: React.MutableRefObject<boolean>
+): boolean {
+  if (!isValidLatLng(lat, lng)) return false;
+  map.invalidateSize({ animate: false });
+  if (!hasMapSize(map)) {
+    if (programmaticRef) programmaticRef.current = true;
+    map.setView([lat, lng], zoom, { animate: false });
+    if (programmaticRef) programmaticRef.current = false;
+    return false;
+  }
+  if (programmaticRef) programmaticRef.current = true;
+  map.flyTo([lat, lng], zoom, { duration });
+  return true;
+}
+
+function safeFitBounds(
+  map: L.Map,
+  points: [number, number][],
+  options: L.FitBoundsOptions = { padding: [48, 48], maxZoom: 15, animate: true },
+  programmaticRef?: React.MutableRefObject<boolean>
+): boolean {
+  const validPoints = points.filter(([lat, lng]) => isValidLatLng(lat, lng));
+  if (validPoints.length === 0) return false;
+  if (validPoints.length === 1) {
+    return safeFlyTo(
+      map,
+      validPoints[0][0],
+      validPoints[0][1],
+      options.maxZoom ?? 15,
+      0.6,
+      programmaticRef
+    );
+  }
+  map.invalidateSize({ animate: false });
+  if (!hasMapSize(map)) {
+    if (programmaticRef) programmaticRef.current = false;
+    return false;
+  }
+  const bounds = L.latLngBounds(validPoints);
+  if (!bounds.isValid()) {
+    if (programmaticRef) programmaticRef.current = false;
+    return false;
+  }
+  if (programmaticRef) programmaticRef.current = true;
+  map.fitBounds(bounds, options);
+  return true;
+}
+
+function computeBearingDeg(
+  fromLat: number,
+  fromLng: number,
+  toLat: number,
+  toLng: number
+): number {
+  const toRad = (deg: number) => (deg * Math.PI) / 180;
+  const lat1 = toRad(fromLat);
+  const lat2 = toRad(toLat);
+  const dLng = toRad(toLng - fromLng);
+  const y = Math.sin(dLng) * Math.cos(lat2);
+  const x =
+    Math.cos(lat1) * Math.sin(lat2) -
+    Math.sin(lat1) * Math.cos(lat2) * Math.cos(dLng);
+  const brng = (Math.atan2(y, x) * 180) / Math.PI;
+  return (brng + 360) % 360;
+}
+
+/**
+ * Offline / tile-blocked interactive dark Kafr El Sheikh grid canvas fallback.
+ * Ensures users never see broken tiles or third-party watermarks.
+ */
+function createKafrElSheikhFallbackGridLayer(map: L.Map): L.GridLayer {
+  const FallbackGrid = L.GridLayer.extend({
+    createTile(coords: L.Coords) {
+      const tile = document.createElement('canvas');
+      const size = this.getTileSize();
+      tile.width = size.x;
+      tile.height = size.y;
+      const ctx = tile.getContext('2d');
+      if (!ctx) return tile;
+
+      // Deep charcoal Twsila map surface
+      ctx.fillStyle = '#0F172A';
+      ctx.fillRect(0, 0, size.x, size.y);
+
+      // Subtle sub-grid lines
+      ctx.strokeStyle = 'rgba(166, 226, 46, 0.09)';
+      ctx.lineWidth = 1;
+      for (let i = 0; i <= size.x; i += 64) {
+        ctx.beginPath();
+        ctx.moveTo(i, 0);
+        ctx.lineTo(i, size.y);
+        ctx.stroke();
+
+        ctx.beginPath();
+        ctx.moveTo(0, i);
+        ctx.lineTo(size.x, i);
+        ctx.stroke();
+      }
+
+      // Tile border
+      ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+      ctx.strokeRect(0, 0, size.x, size.y);
+
+      // Project Kafr El Sheikh road network arteries & center nodes into this tile's pixel space
+      const originX = coords.x * size.x;
+      const originY = coords.y * size.y;
+      const toTilePx = (lat: number, lng: number) => {
+        const pt = map.project([lat, lng], coords.z);
+        return { x: pt.x - originX, y: pt.y - originY };
+      };
+
+      const capital = KFS_CENTERS[0];
+      if (capital) {
+        const capPx = toTilePx(capital.lat, capital.lng);
+        ctx.strokeStyle = 'rgba(166, 226, 46, 0.22)';
+        ctx.lineWidth = 2;
+        KFS_CENTERS.slice(1).forEach((center) => {
+          const cPx = toTilePx(center.lat, center.lng);
+          ctx.beginPath();
+          ctx.moveTo(capPx.x, capPx.y);
+          ctx.lineTo(cPx.x, cPx.y);
+          ctx.stroke();
+        });
+      }
+
+      // Draw center markers & labels inside tile bounds
+      ctx.font = 'bold 11px Cairo, sans-serif';
+      ctx.textAlign = 'center';
+      KFS_CENTERS.forEach((center) => {
+        const px = toTilePx(center.lat, center.lng);
+        if (px.x >= -80 && px.x <= size.x + 80 && px.y >= -30 && px.y <= size.y + 30) {
+          ctx.fillStyle = '#A6E22E';
+          ctx.beginPath();
+          ctx.arc(px.x, px.y, 4, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = 'rgba(248, 250, 252, 0.85)';
+          ctx.fillText(center.name, px.x, px.y - 8);
+        }
+      });
+
+      return tile;
+    },
+  });
+
+  return new (FallbackGrid as unknown as new () => L.GridLayer)();
+}
+
 export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
   mode = 'rider',
   pickup = null,
@@ -95,24 +271,33 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
 }) => {
   const [layerStyle, setLayerStyle] = useState<MapLayerStyle>('street');
   const [isResolvingPin, setIsResolvingPin] = useState(false);
+  const [usingOfflineGrid, setUsingOfflineGrid] = useState(false);
   const [pinDragActive, setPinDragActive] = useState<boolean>(
     allowPinDrag && !isBidding && !isActiveTrip
   );
 
   const mapContainerRef = useRef<HTMLDivElement | null>(null);
   const mapInstanceRef = useRef<L.Map | null>(null);
-  const streetLayerRef = useRef<L.TileLayer | null>(null);
-  const osmFallbackLayerRef = useRef<L.TileLayer | null>(null);
+  const activeStreetLayerRef = useRef<L.Layer | null>(null);
   const satelliteLayerRef = useRef<L.TileLayer | null>(null);
 
   const overlaysGroupRef = useRef<L.LayerGroup | null>(null);
+  const vehicleGroupRef = useRef<L.LayerGroup | null>(null);
   const routeGroupRef = useRef<L.LayerGroup | null>(null);
   const gpsGroupRef = useRef<L.LayerGroup | null>(null);
+
+  // Persistent driver markers + heading cache for smooth Uber-like movement & rotation
+  const driverMarkersRef = useRef<Record<string, L.Marker>>({});
+  const driverHeadingRef = useRef<
+    Record<string, { lat: number; lng: number; heading: number }>
+  >({});
 
   const programmaticMoveRef = useRef<boolean>(false);
   const userDragRef = useRef<boolean>(false);
   const pinMoveTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastCenteredKeyRef = useRef<string>('');
+  const lastPinResolvedCoordsRef = useRef<{ lat: number; lng: number } | null>(null);
+  const lastGpsFlyKeyRef = useRef<string>('');
 
   const propsRef = useRef({
     mode,
@@ -131,82 +316,163 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     isActiveTrip,
   };
 
-  // Update pinDragActive automatically if trip state changes
   useEffect(() => {
     if (isBidding || isActiveTrip || !allowPinDrag) {
       setPinDragActive(false);
     }
   }, [isBidding, isActiveTrip, allowPinDrag]);
 
-  // 1. Initialize Leaflet Map Once
+  // 1. Initialize Leaflet Map Once (100% Free OSM Primary + Smart Fallback Chain, ZERO Carto)
   useEffect(() => {
     const container = mapContainerRef.current;
     if (!container || mapInstanceRef.current) return;
 
     const initialCenter: [number, number] =
-      mode === 'captain' && captainLocation
+      mode === 'captain' &&
+      captainLocation &&
+      isValidLatLng(captainLocation.lat, captainLocation.lng)
         ? [captainLocation.lat, captainLocation.lng]
-        : pickup
+        : pickup && isValidLatLng(pickup.lat, pickup.lng)
         ? [pickup.lat, pickup.lng]
         : KFS_DEFAULT_CENTER;
 
     const map = L.map(container, {
       center: initialCenter,
-      zoom: 13,
+      zoom: 14,
       zoomControl: false,
-      attributionControl: false,
+      attributionControl: true,
     });
+    map.attributionControl.setPrefix(false);
 
-    const streetCarto = L.tileLayer(
-      'https://{s}.basemaps.cartocdn.com/rastertiles/voyager/{z}/{x}/{y}{r}.png',
-      {
-        subdomains: 'abcd',
-        maxZoom: 19,
-      }
-    );
-
-    const osmStandard = L.tileLayer(
+    // Street Layer Chain: OpenStreetMap -> OSM.de -> Esri World Street Map -> Offline KFS Grid Canvas
+    const osmPrimary = L.tileLayer(
       'https://tile.openstreetmap.org/{z}/{x}/{y}.png',
       {
         maxZoom: 19,
+        attribution: '© OpenStreetMap contributors',
       }
     );
+
+    const osmDeFallback = L.tileLayer(
+      'https://a.tile.openstreetmap.de/{z}/{x}/{y}.png',
+      {
+        maxZoom: 18,
+        attribution: '© OpenStreetMap contributors',
+      }
+    );
+
+    const esriStreetFallback = L.tileLayer(
+      'https://server.arcgisonline.com/ArcGIS/rest/services/World_Street_Map/MapServer/tile/{z}/{y}/{x}',
+      {
+        maxZoom: 19,
+        attribution: '© Esri, OpenStreetMap',
+      }
+    );
+
+    const offlineKfsGrid = createKafrElSheikhFallbackGridLayer(map);
 
     const satelliteEsri = L.tileLayer(
       'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
       {
         maxZoom: 19,
+        attribution: '© Esri World Imagery',
       }
     );
 
-    // Seamless fallback to OSM standard tiles if CartoDB has any tile error
-    let cartoErrorCount = 0;
-    streetCarto.on('tileerror', () => {
-      cartoErrorCount += 1;
-      if (cartoErrorCount >= 4 && map.hasLayer(streetCarto) && !map.hasLayer(osmStandard)) {
-        map.removeLayer(streetCarto);
-        osmStandard.addTo(map);
+    const streetChain: L.Layer[] = [
+      osmPrimary,
+      osmDeFallback,
+      esriStreetFallback,
+      offlineKfsGrid,
+    ];
+    let chainIdx = 0;
+
+    const attachFallbackHandler = (layer: L.TileLayer, idx: number) => {
+      let errCount = 0;
+      layer.on('tileerror', () => {
+        errCount += 1;
+        if (errCount >= 3 && chainIdx === idx && idx + 1 < streetChain.length) {
+          const nextIdx = idx + 1;
+          chainIdx = nextIdx;
+          const nextLayer = streetChain[nextIdx];
+          if (map.hasLayer(layer)) {
+            map.removeLayer(layer);
+          }
+          activeStreetLayerRef.current = nextLayer;
+          if (!map.hasLayer(satelliteEsri)) {
+            nextLayer.addTo(map);
+          }
+          if (nextIdx === streetChain.length - 1) {
+            setUsingOfflineGrid(true);
+          }
+        }
+      });
+    };
+
+    attachFallbackHandler(osmPrimary, 0);
+    attachFallbackHandler(osmDeFallback, 1);
+    attachFallbackHandler(esriStreetFallback, 2);
+
+    // Satellite fallback to offline grid if blocked completely
+    let satErrCount = 0;
+    satelliteEsri.on('tileerror', () => {
+      satErrCount += 1;
+      if (satErrCount >= 4 && map.hasLayer(satelliteEsri)) {
+        map.removeLayer(satelliteEsri);
+        offlineKfsGrid.addTo(map);
+        setUsingOfflineGrid(true);
       }
     });
 
-    streetCarto.addTo(map);
+    activeStreetLayerRef.current = osmPrimary;
+    osmPrimary.addTo(map);
 
     const routeGroup = L.layerGroup().addTo(map);
     const overlaysGroup = L.layerGroup().addTo(map);
+    const vehicleGroup = L.layerGroup().addTo(map);
     const gpsGroup = L.layerGroup().addTo(map);
 
-    streetLayerRef.current = streetCarto;
-    osmFallbackLayerRef.current = osmStandard;
     satelliteLayerRef.current = satelliteEsri;
     routeGroupRef.current = routeGroup;
     overlaysGroupRef.current = overlaysGroup;
+    vehicleGroupRef.current = vehicleGroup;
     gpsGroupRef.current = gpsGroup;
     mapInstanceRef.current = map;
+
+    const resolveCenterPin = (lat: number, lng: number) => {
+      const current = propsRef.current;
+      if (!current.pinDragActive || !current.onPinMoveSelect) return;
+      if (!isWithinKafrElSheikh(lat, lng)) return;
+
+      if (pinMoveTimerRef.current) {
+        clearTimeout(pinMoveTimerRef.current);
+      }
+      setIsResolvingPin(true);
+      pinMoveTimerRef.current = setTimeout(async () => {
+        try {
+          const resolved = await reverseGeocodeKfs(lat, lng, 'pin');
+          lastPinResolvedCoordsRef.current = { lat: resolved.lat, lng: resolved.lng };
+          const target =
+            current.mode === 'captain' ? 'captain' : current.selectionTarget;
+          current.onPinMoveSelect?.(resolved, target);
+        } finally {
+          setIsResolvingPin(false);
+        }
+      }, 360);
+    };
 
     map.on('dragstart', () => {
       if (!programmaticMoveRef.current) {
         userDragRef.current = true;
       }
+    });
+
+    map.on('click', (e: L.LeafletMouseEvent) => {
+      const current = propsRef.current;
+      if (!current.pinDragActive || current.isBidding || current.isActiveTrip) return;
+      if (!isValidLatLng(e.latlng.lat, e.latlng.lng) || !hasMapSize(map)) return;
+      userDragRef.current = true;
+      map.panTo(e.latlng, { animate: true });
     });
 
     map.on('moveend', () => {
@@ -218,33 +484,17 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
       if (!userDragRef.current) return;
       userDragRef.current = false;
 
-      const current = propsRef.current;
-      if (!current.pinDragActive || !current.onPinMoveSelect) return;
-
       const center = map.getCenter();
-      if (!isWithinKafrElSheikh(center.lat, center.lng)) return;
-
-      if (pinMoveTimerRef.current) {
-        clearTimeout(pinMoveTimerRef.current);
-      }
-      setIsResolvingPin(true);
-      pinMoveTimerRef.current = setTimeout(async () => {
-        try {
-          const resolved = await reverseGeocodeKfs(center.lat, center.lng, 'pin');
-          const target =
-            current.mode === 'captain' ? 'captain' : current.selectionTarget;
-          current.onPinMoveSelect?.(resolved, target);
-        } finally {
-          setIsResolvingPin(false);
-        }
-      }, 420);
+      if (!isValidLatLng(center.lat, center.lng)) return;
+      resolveCenterPin(center.lat, center.lng);
     });
 
-    // ResizeObserver ensures map tiles fit cleanly when switching mobile/desktop or expanding containers
     let resizeObserver: ResizeObserver | null = null;
     if (typeof ResizeObserver !== 'undefined') {
       resizeObserver = new ResizeObserver(() => {
-        map.invalidateSize({ animate: false });
+        if (container.clientWidth > 0 && container.clientHeight > 0) {
+          map.invalidateSize({ animate: false });
+        }
       });
       resizeObserver.observe(container);
     }
@@ -252,6 +502,7 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     return () => {
       if (pinMoveTimerRef.current) clearTimeout(pinMoveTimerRef.current);
       resizeObserver?.disconnect();
+      driverMarkersRef.current = {};
       map.remove();
       mapInstanceRef.current = null;
     };
@@ -260,18 +511,16 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
   // 2. Street / Satellite Layer Switcher
   useEffect(() => {
     const map = mapInstanceRef.current;
-    const street = streetLayerRef.current;
-    const osm = osmFallbackLayerRef.current;
+    const street = activeStreetLayerRef.current;
     const sat = satelliteLayerRef.current;
-    if (!map || !street || !osm || !sat) return;
+    if (!map || !street || !sat) return;
 
     if (layerStyle === 'satellite') {
       if (map.hasLayer(street)) map.removeLayer(street);
-      if (map.hasLayer(osm)) map.removeLayer(osm);
       if (!map.hasLayer(sat)) sat.addTo(map);
     } else {
       if (map.hasLayer(sat)) map.removeLayer(sat);
-      if (!map.hasLayer(street) && !map.hasLayer(osm)) street.addTo(map);
+      if (!map.hasLayer(street)) street.addTo(map);
     }
   }, [layerStyle]);
 
@@ -282,16 +531,16 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     if (!map || !gpsGroup) return;
     gpsGroup.clearLayers();
 
-    if (!liveGpsCoords) return;
+    if (!liveGpsCoords || !isValidLatLng(liveGpsCoords.lat, liveGpsCoords.lng)) return;
 
     const gpsIcon = L.divIcon({
       className: 'twsila-div-icon',
-      iconSize: [28, 28],
-      iconAnchor: [14, 14],
+      iconSize: [32, 32],
+      iconAnchor: [16, 16],
       html: `
-        <div style="position:relative;width:28px;height:28px;display:flex;align-items:center;justify-content:center;">
-          <span class="twsila-gps-pulse-ring" style="position:absolute;width:22px;height:22px;border-radius:9999px;background:rgba(56,189,248,0.45);border:1.5px solid #A6E22E;"></span>
-          <span style="position:relative;width:13px;height:13px;border-radius:9999px;background:#0EA5E9;border:2.5px solid #FFFFFF;box-shadow:0 2px 6px rgba(2,6,23,0.6);"></span>
+        <div style="position:relative;width:32px;height:32px;display:flex;align-items:center;justify-content:center;">
+          <span class="twsila-gps-pulse-ring" style="position:absolute;width:24px;height:24px;border-radius:9999px;background:rgba(166,226,46,0.35);border:1.5px solid #A6E22E;"></span>
+          <span style="position:relative;width:13px;height:13px;border-radius:9999px;background:#A6E22E;border:2.5px solid #0F172A;box-shadow:0 2px 6px rgba(15,23,42,0.6);"></span>
         </div>
       `,
     });
@@ -301,9 +550,81 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
       interactive: false,
       zIndexOffset: 500,
     }).addTo(gpsGroup);
-  }, [liveGpsCoords]);
 
-  // 4. Render Markers, Radius Rings & OSRM Real Road Polyline
+    const gpsKey = `${liveGpsCoords.lat.toFixed(4)}_${liveGpsCoords.lng.toFixed(4)}`;
+    if (!lastGpsFlyKeyRef.current && !pickup && !dropoff && !isActiveTrip) {
+      if (safeFlyTo(map, liveGpsCoords.lat, liveGpsCoords.lng, 15, 0.75, programmaticMoveRef)) {
+        lastGpsFlyKeyRef.current = gpsKey;
+      }
+    }
+  }, [liveGpsCoords, pickup, dropoff, isActiveTrip]);
+
+  // 4. Smoothly Glide & Rotate Online Vehicle Markers along Road Heading
+  useEffect(() => {
+    const vehicleGroup = vehicleGroupRef.current;
+    if (!vehicleGroup) return;
+
+    if (mode !== 'rider') {
+      vehicleGroup.clearLayers();
+      driverMarkersRef.current = {};
+      return;
+    }
+
+    const activeSet = new Set<string>();
+    onlineDrivers.slice(0, 12).forEach((drv, idx) => {
+      const dLat = drv.currentLat;
+      const dLng = drv.currentLng;
+      if (
+        typeof dLat !== 'number' ||
+        typeof dLng !== 'number' ||
+        !isValidLatLng(dLat, dLng)
+      ) {
+        return;
+      }
+      activeSet.add(drv.id);
+
+      const prev = driverHeadingRef.current[drv.id];
+      let heading = prev?.heading ?? (idx * 65 + 35) % 360;
+      if (
+        prev &&
+        (Math.abs(prev.lat - dLat) > 0.00005 || Math.abs(prev.lng - dLng) > 0.00005)
+      ) {
+        heading = computeBearingDeg(prev.lat, prev.lng, dLat, dLng);
+      }
+      driverHeadingRef.current[drv.id] = { lat: dLat, lng: dLng, heading };
+
+      const markerHtml = buildMapVehicleMarkerHtml(drv.vehicleType, heading, isBidding);
+      const icon = L.divIcon({
+        className: 'twsila-div-icon twsila-map-vehicle-icon',
+        iconSize: [34, 34],
+        iconAnchor: [17, 17],
+        html: markerHtml,
+      });
+
+      const existing = driverMarkersRef.current[drv.id];
+      if (existing) {
+        existing.setLatLng([dLat, dLng]);
+        existing.setIcon(icon);
+      } else {
+        const created = L.marker([dLat, dLng], { icon, zIndexOffset: 450 })
+          .bindTooltip(`${escapeHtml(drv.name)} (${escapeHtml(drv.carModel)})`, {
+            direction: 'top',
+          })
+          .addTo(vehicleGroup);
+        driverMarkersRef.current[drv.id] = created;
+      }
+    });
+
+    // Remove drivers no longer online
+    Object.keys(driverMarkersRef.current).forEach((id) => {
+      if (!activeSet.has(id)) {
+        vehicleGroup.removeLayer(driverMarkersRef.current[id]);
+        delete driverMarkersRef.current[id];
+      }
+    });
+  }, [mode, onlineDrivers, isBidding]);
+
+  // 5. Render Pins, Radar Waves, Radius Rings & OSRM Real Road Polyline
   useEffect(() => {
     const map = mapInstanceRef.current;
     const overlays = overlaysGroupRef.current;
@@ -314,83 +635,91 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     routeLayer.clearLayers();
 
     if (mode === 'rider') {
-      // Online Captain Markers
-      onlineDrivers.slice(0, 12).forEach((drv) => {
-        if (typeof drv.currentLat !== 'number' || typeof drv.currentLng !== 'number') return;
-        const emoji =
-          drv.vehicleType === 'car'
-            ? '🚗'
-            : drv.vehicleType === 'toktok'
-            ? '🛺'
-            : '🏍️';
-        const icon = L.divIcon({
-          className: 'twsila-div-icon',
-          iconSize: [30, 30],
-          iconAnchor: [15, 15],
-          html: `<div style="width:28px;height:28px;border-radius:9999px;background:#0B0F19;border:2px solid ${
-            isBidding ? '#A6E22E' : '#94A3B8'
-          };display:flex;align-items:center;justify-content:center;font-size:14px;box-shadow:0 3px 8px rgba(0,0,0,0.45);">${emoji}</div>`,
-        });
-        L.marker([drv.currentLat, drv.currentLng], { icon })
-          .bindTooltip(`${escapeHtml(drv.name)} (${escapeHtml(drv.carModel)})`, {
-            direction: 'top',
-          })
-          .addTo(overlays);
-      });
+      const validPickup = pickup && isValidLatLng(pickup.lat, pickup.lng) ? pickup : null;
+      const validDropoff = dropoff && isValidLatLng(dropoff.lat, dropoff.lng) ? dropoff : null;
 
-      // Pickup Pin
-      if (pickup) {
+      // Pickup Pin ("من"): Rounded-square #A6E22E Twsila pin + concentric radar pulse + search waves during bidding
+      if (validPickup) {
+        const searchWavesHtml = isBidding
+          ? `
+            <span class="twsila-radar-wave" style="position:absolute;bottom:-6px;width:54px;height:54px;border-radius:9999px;border:2px solid #A6E22E;background:rgba(166,226,46,0.22);pointer-events:none;"></span>
+            <span class="twsila-radar-wave-delayed" style="position:absolute;bottom:-6px;width:54px;height:54px;border-radius:9999px;border:2px solid #A6E22E;background:rgba(166,226,46,0.14);pointer-events:none;"></span>
+            <span class="twsila-radar-wave-late" style="position:absolute;bottom:-6px;width:54px;height:54px;border-radius:9999px;border:1.5px solid #A6E22E;pointer-events:none;"></span>
+          `
+          : `
+            <span class="twsila-gps-pulse-ring" style="position:absolute;bottom:2px;width:28px;height:28px;border-radius:9999px;background:rgba(166,226,46,0.4);pointer-events:none;"></span>
+          `;
+
         const pIcon = L.divIcon({
           className: 'twsila-div-icon',
-          iconSize: [140, 46],
-          iconAnchor: [70, 42],
+          iconSize: [160, 62],
+          iconAnchor: [80, 52],
           html: `
-            <div style="display:flex;flex-direction:column;align-items:center;pointer-events:none;">
-              <div style="background:#0B0F19;color:#A6E22E;border:1.5px solid #A6E22E;border-radius:8px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 10px rgba(0,0,0,0.45);max-width:136px;overflow:hidden;text-overflow:ellipsis;">
-                من: ${escapeHtml(pickup.name)}
+            <div class="twsila-pin-bounce" style="position:relative;display:flex;flex-direction:column;align-items:center;pointer-events:none;">
+              <div style="background:#0F172A;color:#A6E22E;border:1.5px solid #A6E22E;border-radius:10px;padding:3px 9px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 4px 12px rgba(15,23,42,0.5);max-width:152px;overflow:hidden;text-overflow:ellipsis;">
+                من: ${escapeHtml(validPickup.name)}
               </div>
-              <div style="width:16px;height:16px;margin-top:3px;border-radius:9999px;background:#A6E22E;border:3px solid #0B0F19;box-shadow:0 2px 6px rgba(0,0,0,0.5);"></div>
+              <div style="position:relative;margin-top:4px;width:26px;height:26px;display:flex;align-items:center;justify-content:center;">
+                ${searchWavesHtml}
+                <div style="position:relative;width:20px;height:20px;border-radius:7px;background:#A6E22E;border:2.5px solid #0F172A;display:flex;align-items:center;justify-content:center;box-shadow:0 3px 10px rgba(15,23,42,0.5);">
+                  <div style="width:6px;height:6px;border-radius:2px;background:#0F172A;"></div>
+                </div>
+              </div>
             </div>
           `,
         });
-        L.marker([pickup.lat, pickup.lng], { icon: pIcon, zIndexOffset: 700 }).addTo(overlays);
+        L.marker([validPickup.lat, validPickup.lng], {
+          icon: pIcon,
+          zIndexOffset: 720,
+        }).addTo(overlays);
       }
 
-      // Dropoff Pin
-      if (dropoff) {
+      // Dropoff Pin ("إلى"): Bold #0F172A geometric pin with #A6E22E core & snap ripple
+      if (validDropoff) {
         const dIcon = L.divIcon({
           className: 'twsila-div-icon',
-          iconSize: [140, 46],
-          iconAnchor: [70, 42],
+          iconSize: [160, 62],
+          iconAnchor: [80, 52],
           html: `
-            <div style="display:flex;flex-direction:column;align-items:center;pointer-events:none;">
-              <div style="background:#FFFFFF;color:#0B0F19;border:1.5px solid #0B0F19;border-radius:8px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 10px rgba(0,0,0,0.45);max-width:136px;overflow:hidden;text-overflow:ellipsis;">
-                إلى: ${escapeHtml(dropoff.name)}
+            <div class="twsila-pin-bounce" style="position:relative;display:flex;flex-direction:column;align-items:center;pointer-events:none;">
+              <div style="background:#FFFFFF;color:#0F172A;border:2px solid #0F172A;border-radius:10px;padding:3px 9px;font-size:11px;font-weight:900;white-space:nowrap;box-shadow:0 4px 12px rgba(15,23,42,0.45);max-width:152px;overflow:hidden;text-overflow:ellipsis;">
+                إلى: ${escapeHtml(validDropoff.name)}
               </div>
-              <div style="width:16px;height:16px;margin-top:3px;border-radius:9999px;background:#EF4444;border:3px solid #FFFFFF;box-shadow:0 2px 6px rgba(0,0,0,0.5);"></div>
+              <div style="position:relative;margin-top:4px;width:26px;height:26px;display:flex;align-items:center;justify-content:center;">
+                <span class="twsila-gps-pulse-ring" style="position:absolute;width:24px;height:24px;border-radius:9999px;border:1.5px solid #0F172A;background:rgba(15,23,42,0.2);"></span>
+                <svg width="24" height="26" viewBox="0 0 24 26" fill="none" style="position:relative;filter:drop-shadow(0 3px 6px rgba(15,23,42,0.5));">
+                  <path d="M12 1C6.5 1 2 5.4 2 10.9C2 17.7 12 25 12 25C12 25 22 17.7 22 10.9C22 5.4 17.5 1 12 1Z" fill="#0F172A" stroke="#FFFFFF" stroke-width="1.8"/>
+                  <rect x="8.5" y="7.5" width="7" height="7" rx="2" fill="#A6E22E"/>
+                </svg>
+              </div>
             </div>
           `,
         });
-        L.marker([dropoff.lat, dropoff.lng], { icon: dIcon, zIndexOffset: 700 }).addTo(overlays);
+        L.marker([validDropoff.lat, validDropoff.lng], {
+          icon: dIcon,
+          zIndexOffset: 720,
+        }).addTo(overlays);
       }
 
       // Draw OSRM Real Road Route (or fallback line)
+      const validRoutePts = (routeGeometry || []).filter(
+        ([lat, lng]) => isValidLatLng(lat, lng)
+      );
       const polyPoints: [number, number][] | null =
-        routeGeometry && routeGeometry.length >= 2
-          ? routeGeometry
-          : pickup && dropoff
+        validRoutePts.length >= 2
+          ? validRoutePts
+          : validPickup && validDropoff
           ? [
-              [pickup.lat, pickup.lng],
-              [dropoff.lat, dropoff.lng],
+              [validPickup.lat, validPickup.lng],
+              [validDropoff.lat, validDropoff.lng],
             ]
           : null;
 
       if (polyPoints && polyPoints.length >= 2) {
-        // Dark casing + #A6E22E lime-green inner road path
         L.polyline(polyPoints, {
-          color: '#0B0F19',
+          color: '#0F172A',
           weight: 8.5,
-          opacity: 0.85,
+          opacity: 0.88,
           lineCap: 'round',
           lineJoin: 'round',
         }).addTo(routeLayer);
@@ -404,37 +733,88 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
           dashArray: routeSource === 'haversine' ? '8 8' : undefined,
         }).addTo(routeLayer);
 
-        const fitKey = `route_${pickup?.lat.toFixed(4)}_${pickup?.lng.toFixed(4)}_${dropoff?.lat.toFixed(4)}_${dropoff?.lng.toFixed(4)}_${polyPoints.length}`;
+        const isFromPinDrag = (pt?: { lat: number; lng: number } | null) => {
+          const pin = lastPinResolvedCoordsRef.current;
+          if (!pt || !pin) return false;
+          return (
+            Math.abs(pt.lat - pin.lat) < 0.00035 &&
+            Math.abs(pt.lng - pin.lng) < 0.00035
+          );
+        };
+        const pinTriggeredRoute = isFromPinDrag(validPickup) || isFromPinDrag(validDropoff);
+
+        const fitKey = `route_${validPickup?.lat.toFixed(4)}_${validPickup?.lng.toFixed(4)}_${validDropoff?.lat.toFixed(4)}_${validDropoff?.lng.toFixed(4)}_${polyPoints.length}`;
         if (lastCenteredKeyRef.current !== fitKey) {
-          lastCenteredKeyRef.current = fitKey;
-          programmaticMoveRef.current = true;
-          map.fitBounds(L.latLngBounds(polyPoints), {
-            padding: [48, 48],
-            maxZoom: 15,
-            animate: true,
-          });
+          if (!pinTriggeredRoute) {
+            if (
+              safeFitBounds(
+                map,
+                polyPoints,
+                {
+                  padding: [48, 48],
+                  maxZoom: 15,
+                  animate: true,
+                },
+                programmaticMoveRef
+              )
+            ) {
+              lastCenteredKeyRef.current = fitKey;
+            }
+          } else {
+            lastCenteredKeyRef.current = fitKey;
+          }
         }
-      } else if (pickup && !dropoff) {
-        const key = `p_${pickup.lat.toFixed(4)}_${pickup.lng.toFixed(4)}`;
+      } else if (validPickup && !validDropoff) {
+        const key = `p_${validPickup.lat.toFixed(4)}_${validPickup.lng.toFixed(4)}`;
+        const pin = lastPinResolvedCoordsRef.current;
+        const fromPin =
+          pin &&
+          Math.abs(validPickup.lat - pin.lat) < 0.00035 &&
+          Math.abs(validPickup.lng - pin.lng) < 0.00035;
         if (lastCenteredKeyRef.current !== key) {
-          lastCenteredKeyRef.current = key;
-          programmaticMoveRef.current = true;
-          map.flyTo([pickup.lat, pickup.lng], 15, { duration: 0.7 });
+          if (!fromPin) {
+            if (safeFlyTo(map, validPickup.lat, validPickup.lng, 15, 0.7, programmaticMoveRef)) {
+              lastCenteredKeyRef.current = key;
+            }
+          } else {
+            lastCenteredKeyRef.current = key;
+          }
         }
-      } else if (dropoff && !pickup) {
-        const key = `d_${dropoff.lat.toFixed(4)}_${dropoff.lng.toFixed(4)}`;
+      } else if (validDropoff && !validPickup) {
+        const key = `d_${validDropoff.lat.toFixed(4)}_${validDropoff.lng.toFixed(4)}`;
+        const pin = lastPinResolvedCoordsRef.current;
+        const fromPin =
+          pin &&
+          Math.abs(validDropoff.lat - pin.lat) < 0.00035 &&
+          Math.abs(validDropoff.lng - pin.lng) < 0.00035;
         if (lastCenteredKeyRef.current !== key) {
-          lastCenteredKeyRef.current = key;
-          programmaticMoveRef.current = true;
-          map.flyTo([dropoff.lat, dropoff.lng], 15, { duration: 0.7 });
+          if (!fromPin) {
+            if (safeFlyTo(map, validDropoff.lat, validDropoff.lng, 15, 0.7, programmaticMoveRef)) {
+              lastCenteredKeyRef.current = key;
+            }
+          } else {
+            lastCenteredKeyRef.current = key;
+          }
         }
       }
     } else {
       // CAPTAIN MODE
-      if (captainLocation) {
-        // Proximity dispatch radius ring
+      const validCaptainLoc =
+        captainLocation && isValidLatLng(captainLocation.lat, captainLocation.lng)
+          ? captainLocation
+          : null;
+      const validTripPickup =
+        activeTripPickup && isValidLatLng(activeTripPickup.lat, activeTripPickup.lng)
+          ? activeTripPickup
+          : null;
+      const validTripDropoff =
+        activeTripDropoff && isValidLatLng(activeTripDropoff.lat, activeTripDropoff.lng)
+          ? activeTripDropoff
+          : null;
+
+      if (validCaptainLoc) {
         if (!isActiveTrip) {
-          L.circle([captainLocation.lat, captainLocation.lng], {
+          L.circle([validCaptainLoc.lat, validCaptainLoc.lng], {
             radius: Math.max(1, captainRadiusKm) * 1000,
             color: '#A6E22E',
             weight: 2,
@@ -447,38 +827,44 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
 
         const capIcon = L.divIcon({
           className: 'twsila-div-icon',
-          iconSize: [140, 44],
-          iconAnchor: [70, 38],
+          iconSize: [148, 52],
+          iconAnchor: [74, 44],
           html: `
             <div style="display:flex;flex-direction:column;align-items:center;">
-              <div style="background:#0B0F19;color:#A6E22E;border:1.5px solid #A6E22E;border-radius:8px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 10px rgba(0,0,0,0.45);">
+              <div style="background:#0F172A;color:#A6E22E;border:1.5px solid #A6E22E;border-radius:10px;padding:2px 9px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 10px rgba(15,23,42,0.5);">
                 موقعي (${captainRadiusKm} كم)
               </div>
-              <div style="width:16px;height:16px;margin-top:3px;border-radius:9999px;background:#A6E22E;border:3px solid #0B0F19;box-shadow:0 2px 8px rgba(0,0,0,0.6);"></div>
+              <div style="position:relative;margin-top:4px;width:24px;height:24px;display:flex;align-items:center;justify-content:center;">
+                <span class="twsila-gps-pulse-ring" style="position:absolute;width:24px;height:24px;border-radius:9999px;background:rgba(166,226,46,0.4);"></span>
+                <div style="position:relative;width:18px;height:18px;border-radius:6px;background:#A6E22E;border:2.5px solid #0F172A;box-shadow:0 2px 8px rgba(0,0,0,0.6);"></div>
+              </div>
             </div>
           `,
         });
-        L.marker([captainLocation.lat, captainLocation.lng], {
+        L.marker([validCaptainLoc.lat, validCaptainLoc.lng], {
           icon: capIcon,
           zIndexOffset: 750,
         }).addTo(overlays);
       }
 
-      // Nearby Pending Orders on Captain Map
       if (!isActiveTrip) {
         nearbyOrders.forEach((ord) => {
-          if (typeof ord.pickupLat !== 'number' || typeof ord.pickupLng !== 'number') return;
+          const pLat = ord.pickupLat;
+          const pLng = ord.pickupLng;
+          if (typeof pLat !== 'number' || typeof pLng !== 'number' || !isValidLatLng(pLat, pLng)) {
+            return;
+          }
           const ordIcon = L.divIcon({
             className: 'twsila-div-icon',
-            iconSize: [86, 30],
-            iconAnchor: [43, 15],
+            iconSize: [90, 32],
+            iconAnchor: [45, 16],
             html: `
-              <div style="background:#FFFFFF;color:#0B0F19;border:2px solid #A6E22E;border-radius:9999px;padding:2px 8px;font-size:11px;font-weight:900;text-align:center;box-shadow:0 3px 8px rgba(0,0,0,0.35);white-space:nowrap;">
+              <div style="background:#FFFFFF;color:#0F172A;border:2px solid #A6E22E;border-radius:12px;padding:2px 8px;font-size:11px;font-weight:900;text-align:center;box-shadow:0 3px 8px rgba(15,23,42,0.4);white-space:nowrap;">
                 ${ord.offeredFare} ج.م
               </div>
             `,
           });
-          L.marker([ord.pickupLat, ord.pickupLng], { icon: ordIcon })
+          L.marker([pLat, pLng], { icon: ordIcon })
             .bindTooltip(
               `${escapeHtml(ord.pickupDistrict)} ← ${escapeHtml(ord.dropoffDistrict)}`,
               { direction: 'top' }
@@ -487,59 +873,61 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
         });
       }
 
-      // Active Accepted Trip: Live Route from Captain Pin -> Pickup (+ Dropoff Pin)
-      if (isActiveTrip && activeTripPickup) {
+      if (isActiveTrip && validTripPickup) {
         const pIcon = L.divIcon({
           className: 'twsila-div-icon',
-          iconSize: [140, 42],
-          iconAnchor: [70, 38],
+          iconSize: [148, 48],
+          iconAnchor: [74, 42],
           html: `
-            <div style="display:flex;flex-direction:column;align-items:center;">
-              <div style="background:#FFFFFF;color:#0B0F19;border:1.5px solid #0B0F19;border-radius:8px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 8px rgba(0,0,0,0.4);">
-                الراكب: ${escapeHtml(activeTripPickup.label)}
+            <div class="twsila-pin-bounce" style="display:flex;flex-direction:column;align-items:center;">
+              <div style="background:#FFFFFF;color:#0F172A;border:1.5px solid #0F172A;border-radius:9px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 8px rgba(0,0,0,0.4);">
+                الراكب: ${escapeHtml(validTripPickup.label)}
               </div>
-              <div style="width:14px;height:14px;margin-top:3px;border-radius:9999px;background:#10B981;border:2.5px solid #FFFFFF;"></div>
+              <div style="width:16px;height:16px;margin-top:3px;border-radius:5px;background:#A6E22E;border:2.5px solid #0F172A;"></div>
             </div>
           `,
         });
-        L.marker([activeTripPickup.lat, activeTripPickup.lng], {
+        L.marker([validTripPickup.lat, validTripPickup.lng], {
           icon: pIcon,
           zIndexOffset: 700,
         }).addTo(overlays);
 
-        if (activeTripDropoff) {
+        if (validTripDropoff) {
           const dIcon = L.divIcon({
             className: 'twsila-div-icon',
-            iconSize: [140, 42],
-            iconAnchor: [70, 38],
+            iconSize: [148, 48],
+            iconAnchor: [74, 42],
             html: `
-              <div style="display:flex;flex-direction:column;align-items:center;">
-                <div style="background:#0B0F19;color:#FFFFFF;border:1.5px solid #EF4444;border-radius:8px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 8px rgba(0,0,0,0.4);">
-                  الوجهة: ${escapeHtml(activeTripDropoff.label)}
+              <div class="twsila-pin-bounce" style="display:flex;flex-direction:column;align-items:center;">
+                <div style="background:#0F172A;color:#FFFFFF;border:1.5px solid #A6E22E;border-radius:9px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 8px rgba(0,0,0,0.4);">
+                  الوجهة: ${escapeHtml(validTripDropoff.label)}
                 </div>
-                <div style="width:14px;height:14px;margin-top:3px;border-radius:9999px;background:#EF4444;border:2.5px solid #FFFFFF;"></div>
+                <div style="width:16px;height:16px;margin-top:3px;border-radius:9999px;background:#0F172A;border:2.5px solid #A6E22E;"></div>
               </div>
             `,
           });
-          L.marker([activeTripDropoff.lat, activeTripDropoff.lng], {
+          L.marker([validTripDropoff.lat, validTripDropoff.lng], {
             icon: dIcon,
             zIndexOffset: 680,
           }).addTo(overlays);
         }
 
+        const validRoutePts = (routeGeometry || []).filter(
+          ([lat, lng]) => isValidLatLng(lat, lng)
+        );
         const capToPickup =
-          routeGeometry && routeGeometry.length >= 2
-            ? routeGeometry
-            : captainLocation
+          validRoutePts.length >= 2
+            ? validRoutePts
+            : validCaptainLoc
             ? ([
-                [captainLocation.lat, captainLocation.lng],
-                [activeTripPickup.lat, activeTripPickup.lng],
+                [validCaptainLoc.lat, validCaptainLoc.lng],
+                [validTripPickup.lat, validTripPickup.lng],
               ] as [number, number][])
             : null;
 
         if (capToPickup && capToPickup.length >= 2) {
           L.polyline(capToPickup, {
-            color: '#0B0F19',
+            color: '#0F172A',
             weight: 8,
             opacity: 0.85,
             lineCap: 'round',
@@ -551,27 +939,52 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             lineCap: 'round',
           }).addTo(routeLayer);
 
-          const fitPts = activeTripDropoff
-            ? [...capToPickup, [activeTripDropoff.lat, activeTripDropoff.lng] as [number, number]]
+          const fitPts = validTripDropoff
+            ? [...capToPickup, [validTripDropoff.lat, validTripDropoff.lng] as [number, number]]
             : capToPickup;
-          const fitKey = `cap_trip_${activeTripPickup.lat.toFixed(4)}_${capToPickup.length}`;
+          const fitKey = `cap_trip_${validTripPickup.lat.toFixed(4)}_${capToPickup.length}`;
           if (lastCenteredKeyRef.current !== fitKey) {
-            lastCenteredKeyRef.current = fitKey;
-            programmaticMoveRef.current = true;
-            map.fitBounds(L.latLngBounds(fitPts), {
-              padding: [48, 48],
-              maxZoom: 15,
-              animate: true,
-            });
+            if (
+              safeFitBounds(
+                map,
+                fitPts,
+                {
+                  padding: [48, 48],
+                  maxZoom: 15,
+                  animate: true,
+                },
+                programmaticMoveRef
+              )
+            ) {
+              lastCenteredKeyRef.current = fitKey;
+            }
           }
         }
-      } else if (captainLocation) {
-        const capKey = `cap_${captainLocation.lat.toFixed(4)}_${captainLocation.lng.toFixed(4)}_${captainRadiusKm}`;
+      } else if (validCaptainLoc) {
+        const pin = lastPinResolvedCoordsRef.current;
+        const fromPin =
+          pin &&
+          Math.abs(validCaptainLoc.lat - pin.lat) < 0.00035 &&
+          Math.abs(validCaptainLoc.lng - pin.lng) < 0.00035;
+        const capKey = `cap_${validCaptainLoc.lat.toFixed(4)}_${validCaptainLoc.lng.toFixed(4)}_${captainRadiusKm}`;
         if (lastCenteredKeyRef.current !== capKey) {
-          lastCenteredKeyRef.current = capKey;
-          programmaticMoveRef.current = true;
-          const targetZoom = captainRadiusKm <= 5 ? 13 : captainRadiusKm <= 10 ? 12 : 11;
-          map.flyTo([captainLocation.lat, captainLocation.lng], targetZoom, { duration: 0.65 });
+          if (!fromPin) {
+            const targetZoom = captainRadiusKm <= 5 ? 13 : captainRadiusKm <= 10 ? 12 : 11;
+            if (
+              safeFlyTo(
+                map,
+                validCaptainLoc.lat,
+                validCaptainLoc.lng,
+                targetZoom,
+                0.65,
+                programmaticMoveRef
+              )
+            ) {
+              lastCenteredKeyRef.current = capKey;
+            }
+          } else {
+            lastCenteredKeyRef.current = capKey;
+          }
         }
       }
     }
@@ -581,7 +994,6 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     dropoff,
     routeGeometry,
     routeSource,
-    onlineDrivers,
     isBidding,
     isActiveTrip,
     captainLocation,
@@ -592,13 +1004,48 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
   ]);
 
   const handleFlyToGps = () => {
-    if (liveGpsCoords && mapInstanceRef.current) {
-      programmaticMoveRef.current = true;
-      mapInstanceRef.current.flyTo([liveGpsCoords.lat, liveGpsCoords.lng], 16, {
-        duration: 0.8,
-      });
+    lastPinResolvedCoordsRef.current = null;
+    if (
+      liveGpsCoords &&
+      isValidLatLng(liveGpsCoords.lat, liveGpsCoords.lng) &&
+      mapInstanceRef.current
+    ) {
+      safeFlyTo(
+        mapInstanceRef.current,
+        liveGpsCoords.lat,
+        liveGpsCoords.lng,
+        16,
+        0.8,
+        programmaticMoveRef
+      );
     }
     onQuickGps?.();
+  };
+
+  const handleFitFullRoute = () => {
+    const map = mapInstanceRef.current;
+    if (!map) return;
+    const pts: [number, number][] =
+      routeGeometry && routeGeometry.length >= 2
+        ? routeGeometry
+        : pickup && dropoff
+        ? [
+            [pickup.lat, pickup.lng],
+            [dropoff.lat, dropoff.lng],
+          ]
+        : [];
+    if (pts.length >= 2) {
+      safeFitBounds(
+        map,
+        pts,
+        {
+          padding: [48, 48],
+          maxZoom: 15,
+          animate: true,
+        },
+        programmaticMoveRef
+      );
+    }
   };
 
   const handleZoom = (delta: number) => {
@@ -611,12 +1058,12 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
 
   return (
     <div
-      className={`relative w-full overflow-hidden bg-[#0B0F19] select-none flex flex-col lg:rounded-[28px] lg:border lg:border-slate-800/90 lg:shadow-2xl ${
+      className={`relative w-full overflow-hidden bg-[#0F172A] select-none flex flex-col lg:rounded-[28px] lg:border lg:border-slate-800/90 lg:shadow-2xl ${
         compactMobile ? 'h-[360px]' : 'h-full min-h-[580px]'
       }`}
     >
       {/* Top Interactive Bar */}
-      <div className="relative z-20 px-3 py-2 bg-[#0B0F19]/95 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2">
+      <div className="relative z-20 px-3 py-2 bg-[#0F172A]/95 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2 min-w-0">
           <Navigation className="w-3.5 h-3.5 text-[#A6E22E] shrink-0" />
           <span className="text-xs font-black text-white truncate">
@@ -631,6 +1078,11 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
               مسار طرق حقيقي
             </span>
           )}
+          {usingOfflineGrid && layerStyle === 'street' && (
+            <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 text-[10px] font-bold border border-slate-700">
+              وضع الشبكة المحلية
+            </span>
+          )}
         </div>
 
         <div className="flex items-center gap-1.5 shrink-0">
@@ -639,9 +1091,9 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             <button
               type="button"
               onClick={() => setLayerStyle('street')}
-              className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-black flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+              className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-black flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
                 layerStyle === 'street'
-                  ? 'bg-[#A6E22E] text-[#0B0F19]'
+                  ? 'bg-[#A6E22E] text-[#0F172A]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
@@ -651,9 +1103,9 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             <button
               type="button"
               onClick={() => setLayerStyle('satellite')}
-              className={`min-h-[32px] px-2.5 rounded-lg text-[11px] font-black flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
+              className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-black flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
                 layerStyle === 'satellite'
-                  ? 'bg-white text-[#0B0F19]'
+                  ? 'bg-white text-[#0F172A]'
                   : 'text-slate-300 hover:text-white'
               }`}
             >
@@ -675,8 +1127,8 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
               <div
                 className={`px-2.5 py-1 rounded-lg text-[10px] font-black shadow-lg mb-1 whitespace-nowrap flex items-center gap-1.5 ${
                   mode === 'rider' && selectionTarget === 'dropoff'
-                    ? 'bg-white text-[#0B0F19] border border-[#0B0F19]'
-                    : 'bg-[#0B0F19] text-[#A6E22E] border border-[#A6E22E]'
+                    ? 'bg-white text-[#0F172A] border border-[#0F172A]'
+                    : 'bg-[#0F172A] text-[#A6E22E] border border-[#A6E22E]'
                 }`}
               >
                 {isResolvingPin ? (
@@ -692,34 +1144,43 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
                   <span>حرّك الخريطة لتحديد وجهة «إلى»</span>
                 )}
               </div>
-              <div
-                className={`w-8 h-8 rounded-full flex items-center justify-center shadow-xl border-2 ${
-                  mode === 'rider' && selectionTarget === 'dropoff'
-                    ? 'bg-rose-500 border-white text-white'
-                    : 'bg-[#A6E22E] border-[#0B0F19] text-[#0B0F19]'
-                }`}
-              >
-                <MapPin className="w-4 h-4" />
+              <div className="relative flex items-center justify-center">
+                <span
+                  className={`twsila-gps-pulse-ring absolute w-8 h-8 rounded-full ${
+                    mode === 'rider' && selectionTarget === 'dropoff'
+                      ? 'bg-slate-900/25'
+                      : 'bg-[#A6E22E]/40'
+                  }`}
+                />
+                <div
+                  className={`relative w-8 h-8 rounded-xl flex items-center justify-center shadow-xl border-2 ${
+                    mode === 'rider' && selectionTarget === 'dropoff'
+                      ? 'bg-[#0F172A] border-white text-[#A6E22E]'
+                      : 'bg-[#A6E22E] border-[#0F172A] text-[#0F172A]'
+                  }`}
+                >
+                  <MapPin className="w-4 h-4" />
+                </div>
               </div>
-              <div className="w-1.5 h-2.5 bg-[#0B0F19] rounded-b-full -mt-0.5 shadow" />
+              <div className="w-1.5 h-2.5 bg-[#0F172A] rounded-b-full -mt-0.5 shadow" />
             </div>
           </div>
         )}
 
-        {/* Top-Right Pickup / Dropoff Pin Mode Switcher (Rider Booking Only) */}
+        {/* Top-Right Pin Controls: Rider Selection OR Captain Manual Map Pin Fallback */}
         {mode === 'rider' && !isBidding && !isActiveTrip && (
           <div className="absolute top-3 right-3 z-20 flex flex-wrap items-center gap-1.5">
             {onChangeSelectionTarget && (
-              <div className="flex items-center p-0.5 bg-[#0B0F19]/92 rounded-xl border border-slate-700 shadow-lg">
+              <div className="flex items-center p-0.5 bg-[#0F172A]/92 rounded-xl border border-slate-700 shadow-lg">
                 <button
                   type="button"
                   onClick={() => {
                     onChangeSelectionTarget('pickup');
                     setPinDragActive(true);
                   }}
-                  className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
+                  className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
                     selectionTarget === 'pickup'
-                      ? 'bg-[#A6E22E] text-[#0B0F19]'
+                      ? 'bg-[#A6E22E] text-[#0F172A]'
                       : 'text-slate-200 hover:text-white'
                   }`}
                 >
@@ -731,9 +1192,9 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
                     onChangeSelectionTarget('dropoff');
                     setPinDragActive(true);
                   }}
-                  className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
+                  className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-black cursor-pointer transition-colors ${
                     selectionTarget === 'dropoff'
-                      ? 'bg-white text-[#0B0F19]'
+                      ? 'bg-white text-[#0F172A]'
                       : 'text-slate-200 hover:text-white'
                   }`}
                 >
@@ -744,19 +1205,46 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             <button
               type="button"
               onClick={() => setPinDragActive((v) => !v)}
-              className={`min-h-[36px] px-2.5 rounded-xl border text-[11px] font-black shadow-lg cursor-pointer transition-colors ${
+              className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-black shadow-lg cursor-pointer transition-colors ${
                 pinDragActive
-                  ? 'bg-[#A6E22E] text-[#0B0F19] border-[#A6E22E]'
-                  : 'bg-[#0B0F19]/92 text-white border-slate-700'
+                  ? 'bg-[#A6E22E] text-[#0F172A] border-[#A6E22E]'
+                  : 'bg-[#0F172A]/92 text-white border-slate-700'
               }`}
             >
               {pinDragActive ? 'دبوس الخريطة مفعل' : 'تفعيل الدبوس'}
             </button>
+            {pickup && dropoff && (
+              <button
+                type="button"
+                onClick={handleFitFullRoute}
+                className="min-h-[38px] px-2.5 rounded-xl bg-[#0F172A]/92 hover:bg-slate-800 border border-slate-700 text-[#A6E22E] text-[11px] font-black shadow-lg flex items-center gap-1 cursor-pointer transition-colors"
+              >
+                <Route className="w-3.5 h-3.5" />
+                <span>عرض المسار</span>
+              </button>
+            )}
           </div>
         )}
 
-        {/* Floating Zoom (+ / -) & Live GPS Button */}
-        <div className="absolute top-3 left-3 z-20 flex flex-col gap-1.5">
+        {mode === 'captain' && !isActiveTrip && (
+          <div className="absolute top-3 right-3 z-20 flex flex-wrap items-center gap-1.5">
+            <button
+              type="button"
+              onClick={() => setPinDragActive((v) => !v)}
+              className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-black shadow-lg flex items-center gap-1 cursor-pointer transition-colors ${
+                pinDragActive
+                  ? 'bg-[#A6E22E] text-[#0F172A] border-[#A6E22E]'
+                  : 'bg-[#0F172A]/92 text-white border-slate-700'
+              }`}
+            >
+              <MapPin className="w-3.5 h-3.5" />
+              <span>{pinDragActive ? 'تثبيت مكاني بالدبوس مفعل' : 'تحديد مكاني على الخريطة'}</span>
+            </button>
+          </div>
+        )}
+
+        {/* Floating Zoom (+ / -) & Animated Live GPS Button ("موقعي الحالي") */}
+        <div className="absolute top-3 left-3 z-20 flex flex-col items-start gap-1.5">
           {onQuickGps && !isBidding && !isActiveTrip && (
             <button
               type="button"
@@ -764,13 +1252,19 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
               disabled={isLocatingGps}
               title="موقعي الحالي (GPS)"
               aria-label="موقعي الحالي GPS"
-              className="w-10 h-10 rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] border border-[#0B0F19]/20 text-[#0B0F19] flex items-center justify-center shadow-lg cursor-pointer transition-colors"
+              className="relative min-h-[44px] px-3 rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] active:scale-95 border border-[#0F172A]/20 text-[#0F172A] flex items-center justify-center gap-1.5 shadow-lg cursor-pointer transition-transform text-[11px] font-black"
             >
-              {isLocatingGps ? (
-                <Loader2 className="w-4 h-4 animate-spin" />
-              ) : (
-                <Crosshair className="w-4 h-4" />
-              )}
+              <span className="relative flex items-center justify-center">
+                {liveGpsCoords && !isLocatingGps && (
+                  <span className="twsila-gps-pulse-ring absolute inset-0 rounded-full bg-emerald-600/35" />
+                )}
+                {isLocatingGps ? (
+                  <Crosshair className="w-4 h-4 animate-spin" />
+                ) : (
+                  <Crosshair className="w-4 h-4 relative" />
+                )}
+              </span>
+              <span className="hidden sm:inline">موقعي الحالي</span>
             </button>
           )}
           <button
@@ -778,7 +1272,7 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             onClick={() => handleZoom(1)}
             aria-label="تكبير الخريطة"
             title="تكبير الخريطة"
-            className="w-10 h-10 rounded-xl bg-[#0B0F19]/92 hover:bg-[#1E293B] border border-slate-700 text-white flex items-center justify-center shadow-lg cursor-pointer transition-colors"
+            className="w-11 h-11 rounded-xl bg-[#0F172A]/92 hover:bg-[#1E293B] border border-slate-700 text-white flex items-center justify-center shadow-lg cursor-pointer transition-colors"
           >
             <Plus className="w-4 h-4 text-[#A6E22E]" />
           </button>
@@ -787,7 +1281,7 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             onClick={() => handleZoom(-1)}
             aria-label="تصغير الخريطة"
             title="تصغير الخريطة"
-            className="w-10 h-10 rounded-xl bg-[#0B0F19]/92 hover:bg-[#1E293B] border border-slate-700 text-white flex items-center justify-center shadow-lg cursor-pointer transition-colors"
+            className="w-11 h-11 rounded-xl bg-[#0F172A]/92 hover:bg-[#1E293B] border border-slate-700 text-white flex items-center justify-center shadow-lg cursor-pointer transition-colors"
           >
             <Minus className="w-4 h-4" />
           </button>
@@ -802,7 +1296,7 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             <div
               className={`absolute ${
                 compactMobile ? 'bottom-8' : 'bottom-3'
-              } right-3 z-20 pointer-events-none bg-[#0B0F19]/92 text-white px-3 py-1.5 rounded-xl border border-[#A6E22E]/50 shadow-xl flex items-center gap-2.5 text-xs`}
+              } right-3 z-20 pointer-events-none bg-[#0F172A]/92 text-white px-3 py-1.5 rounded-xl border border-[#A6E22E]/50 shadow-xl flex items-center gap-2.5 text-xs`}
             >
               <span className="flex items-center gap-1 font-black font-mono-num text-[#A6E22E]">
                 <Route className="w-3.5 h-3.5" />
@@ -824,11 +1318,34 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             </div>
           )}
 
-        {mode === 'captain' && captainLocation?.label && (
+        {mode === 'captain' && isActiveTrip && activeTripPickup && (
           <div
             className={`absolute ${
               compactMobile ? 'bottom-4' : 'bottom-3'
-            } right-3 z-20 pointer-events-none bg-[#0B0F19]/92 text-white px-3 py-1.5 rounded-xl border border-[#A6E22E]/50 shadow-xl flex items-center gap-2 text-xs`}
+            } right-3 z-20 pointer-events-none bg-[#0F172A]/92 text-white px-3 py-1.5 rounded-xl border border-[#A6E22E]/50 shadow-xl flex items-center gap-2 text-xs`}
+          >
+            <Route className="w-3.5 h-3.5 text-[#A6E22E]" />
+            <span className="font-bold truncate max-w-[150px]">
+              إلى {activeTripPickup.label}
+            </span>
+            {distanceKm !== null && (
+              <span className="text-[#A6E22E] font-mono-num font-black shrink-0">
+                · {distanceKm} كم
+              </span>
+            )}
+            {estimatedMinutes !== null && (
+              <span className="text-slate-300 font-mono-num font-bold shrink-0">
+                ({estimatedMinutes} د)
+              </span>
+            )}
+          </div>
+        )}
+
+        {mode === 'captain' && !isActiveTrip && captainLocation?.label && (
+          <div
+            className={`absolute ${
+              compactMobile ? 'bottom-4' : 'bottom-3'
+            } right-3 z-20 pointer-events-none bg-[#0F172A]/92 text-white px-3 py-1.5 rounded-xl border border-[#A6E22E]/50 shadow-xl flex items-center gap-2 text-xs`}
           >
             <MapPin className="w-3.5 h-3.5 text-[#A6E22E]" />
             <span className="font-bold truncate max-w-[190px]">{captainLocation.label}</span>

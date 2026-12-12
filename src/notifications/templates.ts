@@ -264,6 +264,38 @@ export const TRIGGER_SPECS: Record<string, TriggerSpec> = {
       body: 'Order #{{order_id}} was cancelled ({{cancel_reason}}).',
     },
   },
+  'ride.captain.reassigned_no_movement': {
+    trigger: 'ride.captain.reassigned_no_movement',
+    priority: 'P1',
+    service_type: 'ride',
+    target_role: 'sender_rider',
+    ttl_seconds: 900,
+    deep_link_template: 'twsila://order/{{order_id}}/bidding',
+    ar: {
+      title: 'جاري البحث عن كابتن آخر تلقائياً (مجاناً)',
+      body: 'لم يتحرك الكابتن السابق خلال 3 دقائق للطلب #{{order_id}}. أعدنا فتح طلبك لاستقبال عروض جديدة فوراً بدون أي رسوم.',
+    },
+    en: {
+      title: 'Searching for another captain automatically',
+      body: 'Previous captain did not move within 3 minutes for #{{order_id}}. Your order is open again with zero fee.',
+    },
+  },
+  'ride.captain.cancelled_reopened': {
+    trigger: 'ride.captain.cancelled_reopened',
+    priority: 'P1',
+    service_type: 'ride',
+    target_role: 'sender_rider',
+    ttl_seconds: 900,
+    deep_link_template: 'twsila://order/{{order_id}}/bidding',
+    ar: {
+      title: 'اعتذر الكابتن — أعدنا فتح طلبك للبحث عن بديل',
+      body: 'ألغى الكابتن {{captain_name}} الطلب #{{order_id}} ({{cancel_reason}}). طلبك مفتوح الآن مجاناً لكباتن كفر الشيخ.',
+    },
+    en: {
+      title: 'Captain cancelled — order reopened',
+      body: 'Captain {{captain_name}} cancelled #{{order_id}}. Your request is reopened for free.',
+    },
+  },
   'rider.wallet.updated': {
     trigger: 'rider.wallet.updated',
     priority: 'P2',
@@ -406,6 +438,22 @@ export const TRIGGER_SPECS: Record<string, TriggerSpec> = {
     en: {
       title: 'Delivery failed — returning parcel',
       body: 'Delivery failed ({{fail_reason}}). Return flow started · Return fee: {{return_fee}} EGP.',
+    },
+  },
+  'trip.chat.message_received': {
+    trigger: 'trip.chat.message_received',
+    priority: 'P1',
+    service_type: 'ride',
+    target_role: 'sender_rider',
+    ttl_seconds: 900,
+    deep_link_template: 'twsila://order/{{order_id}}/chat',
+    ar: {
+      title: 'رسالة جديدة من {{sender_name}}',
+      body: '{{message_preview}}',
+    },
+    en: {
+      title: 'New message from {{sender_name}}',
+      body: '{{message_preview}}',
     },
   },
 
@@ -716,6 +764,38 @@ export const TRIGGER_SPECS: Record<string, TriggerSpec> = {
       body: '{{policy_summary}} ({{zone_name}}).',
     },
   },
+  'captain.no_movement.warning': {
+    trigger: 'captain.no_movement.warning',
+    priority: 'P1',
+    service_type: 'ride',
+    target_role: 'captain',
+    ttl_seconds: 300,
+    deep_link_template: 'twsila://driver/active-trip/{{order_id}}',
+    ar: {
+      title: 'تنبيه عاجل: تحرك نحو نقطة الانطلاق!',
+      body: 'تحرك نحو نقطة الانطلاق خلال 3 دقائق للطلب #{{order_id}} أو سيتم تحويل الطلب تلقائياً لكابتن آخر.',
+    },
+    en: {
+      title: 'Move toward pickup immediately',
+      body: 'Move toward pickup for #{{order_id}} or the order will be reassigned automatically.',
+    },
+  },
+  'captain.penalty.deducted': {
+    trigger: 'captain.penalty.deducted',
+    priority: 'P1',
+    service_type: 'account',
+    target_role: 'captain',
+    ttl_seconds: 86400,
+    deep_link_template: 'twsila://driver/profile',
+    ar: {
+      title: 'تنبيه خصم نقاط التزام (-{{points_deducted}} نقطة)',
+      body: 'تم تسجيل -{{points_deducted}} نقطة على حسابك ({{reason_label}}). رصيد الالتزام الحالي: {{reliability_score}}% · نقاط الخصم: {{total_penalty_points}}.',
+    },
+    en: {
+      title: 'Penalty points deducted (-{{points_deducted}} pts)',
+      body: '-{{points_deducted}} pts recorded ({{reason_label}}). Reliability score: {{reliability_score}}%.',
+    },
+  },
 
   // =========================================================================
   // D. ADMIN / OWNER OPERATIONS NOTIFICATIONS
@@ -910,6 +990,38 @@ export const TRIGGER_SPECS: Record<string, TriggerSpec> = {
     en: {
       title: 'Webhook sync failure',
       body: 'Failed sending ({{failed_event}}) to webhook. Saved locally as fallback.',
+    },
+  },
+  'admin.support.new_message': {
+    trigger: 'admin.support.new_message',
+    priority: 'P1',
+    service_type: 'account',
+    target_role: 'admin',
+    ttl_seconds: 14400,
+    deep_link_template: 'twsila://admin/support/{{thread_id}}',
+    ar: {
+      title: 'رسالة دعم جديدة من {{user_role_ar}} ({{user_name}})',
+      body: '{{subject_category}} — "{{message_preview}}" (طلب: {{order_label}})',
+    },
+    en: {
+      title: 'New support message from {{user_role}} ({{user_name}})',
+      body: '{{subject_category}} — "{{message_preview}}" (Order: {{order_label}})',
+    },
+  },
+  'user.support.admin_replied': {
+    trigger: 'user.support.admin_replied',
+    priority: 'P1',
+    service_type: 'account',
+    target_role: 'sender_rider',
+    ttl_seconds: 14400,
+    deep_link_template: 'twsila://support/{{thread_id}}',
+    ar: {
+      title: 'رد جديد من إدارة Twsila',
+      body: 'بخصوص "{{subject_category}}": {{message_preview}}',
+    },
+    en: {
+      title: 'New reply from Twsila Support',
+      body: 'Regarding "{{subject_category}}": {{message_preview}}',
     },
   },
 };

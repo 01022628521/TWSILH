@@ -40,7 +40,7 @@
   background: rgba(148, 163, 184, 0.55);
 }
 
-/* Live GPS Pulsing Dot & Leaflet Overrides for Twsila */
+/* Live GPS Pulsing Dot, Interactive Icons & Leaflet Overrides for Twsila */
 @keyframes twsilaGpsPulse {
   0% {
     transform: scale(0.85);
@@ -56,13 +56,156 @@
   }
 }
 
+@keyframes twsilaRadarWave {
+  0% {
+    transform: scale(0.45);
+    opacity: 0.85;
+  }
+  100% {
+    transform: scale(2.8);
+    opacity: 0;
+  }
+}
+
+@keyframes twsilaPinBounce {
+  0% {
+    transform: translateY(-10px) scale(0.92);
+  }
+  55% {
+    transform: translateY(2px) scale(1.04);
+  }
+  100% {
+    transform: translateY(0) scale(1);
+  }
+}
+
+@keyframes twsilaVehicleCruise {
+  0%,
+  100% {
+    transform: translateY(0) rotate(0deg);
+  }
+  50% {
+    transform: translateY(-1.5px) rotate(-1.5deg);
+  }
+}
+
+@keyframes twsilaWheelSpin {
+  from {
+    transform: rotate(0deg);
+  }
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes twsilaFarePulse {
+  0% {
+    transform: scale(1);
+  }
+  45% {
+    transform: scale(1.08);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+@keyframes twsilaBellShake {
+  0%,
+  100% {
+    transform: rotate(0deg);
+  }
+  15% {
+    transform: rotate(14deg);
+  }
+  30% {
+    transform: rotate(-12deg);
+  }
+  45% {
+    transform: rotate(9deg);
+  }
+  60% {
+    transform: rotate(-6deg);
+  }
+  75% {
+    transform: rotate(3deg);
+  }
+}
+
+@keyframes twsilaSosPulse {
+  0%,
+  100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 rgba(225, 29, 72, 0.55);
+  }
+  50% {
+    transform: scale(1.04);
+    box-shadow: 0 0 0 8px rgba(225, 29, 72, 0);
+  }
+}
+
 .twsila-gps-pulse-ring {
   animation: twsilaGpsPulse 2s cubic-bezier(0.16, 1, 0.3, 1) infinite;
 }
 
+.twsila-radar-wave {
+  animation: twsilaRadarWave 2.1s cubic-bezier(0.16, 1, 0.3, 1) infinite;
+}
+
+.twsila-radar-wave-delayed {
+  animation: twsilaRadarWave 2.1s cubic-bezier(0.16, 1, 0.3, 1) 0.7s infinite;
+}
+
+.twsila-radar-wave-late {
+  animation: twsilaRadarWave 2.1s cubic-bezier(0.16, 1, 0.3, 1) 1.4s infinite;
+}
+
+.twsila-pin-bounce {
+  animation: twsilaPinBounce 0.45s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.twsila-vehicle-btn .twsila-vehicle-art {
+  transition: transform 0.25s cubic-bezier(0.22, 1, 0.36, 1), filter 0.25s ease;
+}
+
+.twsila-vehicle-btn:hover .twsila-vehicle-art,
+.twsila-vehicle-btn:active .twsila-vehicle-art,
+.twsila-vehicle-btn[data-selected="true"] .twsila-vehicle-art {
+  transform: scale(1.12) translateY(-1px) rotate(-3deg);
+  filter: drop-shadow(0 6px 12px rgba(166, 226, 46, 0.55));
+}
+
+.twsila-vehicle-btn[data-selected="true"] .twsila-vehicle-cruise {
+  animation: twsilaVehicleCruise 2.4s ease-in-out infinite;
+}
+
+.twsila-vehicle-btn:hover .twsila-wheel-spin,
+.twsila-vehicle-btn[data-selected="true"] .twsila-wheel-spin {
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: twsilaWheelSpin 2.2s linear infinite;
+}
+
+.twsila-fare-pulse {
+  animation: twsilaFarePulse 0.4s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.twsila-bell-shake {
+  transform-origin: top center;
+  animation: twsilaBellShake 2.6s ease-in-out infinite;
+}
+
+.twsila-sos-pulse {
+  animation: twsilaSosPulse 1.8s ease-in-out infinite;
+}
+
 .leaflet-container {
   font-family: "Cairo", system-ui, -apple-system, sans-serif;
-  background-color: #0b0f19;
+  background-color: #0f172a;
+}
+
+.leaflet-marker-icon.twsila-map-vehicle-icon {
+  transition: transform 0.65s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .twsila-div-icon {
@@ -71,7 +214,22 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .twsila-gps-pulse-ring {
+  .twsila-gps-pulse-ring,
+  .twsila-radar-wave,
+  .twsila-radar-wave-delayed,
+  .twsila-radar-wave-late,
+  .twsila-pin-bounce,
+  .twsila-vehicle-btn[data-selected="true"] .twsila-vehicle-cruise,
+  .twsila-vehicle-btn:hover .twsila-wheel-spin,
+  .twsila-vehicle-btn[data-selected="true"] .twsila-wheel-spin,
+  .twsila-fare-pulse,
+  .twsila-bell-shake,
+  .twsila-sos-pulse {
     animation: none;
+  }
+
+  .leaflet-marker-icon.twsila-map-vehicle-icon,
+  .twsila-vehicle-btn .twsila-vehicle-art {
+    transition: none;
   }
 }

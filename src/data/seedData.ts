@@ -17,6 +17,10 @@ export const INITIAL_SETTINGS: PlatformSettings = {
   captainMatchRadiusKm: 10,
   brandLogoUrl: '',
   gsheetWebhookUrl: (import.meta.env.VITE_GSHEET_WEBHOOK_URL ?? '').trim(),
+  unjustifiedCancelPenaltyPoints: 10,
+  complaintPenaltyPoints: 15,
+  penaltySuspendThreshold: 50,
+  complaintSuspendCountThreshold: 3,
 };
 
 export const INITIAL_DRIVERS: Driver[] = [
