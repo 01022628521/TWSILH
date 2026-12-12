@@ -103,7 +103,9 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
   if (!isOpen) return null;
 
   const roleFiltered = notifications.filter((n) => matchesAppRole(n.targetRole, activeRole));
-  const displayed = tab === 'role' ? roleFiltered : notifications;
+  const isAdminViewer = activeRole === 'admin';
+  const effectiveTab = isAdminViewer ? tab : 'role';
+  const displayed = effectiveTab === 'role' ? roleFiltered : notifications;
 
   return (
     <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex justify-end">
@@ -120,7 +122,9 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
             <div>
               <h2 className="text-sm font-black text-white">مركز الإشعارات الفورية</h2>
               <p className="text-[11px] text-slate-400">
-                توجيه ذكي حسب الدور · منع التكرار · تصعيد P0/P1
+                {isAdminViewer
+                  ? 'توجيه ذكي حسب الدور · منع التكرار · تصعيد P0/P1'
+                  : 'إشعارات وتنبيهات حسابك الفورية'}
               </p>
             </div>
           </div>
@@ -182,44 +186,46 @@ export const NotificationCenter: React.FC<NotificationCenterProps> = ({
           </div>
         </div>
 
-        {/* Filter Tabs */}
-        <div className="px-4 pt-3 pb-2">
-          <div className="grid grid-cols-3 gap-1 p-1 bg-slate-900 rounded-xl border border-slate-800">
-            <button
-              type="button"
-              onClick={() => setTab('role')}
-              className={`py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition-colors ${
-                tab === 'role' ? 'bg-lime-400 text-slate-950' : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              الدور الحالي ({roleFiltered.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('all')}
-              className={`py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition-colors ${
-                tab === 'all' ? 'bg-lime-400 text-slate-950' : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              كافة الإشعارات ({notifications.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setTab('fallback')}
-              className={`py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition-colors ${
-                tab === 'fallback'
-                  ? 'bg-amber-400 text-slate-950'
-                  : 'text-slate-300 hover:text-white'
-              }`}
-            >
-              تصعيد SMS ({fallbackLogs.length})
-            </button>
+        {/* Filter Tabs (Admin sees All & Fallback Escalations; Rider/Captain strictly see own role) */}
+        {isAdminViewer && (
+          <div className="px-4 pt-3 pb-2">
+            <div className="grid grid-cols-3 gap-1 p-1 bg-slate-900 rounded-xl border border-slate-800">
+              <button
+                type="button"
+                onClick={() => setTab('role')}
+                className={`py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition-colors ${
+                  effectiveTab === 'role' ? 'bg-lime-400 text-slate-950' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                الإدارة ({roleFiltered.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('all')}
+                className={`py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition-colors ${
+                  effectiveTab === 'all' ? 'bg-lime-400 text-slate-950' : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                كافة الإشعارات ({notifications.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setTab('fallback')}
+                className={`py-1.5 rounded-lg text-[11px] font-extrabold cursor-pointer transition-colors ${
+                  effectiveTab === 'fallback'
+                    ? 'bg-amber-400 text-slate-950'
+                    : 'text-slate-300 hover:text-white'
+                }`}
+              >
+                تصعيد SMS ({fallbackLogs.length})
+              </button>
+            </div>
           </div>
-        </div>
+        )}
 
         {/* Body */}
-        <div className="flex-1 overflow-y-auto px-4 pb-6 space-y-2.5">
-          {tab === 'fallback' ? (
+        <div className={`flex-1 overflow-y-auto px-4 pb-6 space-y-2.5 ${isAdminViewer ? '' : 'pt-3'}`}>
+          {effectiveTab === 'fallback' ? (
             fallbackLogs.length === 0 ? (
               <div className="text-center py-14 space-y-2 text-slate-400">
                 <MessageSquareWarning className="w-8 h-8 mx-auto text-slate-600" />

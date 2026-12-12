@@ -17,7 +17,7 @@ import { KFS_CENTERS } from '../data/kfsLocations';
 import {
   KFS_DEFAULT_CENTER,
   KfsPlaceSuggestion,
-  isWithinKafrElSheikh,
+  buildImmediateLocalPlace,
   reverseGeocodeKfs,
 } from '../data/kfsPlaces';
 import { Driver, RideRequest } from '../types';
@@ -58,6 +58,7 @@ export interface TwsilaLiveMapProps {
   ) => void;
   onQuickGps?: () => void;
   isLocatingGps?: boolean;
+  gpsFocusNonce?: number;
   allowPinDrag?: boolean;
 }
 
@@ -267,6 +268,7 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
   onPinMoveSelect,
   onQuickGps,
   isLocatingGps = false,
+  gpsFocusNonce = 0,
   allowPinDrag = true,
 }) => {
   const [layerStyle, setLayerStyle] = useState<MapLayerStyle>('street');
@@ -442,8 +444,9 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     const resolveCenterPin = (lat: number, lng: number) => {
       const current = propsRef.current;
       if (!current.pinDragActive || !current.onPinMoveSelect) return;
-      if (!isWithinKafrElSheikh(lat, lng)) return;
+      if (!isValidLatLng(lat, lng)) return;
 
+      lastPinResolvedCoordsRef.current = { lat, lng };
       if (pinMoveTimerRef.current) {
         clearTimeout(pinMoveTimerRef.current);
       }
@@ -458,7 +461,7 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
         } finally {
           setIsResolvingPin(false);
         }
-      }, 360);
+      }, 320);
     };
 
     map.on('dragstart', () => {
@@ -552,12 +555,33 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     }).addTo(gpsGroup);
 
     const gpsKey = `${liveGpsCoords.lat.toFixed(4)}_${liveGpsCoords.lng.toFixed(4)}`;
-    if (!lastGpsFlyKeyRef.current && !pickup && !dropoff && !isActiveTrip) {
+    if (!lastGpsFlyKeyRef.current && !pickup && !dropoff && !isActiveTrip && gpsFocusNonce === 0) {
       if (safeFlyTo(map, liveGpsCoords.lat, liveGpsCoords.lng, 15, 0.75, programmaticMoveRef)) {
         lastGpsFlyKeyRef.current = gpsKey;
       }
     }
-  }, [liveGpsCoords, pickup, dropoff, isActiveTrip]);
+  }, [liveGpsCoords, pickup, dropoff, isActiveTrip, gpsFocusNonce]);
+
+  // 3b. Immediate Zoom-17 Centering on Explicit "تحديد موقعي الحالي" GPS Capture
+  const lastHandledGpsFocusNonceRef = useRef<number>(0);
+  const gpsZoomLockUntilRef = useRef<number>(0);
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (!map || gpsFocusNonce <= 0 || gpsFocusNonce === lastHandledGpsFocusNonceRef.current) {
+      return;
+    }
+    if (!liveGpsCoords || !isValidLatLng(liveGpsCoords.lat, liveGpsCoords.lng)) {
+      return;
+    }
+
+    lastHandledGpsFocusNonceRef.current = gpsFocusNonce;
+    lastPinResolvedCoordsRef.current = null;
+    gpsZoomLockUntilRef.current = Date.now() + 2500;
+    lastCenteredKeyRef.current = `gps_${liveGpsCoords.lat.toFixed(5)}_${liveGpsCoords.lng.toFixed(5)}`;
+    lastGpsFlyKeyRef.current = `${liveGpsCoords.lat.toFixed(4)}_${liveGpsCoords.lng.toFixed(4)}`;
+
+    safeFlyTo(map, liveGpsCoords.lat, liveGpsCoords.lng, 17, 0.65, programmaticMoveRef);
+  }, [gpsFocusNonce, liveGpsCoords]);
 
   // 4. Smoothly Glide & Rotate Online Vehicle Markers along Road Heading
   useEffect(() => {
@@ -650,12 +674,16 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             <span class="twsila-gps-pulse-ring" style="position:absolute;bottom:2px;width:28px;height:28px;border-radius:9999px;background:rgba(166,226,46,0.4);pointer-events:none;"></span>
           `;
 
+        const canDragMarkers = !isBidding && !isActiveTrip && Boolean(propsRef.current.onPinMoveSelect);
+
         const pIcon = L.divIcon({
           className: 'twsila-div-icon',
           iconSize: [160, 62],
           iconAnchor: [80, 52],
           html: `
-            <div class="twsila-pin-bounce" style="position:relative;display:flex;flex-direction:column;align-items:center;pointer-events:none;">
+            <div class="twsila-pin-bounce" style="position:relative;display:flex;flex-direction:column;align-items:center;cursor:${
+              canDragMarkers ? 'grab' : 'default'
+            };">
               <div style="background:#0F172A;color:#A6E22E;border:1.5px solid #A6E22E;border-radius:10px;padding:3px 9px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 4px 12px rgba(15,23,42,0.5);max-width:152px;overflow:hidden;text-overflow:ellipsis;">
                 من: ${escapeHtml(validPickup.name)}
               </div>
@@ -668,20 +696,42 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             </div>
           `,
         });
-        L.marker([validPickup.lat, validPickup.lng], {
+        const pickupMarker = L.marker([validPickup.lat, validPickup.lng], {
           icon: pIcon,
           zIndexOffset: 720,
+          draggable: canDragMarkers,
         }).addTo(overlays);
+
+        if (canDragMarkers) {
+          pickupMarker.on('dragend', async () => {
+            const pos = pickupMarker.getLatLng();
+            if (!isValidLatLng(pos.lat, pos.lng)) return;
+            lastPinResolvedCoordsRef.current = { lat: pos.lat, lng: pos.lng };
+            const immediate = buildImmediateLocalPlace(pos.lat, pos.lng, 'pin');
+            propsRef.current.onPinMoveSelect?.(immediate, 'pickup');
+            setIsResolvingPin(true);
+            try {
+              const resolved = await reverseGeocodeKfs(pos.lat, pos.lng, 'pin');
+              lastPinResolvedCoordsRef.current = { lat: resolved.lat, lng: resolved.lng };
+              propsRef.current.onPinMoveSelect?.(resolved, 'pickup');
+            } finally {
+              setIsResolvingPin(false);
+            }
+          });
+        }
       }
 
       // Dropoff Pin ("إلى"): Bold #0F172A geometric pin with #A6E22E core & snap ripple
       if (validDropoff) {
+        const canDragDropoff = !isBidding && !isActiveTrip && Boolean(propsRef.current.onPinMoveSelect);
         const dIcon = L.divIcon({
           className: 'twsila-div-icon',
           iconSize: [160, 62],
           iconAnchor: [80, 52],
           html: `
-            <div class="twsila-pin-bounce" style="position:relative;display:flex;flex-direction:column;align-items:center;pointer-events:none;">
+            <div class="twsila-pin-bounce" style="position:relative;display:flex;flex-direction:column;align-items:center;cursor:${
+              canDragDropoff ? 'grab' : 'default'
+            };">
               <div style="background:#FFFFFF;color:#0F172A;border:2px solid #0F172A;border-radius:10px;padding:3px 9px;font-size:11px;font-weight:900;white-space:nowrap;box-shadow:0 4px 12px rgba(15,23,42,0.45);max-width:152px;overflow:hidden;text-overflow:ellipsis;">
                 إلى: ${escapeHtml(validDropoff.name)}
               </div>
@@ -695,10 +745,29 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             </div>
           `,
         });
-        L.marker([validDropoff.lat, validDropoff.lng], {
+        const dropoffMarker = L.marker([validDropoff.lat, validDropoff.lng], {
           icon: dIcon,
           zIndexOffset: 720,
+          draggable: canDragDropoff,
         }).addTo(overlays);
+
+        if (canDragDropoff) {
+          dropoffMarker.on('dragend', async () => {
+            const pos = dropoffMarker.getLatLng();
+            if (!isValidLatLng(pos.lat, pos.lng)) return;
+            lastPinResolvedCoordsRef.current = { lat: pos.lat, lng: pos.lng };
+            const immediate = buildImmediateLocalPlace(pos.lat, pos.lng, 'pin');
+            propsRef.current.onPinMoveSelect?.(immediate, 'dropoff');
+            setIsResolvingPin(true);
+            try {
+              const resolved = await reverseGeocodeKfs(pos.lat, pos.lng, 'pin');
+              lastPinResolvedCoordsRef.current = { lat: resolved.lat, lng: resolved.lng };
+              propsRef.current.onPinMoveSelect?.(resolved, 'dropoff');
+            } finally {
+              setIsResolvingPin(false);
+            }
+          });
+        }
       }
 
       // Draw OSRM Real Road Route (or fallback line)
@@ -743,9 +812,10 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
         };
         const pinTriggeredRoute = isFromPinDrag(validPickup) || isFromPinDrag(validDropoff);
 
+        const gpsZoomLocked = Date.now() < gpsZoomLockUntilRef.current;
         const fitKey = `route_${validPickup?.lat.toFixed(4)}_${validPickup?.lng.toFixed(4)}_${validDropoff?.lat.toFixed(4)}_${validDropoff?.lng.toFixed(4)}_${polyPoints.length}`;
         if (lastCenteredKeyRef.current !== fitKey) {
-          if (!pinTriggeredRoute) {
+          if (!pinTriggeredRoute && !gpsZoomLocked) {
             if (
               safeFitBounds(
                 map,
@@ -771,8 +841,9 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
           pin &&
           Math.abs(validPickup.lat - pin.lat) < 0.00035 &&
           Math.abs(validPickup.lng - pin.lng) < 0.00035;
+        const gpsZoomLocked = Date.now() < gpsZoomLockUntilRef.current;
         if (lastCenteredKeyRef.current !== key) {
-          if (!fromPin) {
+          if (!fromPin && !gpsZoomLocked) {
             if (safeFlyTo(map, validPickup.lat, validPickup.lng, 15, 0.7, programmaticMoveRef)) {
               lastCenteredKeyRef.current = key;
             }
@@ -966,9 +1037,10 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
           pin &&
           Math.abs(validCaptainLoc.lat - pin.lat) < 0.00035 &&
           Math.abs(validCaptainLoc.lng - pin.lng) < 0.00035;
+        const gpsZoomLocked = Date.now() < gpsZoomLockUntilRef.current;
         const capKey = `cap_${validCaptainLoc.lat.toFixed(4)}_${validCaptainLoc.lng.toFixed(4)}_${captainRadiusKm}`;
         if (lastCenteredKeyRef.current !== capKey) {
-          if (!fromPin) {
+          if (!fromPin && !gpsZoomLocked) {
             const targetZoom = captainRadiusKm <= 5 ? 13 : captainRadiusKm <= 10 ? 12 : 11;
             if (
               safeFlyTo(
@@ -1005,6 +1077,10 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
 
   const handleFlyToGps = () => {
     lastPinResolvedCoordsRef.current = null;
+    if (onQuickGps) {
+      onQuickGps();
+      return;
+    }
     if (
       liveGpsCoords &&
       isValidLatLng(liveGpsCoords.lat, liveGpsCoords.lng) &&
@@ -1014,12 +1090,11 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
         mapInstanceRef.current,
         liveGpsCoords.lat,
         liveGpsCoords.lng,
-        16,
-        0.8,
+        17,
+        0.7,
         programmaticMoveRef
       );
     }
-    onQuickGps?.();
   };
 
   const handleFitFullRoute = () => {
@@ -1243,28 +1318,30 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
           </div>
         )}
 
-        {/* Floating Zoom (+ / -) & Animated Live GPS Button ("موقعي الحالي") */}
+        {/* Floating Zoom (+ / -) & Animated Live GPS Button ("تحديد موقعي الحالي") */}
         <div className="absolute top-3 left-3 z-20 flex flex-col items-start gap-1.5">
           {onQuickGps && !isBidding && !isActiveTrip && (
             <button
               type="button"
               onClick={handleFlyToGps}
               disabled={isLocatingGps}
-              title="موقعي الحالي (GPS)"
-              aria-label="موقعي الحالي GPS"
-              className="relative min-h-[44px] px-3 rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] active:scale-95 border border-[#0F172A]/20 text-[#0F172A] flex items-center justify-center gap-1.5 shadow-lg cursor-pointer transition-transform text-[11px] font-black"
+              title="تحديد موقعي الحالي (GPS)"
+              aria-label="تحديد موقعي الحالي GPS"
+              className="relative min-h-[44px] px-3 rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] active:scale-95 disabled:opacity-90 border border-[#0F172A]/20 text-[#0F172A] flex items-center justify-center gap-1.5 shadow-lg cursor-pointer transition-transform text-[11px] font-black whitespace-nowrap"
             >
               <span className="relative flex items-center justify-center">
                 {liveGpsCoords && !isLocatingGps && (
                   <span className="twsila-gps-pulse-ring absolute inset-0 rounded-full bg-emerald-600/35" />
                 )}
                 {isLocatingGps ? (
-                  <Crosshair className="w-4 h-4 animate-spin" />
+                  <Loader2 className="w-4 h-4 animate-spin" />
                 ) : (
                   <Crosshair className="w-4 h-4 relative" />
                 )}
               </span>
-              <span className="hidden sm:inline">موقعي الحالي</span>
+              <span>
+                {isLocatingGps ? 'جاري تحديد موقعك بدقة...' : 'تحديد موقعي الحالي'}
+              </span>
             </button>
           )}
           <button

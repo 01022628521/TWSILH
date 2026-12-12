@@ -236,17 +236,17 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
       className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
       role="dialog"
       aria-modal="true"
-      aria-label="تواصل مع إدارة Twsila"
+      aria-label="تواصل مع إدارة Twsilh"
     >
       <div className="bg-white w-full sm:max-w-lg rounded-t-[28px] sm:rounded-[28px] border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        {/* Twsila Charcoal Header */}
+        {/* Twsilh Charcoal Header */}
         <div className="bg-[#0F172A] text-white px-4 py-3.5 flex items-center justify-between gap-3 border-b border-slate-800 shrink-0">
           <div className="flex items-center gap-2.5 min-w-0">
             <div className="w-10 h-10 rounded-xl bg-[#A6E22E] text-[#0F172A] flex items-center justify-center shrink-0">
               <Headphones className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-black truncate">تواصل مع إدارة Twsila</h3>
+              <h3 className="text-sm font-black truncate">تواصل مع إدارة Twsilh</h3>
               <p className="text-[11px] text-slate-300 truncate">
                 {userRole === 'rider' ? 'دعم الركاب والطوارئ' : 'دعم الكباتن والتشغيل'} · رد فوري مباشر
               </p>
@@ -433,7 +433,7 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
                   <div className="flex items-center gap-1 text-[10px] text-slate-500 mt-1 px-1 font-mono-num">
                     <span>
                       {msg.senderRole === 'admin'
-                        ? 'إدارة Twsila'
+                        ? 'إدارة Twsilh'
                         : msg.senderName || userName}
                     </span>
                     <span aria-hidden="true">·</span>

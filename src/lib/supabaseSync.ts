@@ -7,6 +7,7 @@ import {
   INITIAL_TRANSACTIONS,
 } from '../data/seedData';
 import {
+  AccountStatus,
   CaptainPenaltyLog,
   CaptainReliabilityStatus,
   CashChangePreference,
@@ -20,12 +21,16 @@ import {
   OrderPaymentMethod,
   PenaltyReasonType,
   PlatformSettings,
+  RegisteredAccount,
   RegistrationApprovalRequest,
   RevenueModel,
   RideRequest,
   RiderComplaint,
   RiderComplaintCategory,
+  RiderRecord,
   ServiceType,
+  StaffPermission,
+  StaffRecord,
   SubscriptionCadence,
   SupportMessage,
   SupportSenderRole,
@@ -35,10 +40,13 @@ import {
   TripPreferenceTag,
   TripScope,
   TripStatus,
+  UserAccountRole,
   VehicleType,
   WalletTransaction,
 } from '../types';
+import { normalizePhoneInput } from './authSecurity';
 import { sanitizeAvatarUrl } from './avatarUpload';
+import { sanitizeBrandLogoUrl } from './gsheetsSync';
 import { sanitizeSupportAttachmentUrl } from './supportAttachment';
 import { supabase } from './supabase';
 
@@ -140,8 +148,80 @@ CREATE TABLE IF NOT EXISTS public.support_messages (
 CREATE INDEX IF NOT EXISTS idx_support_messages_thread_id_created_at
   ON public.support_messages (thread_id, created_at);
 
+CREATE TABLE IF NOT EXISTS public.user_accounts (
+  id text PRIMARY KEY,
+  auth_user_id uuid UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
+  full_name text NOT NULL,
+  phone text NOT NULL UNIQUE,
+  role text NOT NULL CHECK (role IN ('rider', 'captain', 'admin', 'owner')),
+  status text NOT NULL DEFAULT 'pending_approval'
+    CHECK (status IN ('pending_approval', 'approved', 'suspended', 'rejected')),
+  permission text DEFAULT 'full_admin',
+  center_name text,
+  password_salt text NOT NULL DEFAULT '',
+  password_hash text NOT NULL DEFAULT '',
+  driver_id text,
+  approval_request_id text,
+  rejection_reason text,
+  suspension_reason text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+ALTER TABLE public.user_accounts
+  ADD COLUMN IF NOT EXISTS permission text DEFAULT 'full_admin',
+  ADD COLUMN IF NOT EXISTS center_name text,
+  ADD COLUMN IF NOT EXISTS password_salt text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS password_hash text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS rejection_reason text,
+  ADD COLUMN IF NOT EXISTS suspension_reason text;
+
+INSERT INTO public.user_accounts (
+  id, full_name, phone, role, status, permission, center_name, password_salt, password_hash
+) VALUES (
+  'OWNER-AHMED',
+  'أحمد عبدالحميد',
+  '01022628521',
+  'owner',
+  'approved',
+  'full_admin',
+  'مدينة كفر الشيخ (العاصمة)',
+  '793fadc52f6fef526c0b771afd4293f4',
+  '2426ddc1e730e29eebef3f4b5bad3653c137168e437237c7834e69b0b880c9aa'
+)
+ON CONFLICT (phone) DO UPDATE SET
+  full_name = EXCLUDED.full_name,
+  role = 'owner',
+  status = 'approved',
+  permission = 'full_admin',
+  password_salt = EXCLUDED.password_salt,
+  password_hash = EXCLUDED.password_hash,
+  updated_at = now();
+
+CREATE TABLE IF NOT EXISTS public.riders (
+  id text PRIMARY KEY,
+  name text NOT NULL,
+  phone text NOT NULL UNIQUE,
+  center_name text,
+  rating numeric DEFAULT 5.0,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+CREATE TABLE IF NOT EXISTS public.staff (
+  id text PRIMARY KEY,
+  staff_code text NOT NULL UNIQUE,
+  name text NOT NULL,
+  permission text NOT NULL DEFAULT 'full_admin',
+  is_active boolean NOT NULL DEFAULT true,
+  created_at timestamptz NOT NULL DEFAULT now()
+);
+
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
+  public.riders,
+  public.staff,
+  public.user_accounts,
   public.drivers,
   public.rides,
   public.ride_offers,
@@ -155,6 +235,9 @@ GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
   public.support_messages
 TO anon, authenticated;
 
+ALTER TABLE public.riders DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.staff DISABLE ROW LEVEL SECURITY;
+ALTER TABLE public.user_accounts DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.drivers DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.rides DISABLE ROW LEVEL SECURITY;
 ALTER TABLE public.ride_offers DISABLE ROW LEVEL SECURITY;
@@ -169,6 +252,8 @@ ALTER TABLE public.support_messages DISABLE ROW LEVEL SECURITY;
 
 ALTER TABLE public.drivers
   ADD COLUMN IF NOT EXISTS avatar_url text,
+  ADD COLUMN IF NOT EXISTS license_doc_url text,
+  ADD COLUMN IF NOT EXISTS is_verified boolean NOT NULL DEFAULT false,
   ADD COLUMN IF NOT EXISTS current_zone_id text,
   ADD COLUMN IF NOT EXISTS current_zone_name text,
   ADD COLUMN IF NOT EXISTS current_lat double precision,
@@ -179,6 +264,9 @@ ALTER TABLE public.drivers
   ADD COLUMN IF NOT EXISTS account_status text NOT NULL DEFAULT 'active',
   ADD COLUMN IF NOT EXISTS complaints_count integer NOT NULL DEFAULT 0,
   ADD COLUMN IF NOT EXISTS needs_admin_review boolean NOT NULL DEFAULT false;
+
+ALTER TABLE public.drivers
+  ALTER COLUMN wallet_balance SET DEFAULT 20;
 
 ALTER TABLE public.ride_offers
   ADD COLUMN IF NOT EXISTS avatar_url text;
@@ -204,13 +292,22 @@ ALTER TABLE public.rides
   ADD COLUMN IF NOT EXISTS auto_reopened_reason text;
 
 ALTER TABLE public.platform_settings
+  ADD COLUMN IF NOT EXISTS logo_url text,
   ADD COLUMN IF NOT EXISTS unjustified_cancel_penalty_points integer DEFAULT 10,
   ADD COLUMN IF NOT EXISTS complaint_penalty_points integer DEFAULT 15,
   ADD COLUMN IF NOT EXISTS penalty_suspend_threshold integer DEFAULT 50,
   ADD COLUMN IF NOT EXISTS complaint_suspend_count_threshold integer DEFAULT 3;
 
+ALTER TABLE public.platform_settings
+  ALTER COLUMN commission_rate SET DEFAULT 10,
+  ALTER COLUMN welcome_bonus SET DEFAULT 20;
+
 DO $$
 BEGIN
+  INSERT INTO storage.buckets (id, name, public)
+  VALUES ('twsilh-assets', 'twsilh-assets', true)
+  ON CONFLICT (id) DO NOTHING;
+
   INSERT INTO storage.buckets (id, name, public)
   VALUES ('captain-avatars', 'captain-avatars', true)
   ON CONFLICT (id) DO NOTHING;
@@ -218,6 +315,18 @@ BEGIN
   INSERT INTO storage.buckets (id, name, public)
   VALUES ('support-attachments', 'support-attachments', true)
   ON CONFLICT (id) DO NOTHING;
+
+  CREATE POLICY "Public read twsilh assets"
+    ON storage.objects FOR SELECT
+    USING (bucket_id = 'twsilh-assets');
+
+  CREATE POLICY "Anon upload twsilh assets"
+    ON storage.objects FOR INSERT
+    WITH CHECK (bucket_id = 'twsilh-assets');
+
+  CREATE POLICY "Anon update twsilh assets"
+    ON storage.objects FOR UPDATE
+    USING (bucket_id = 'twsilh-assets');
 
   CREATE POLICY "Public read captain avatars"
     ON storage.objects FOR SELECT
@@ -240,6 +349,9 @@ END $$;
 DO $$
 BEGIN
   ALTER PUBLICATION supabase_realtime ADD TABLE
+    public.riders,
+    public.staff,
+    public.user_accounts,
     public.drivers,
     public.rides,
     public.ride_offers,
@@ -346,6 +458,30 @@ export function mapRowToDriver(row: RowRecord): Driver {
         : undefined,
     avatarUrl:
       sanitizeAvatarUrl(pickStr(row, ['avatar_url', 'avatarUrl'], '')) || undefined,
+    licenseDocUrl:
+      sanitizeAvatarUrl(
+        pickStr(row, ['license_doc_url', 'licenseDocUrl', 'license_image_data_url', 'licenseImageDataUrl'], '')
+      ) || undefined,
+    licenseImageDataUrl:
+      sanitizeAvatarUrl(
+        pickStr(row, ['license_doc_url', 'licenseDocUrl', 'license_image_data_url', 'licenseImageDataUrl'], '')
+      ) || undefined,
+    docStatus: (() => {
+      const explicitDoc = pickStr(row, ['doc_status', 'docStatus'], '');
+      if (explicitDoc === 'pending_review' || explicitDoc === 'verified' || explicitDoc === 'rejected') {
+        return explicitDoc;
+      }
+      if (row.is_verified != null || row.isVerified != null) {
+        return pickBool(row, ['is_verified', 'isVerified'], true)
+          ? 'verified'
+          : 'pending_review';
+      }
+      return 'verified';
+    })(),
+    isVerified:
+      row.is_verified != null || row.isVerified != null
+        ? pickBool(row, ['is_verified', 'isVerified'], true)
+        : pickStr(row, ['doc_status', 'docStatus'], 'verified') === 'verified',
     penaltyPoints:
       row.penalty_points != null || row.penaltyPoints != null
         ? pickNum(row, ['penalty_points', 'penaltyPoints'], 0)
@@ -368,8 +504,21 @@ export function mapRowToDriver(row: RowRecord): Driver {
 }
 
 export function mapDriverToRow(driver: Driver, camelCase = false, includeExtended = true): RowRecord {
+  const resolvedLicenseUrl =
+    sanitizeAvatarUrl(driver.licenseDocUrl || driver.licenseImageDataUrl || '') || null;
+  const resolvedVerified =
+    typeof driver.isVerified === 'boolean'
+      ? driver.isVerified
+      : (driver.docStatus ?? 'verified') === 'verified';
+
   if (camelCase) {
-    if (includeExtended) return { ...driver };
+    if (includeExtended) {
+      return {
+        ...driver,
+        licenseDocUrl: resolvedLicenseUrl ?? undefined,
+        isVerified: resolvedVerified,
+      };
+    }
     const {
       current_zone_id: _z,
       currentZoneName: _zn,
@@ -377,6 +526,11 @@ export function mapDriverToRow(driver: Driver, camelCase = false, includeExtende
       currentLng: _lng,
       searchRadiusKm: _sr,
       avatarUrl: _av,
+      licenseDocUrl: _ldu,
+      licenseImageDataUrl: _lid,
+      licenseFileName: _lfn,
+      docStatus: _ds,
+      isVerified: _iv,
       penaltyPoints: _pp,
       reliabilityScore: _rs,
       accountStatus: _as,
@@ -406,6 +560,8 @@ export function mapDriverToRow(driver: Driver, camelCase = false, includeExtende
   return {
     ...baseRow,
     avatar_url: driver.avatarUrl ?? null,
+    license_doc_url: resolvedLicenseUrl,
+    is_verified: resolvedVerified,
     current_zone_id: driver.current_zone_id ?? null,
     current_zone_name: driver.currentZoneName ?? null,
     current_lat: driver.currentLat ?? null,
@@ -882,6 +1038,10 @@ export function mapRowToSettings(row: RowRecord): PlatformSettings {
       ['captain_match_radius_km', 'captainMatchRadiusKm'],
       INITIAL_SETTINGS.captainMatchRadiusKm ?? 10
     ),
+    brandLogoUrl:
+      sanitizeBrandLogoUrl(
+        pickStr(row, ['logo_url', 'logoUrl', 'brand_logo_url', 'brandLogoUrl'], '')
+      ) || undefined,
     unjustifiedCancelPenaltyPoints: pickNum(
       row,
       ['unjustified_cancel_penalty_points', 'unjustifiedCancelPenaltyPoints'],
@@ -911,13 +1071,15 @@ export function mapSettingsToRow(
   camelCase = false,
   includeExtended = true
 ): RowRecord {
+  const safeLogoUrl = sanitizeBrandLogoUrl(settings.brandLogoUrl) || null;
   if (camelCase) {
-    if (includeExtended) return { id, ...settings };
+    if (includeExtended) return { id, ...settings, logoUrl: safeLogoUrl ?? undefined };
     const {
       unjustifiedCancelPenaltyPoints: _u,
       complaintPenaltyPoints: _c,
       penaltySuspendThreshold: _p,
       complaintSuspendCountThreshold: _cs,
+      brandLogoUrl: _bl,
       ...base
     } = settings;
     return { id, ...base };
@@ -935,6 +1097,7 @@ export function mapSettingsToRow(
   if (!includeExtended) return baseRow;
   return {
     ...baseRow,
+    logo_url: safeLogoUrl,
     unjustified_cancel_penalty_points: settings.unjustifiedCancelPenaltyPoints ?? 10,
     complaint_penalty_points: settings.complaintPenaltyPoints ?? 15,
     penalty_suspend_threshold: settings.penaltySuspendThreshold ?? 50,
@@ -1151,9 +1314,279 @@ export function mapSupportMessageToRow(msg: SupportMessage): RowRecord {
   };
 }
 
+export function mapRowToUserAccount(row: RowRecord): RegisteredAccount {
+  const roleRaw = pickStr(row, ['role'], 'rider');
+  const role: UserAccountRole =
+    roleRaw === 'owner' || roleRaw === 'admin' || roleRaw === 'captain'
+      ? roleRaw
+      : 'rider';
+  const statusRaw = pickStr(row, ['status'], 'pending_approval');
+  const status: AccountStatus =
+    statusRaw === 'approved' || statusRaw === 'suspended' || statusRaw === 'rejected'
+      ? statusRaw
+      : 'pending_approval';
+  const permRaw = pickStr(row, ['permission'], '');
+  const permission: StaffPermission | undefined =
+    permRaw === 'review_drivers' || permRaw === 'orders_and_wallets' || permRaw === 'full_admin'
+      ? permRaw
+      : undefined;
+
+  return {
+    id: pickStr(row, ['id'], `ACC-${Date.now()}`),
+    role,
+    status,
+    fullName: pickStr(row, ['full_name', 'fullName'], 'مستخدم توصيلة'),
+    phone: normalizePhoneInput(pickStr(row, ['phone'], '')),
+    centerName: pickStr(row, ['center_name', 'centerName'], '') || undefined,
+    permission,
+    passwordSalt: pickStr(row, ['password_salt', 'passwordSalt'], ''),
+    passwordHash: pickStr(row, ['password_hash', 'passwordHash'], ''),
+    driverId: pickStr(row, ['driver_id', 'driverId'], '') || undefined,
+    approvalRequestId: pickStr(row, ['approval_request_id', 'approvalRequestId'], '') || undefined,
+    rejectionReason: pickStr(row, ['rejection_reason', 'rejectionReason'], '') || undefined,
+    suspensionReason: pickStr(row, ['suspension_reason', 'suspensionReason'], '') || undefined,
+    createdAt: pickStr(row, ['created_at', 'createdAt'], new Date().toISOString()),
+    updatedAt: pickStr(row, ['updated_at', 'updatedAt'], new Date().toISOString()),
+  };
+}
+
+export function mapUserAccountToRow(acc: RegisteredAccount): RowRecord {
+  return {
+    id: acc.id,
+    full_name: acc.fullName,
+    phone: normalizePhoneInput(acc.phone),
+    role: acc.role,
+    status: acc.status,
+    permission: acc.permission ?? (acc.role === 'owner' ? 'full_admin' : null),
+    center_name: acc.centerName ?? null,
+    password_salt: acc.passwordSalt,
+    password_hash: acc.passwordHash,
+    driver_id: acc.driverId ?? null,
+    approval_request_id: acc.approvalRequestId ?? null,
+    rejection_reason: acc.rejectionReason ?? null,
+    suspension_reason: acc.suspensionReason ?? null,
+    created_at: acc.createdAt,
+    updated_at: acc.updatedAt,
+  };
+}
+
+export async function fetchUserAccountByPhoneFromSupabase(
+  phone: string
+): Promise<RegisteredAccount | null> {
+  if (!supabase) return null;
+  const normalized = normalizePhoneInput(phone);
+  if (!normalized) return null;
+  try {
+    const { data, error } = await supabase
+      .from('user_accounts')
+      .select('*')
+      .eq('phone', normalized)
+      .limit(1)
+      .maybeSingle();
+    if (error || !data) return null;
+    return mapRowToUserAccount(data as RowRecord);
+  } catch {
+    return null;
+  }
+}
+
+export async function syncUpsertUserAccount(
+  acc: RegisteredAccount
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured' };
+  try {
+    const { error } = await supabase
+      .from('user_accounts')
+      .upsert(mapUserAccountToRow(acc), { onConflict: 'phone' });
+    if (error) {
+      return { ok: false, error: error.message };
+    }
+    return { ok: true };
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'Sync failed',
+    };
+  }
+}
+
+export async function syncDeleteUserAccount(
+  accountId: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase || !accountId) return { ok: false };
+  try {
+    const { error } = await supabase.from('user_accounts').delete().eq('id', accountId);
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch {
+    return { ok: false };
+  }
+}
+
+export function mapRowToRider(row: RowRecord): RiderRecord {
+  return {
+    id: pickStr(row, ['id'], `RDR-${Date.now()}`),
+    name: pickStr(row, ['name', 'full_name', 'fullName'], 'راكب'),
+    phone: normalizePhoneInput(pickStr(row, ['phone'], '')),
+    centerName: pickStr(row, ['center_name', 'centerName'], '') || undefined,
+    rating: row.rating != null ? pickNum(row, ['rating'], 5.0) : 5.0,
+    createdAt: pickStr(row, ['created_at', 'createdAt'], new Date().toISOString()),
+    updatedAt: pickStr(row, ['updated_at', 'updatedAt'], '') || undefined,
+  };
+}
+
+export function mapRiderToRow(rider: RiderRecord): RowRecord {
+  return {
+    id: rider.id,
+    name: rider.name,
+    phone: normalizePhoneInput(rider.phone),
+    center_name: rider.centerName ?? null,
+    rating: rider.rating ?? 5.0,
+    created_at: rider.createdAt,
+    updated_at: rider.updatedAt ?? new Date().toISOString(),
+  };
+}
+
+export async function fetchRiderByPhoneFromSupabase(
+  phone: string
+): Promise<RiderRecord | null> {
+  if (!supabase) return null;
+  const normalized = normalizePhoneInput(phone);
+  if (!normalized) return null;
+  try {
+    const { data, error } = await supabase
+      .from('riders')
+      .select('*')
+      .eq('phone', normalized)
+      .limit(1)
+      .maybeSingle();
+    if (error || !data) return null;
+    return mapRowToRider(data as RowRecord);
+  } catch {
+    return null;
+  }
+}
+
+export async function syncUpsertRider(
+  rider: RiderRecord
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured' };
+  try {
+    const { error } = await supabase
+      .from('riders')
+      .upsert(mapRiderToRow(rider), { onConflict: 'phone' });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Sync failed' };
+  }
+}
+
+export function mapRowToStaff(row: RowRecord): StaffRecord {
+  const permRaw = pickStr(row, ['permission'], 'full_admin');
+  const permission: StaffPermission =
+    permRaw === 'review_drivers' || permRaw === 'orders_and_wallets' || permRaw === 'full_admin'
+      ? permRaw
+      : 'full_admin';
+  return {
+    id: pickStr(row, ['id'], `STF-${Date.now()}`),
+    staffCode: pickStr(row, ['staff_code', 'staffCode', 'code'], '').trim(),
+    name: pickStr(row, ['name', 'full_name'], 'موظف'),
+    permission,
+    isActive: pickBool(row, ['is_active', 'isActive'], true),
+    createdAt: pickStr(row, ['created_at', 'createdAt'], new Date().toISOString()),
+  };
+}
+
+export function mapStaffToRow(staff: StaffRecord): RowRecord {
+  return {
+    id: staff.id,
+    staff_code: staff.staffCode.trim(),
+    name: staff.name.trim(),
+    permission: staff.permission,
+    is_active: staff.isActive,
+    created_at: staff.createdAt,
+  };
+}
+
+export async function authenticateStaffFromSupabase(
+  staffCode: string,
+  name: string
+): Promise<StaffRecord | null> {
+  if (!supabase) return null;
+  const cleanCode = staffCode.trim();
+  const cleanName = name.trim().replace(/\s+/g, ' ');
+  if (!cleanCode || !cleanName) return null;
+  try {
+    const { data, error } = await supabase
+      .from('staff')
+      .select('*')
+      .eq('staff_code', cleanCode)
+      .eq('is_active', true)
+      .limit(1)
+      .maybeSingle();
+    if (error || !data) return null;
+    const record = mapRowToStaff(data as RowRecord);
+    const dbName = record.name.trim().replace(/\s+/g, ' ');
+    if (dbName.toLowerCase() !== cleanName.toLowerCase()) {
+      return null;
+    }
+    return record;
+  } catch {
+    return null;
+  }
+}
+
+export async function syncUpsertStaff(
+  staff: StaffRecord
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase not configured' };
+  try {
+    const { error } = await supabase
+      .from('staff')
+      .upsert(mapStaffToRow(staff), { onConflict: 'staff_code' });
+    if (error) return { ok: false, error: error.message };
+    return { ok: true };
+  } catch (err) {
+    return { ok: false, error: err instanceof Error ? err.message : 'Sync failed' };
+  }
+}
+
+export async function syncDeleteStaff(staffId: string): Promise<void> {
+  if (!supabase || !staffId) return;
+  try {
+    await supabase.from('staff').delete().eq('id', staffId);
+  } catch {
+    // ignore
+  }
+}
+
+export async function fetchDriverByPhoneFromSupabase(
+  phone: string
+): Promise<Driver | null> {
+  if (!supabase) return null;
+  const normalized = normalizePhoneInput(phone);
+  if (!normalized) return null;
+  try {
+    const { data, error } = await supabase
+      .from('drivers')
+      .select('*')
+      .eq('phone', normalized)
+      .limit(1)
+      .maybeSingle();
+    if (error || !data) return null;
+    return mapRowToDriver(data as RowRecord);
+  } catch {
+    return null;
+  }
+}
+
 export interface SupabaseFetchResult {
   ok: boolean;
   permissionDenied: boolean;
+  riders: RiderRecord[];
+  staffList: StaffRecord[];
+  userAccounts: RegisteredAccount[];
   drivers: Driver[];
   openRequests: RideRequest[];
   passengerActiveRequest: RideRequest | null;
@@ -1184,6 +1617,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     return {
       ok: false,
       permissionDenied: false,
+      riders: [],
+      staffList: [],
+      userAccounts: [],
       drivers: [],
       openRequests: [],
       passengerActiveRequest: null,
@@ -1212,6 +1648,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       complaintsRes,
       supportThreadsRes,
       supportMessagesRes,
+      userAccountsRes,
+      ridersRes,
+      staffRes,
     ] = await Promise.all([
       supabase.from('drivers').select('*'),
       supabase.from('rides').select('*'),
@@ -1223,6 +1662,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       supabase.from('rider_complaints').select('*').order('created_at', { ascending: false }),
       supabase.from('support_threads').select('*').order('last_message_at', { ascending: false }),
       supabase.from('support_messages').select('*').order('created_at', { ascending: true }),
+      supabase.from('user_accounts').select('*'),
+      supabase.from('riders').select('*'),
+      supabase.from('staff').select('*'),
     ]);
 
     const errors = [
@@ -1241,6 +1683,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       return {
         ok: false,
         permissionDenied,
+        riders: [],
+        staffList: [],
+        userAccounts: [],
         drivers: [],
         openRequests: [],
         passengerActiveRequest: null,
@@ -1256,6 +1701,17 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
         schemaHints: hints,
       };
     }
+
+    const ridersRows = (!ridersRes.error && ridersRes.data ? ridersRes.data : []) as RowRecord[];
+    const riders = ridersRows.map(mapRowToRider);
+
+    const staffRows = (!staffRes.error && staffRes.data ? staffRes.data : []) as RowRecord[];
+    const staffList = staffRows.map(mapRowToStaff);
+
+    const userAccountRows = (!userAccountsRes.error && userAccountsRes.data
+      ? userAccountsRes.data
+      : []) as RowRecord[];
+    const userAccounts = userAccountRows.map(mapRowToUserAccount);
 
     const driverRows = (driversRes.data || []) as RowRecord[];
     if (driverRows[0] && 'walletBalance' in driverRows[0]) hints.driversCamel = true;
@@ -1325,6 +1781,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     return {
       ok: true,
       permissionDenied: false,
+      riders,
+      staffList,
+      userAccounts,
       drivers,
       openRequests,
       passengerActiveRequest,
@@ -1343,6 +1802,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     return {
       ok: false,
       permissionDenied: false,
+      riders: [],
+      staffList: [],
+      userAccounts: [],
       drivers: [],
       openRequests: [],
       passengerActiveRequest: null,
@@ -1638,3 +2100,430 @@ export async function syncMarkSupportMessagesRead(
     // non-fatal when offline / table missing
   }
 }
+
+export const SUPABASE_PRODUCTION_RLS_SQL = `-- ============================================================================
+-- Twsila Production Row-Level Security (RLS) Policies — PostgreSQL / Supabase
+-- Enforces strict isolation for:
+--   1. Public Registration (rider/captain ONLY, always pending_approval)
+--   2. Pending / Rejected / Suspended Gate
+--   3. Approved Riders (own orders, own offers, own chats, own support)
+--   4. Approved Captains (own profile, open matching orders, own wallet/penalties)
+--   5. Owner / Admin (full RBAC privileges via app_metadata.role or approved admin account)
+-- ============================================================================
+
+-- 0. Accounts Identity Table linking Supabase Auth UUID -> Twsila Role & Status
+CREATE TABLE IF NOT EXISTS public.user_accounts (
+  id text PRIMARY KEY,
+  auth_user_id uuid UNIQUE REFERENCES auth.users(id) ON DELETE CASCADE,
+  full_name text NOT NULL,
+  phone text NOT NULL UNIQUE,
+  role text NOT NULL CHECK (role IN ('rider', 'captain', 'admin', 'owner')),
+  status text NOT NULL DEFAULT 'pending_approval'
+    CHECK (status IN ('pending_approval', 'approved', 'suspended', 'rejected')),
+  permission text DEFAULT 'full_admin',
+  center_name text,
+  password_salt text NOT NULL DEFAULT '',
+  password_hash text NOT NULL DEFAULT '',
+  driver_id text,
+  approval_request_id text,
+  rejection_reason text,
+  suspension_reason text,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
+
+INSERT INTO public.user_accounts (
+  id, full_name, phone, role, status, permission, center_name, password_salt, password_hash
+) VALUES (
+  'OWNER-AHMED',
+  'أحمد عبدالحميد',
+  '01022628521',
+  'owner',
+  'approved',
+  'full_admin',
+  'مدينة كفر الشيخ (العاصمة)',
+  '793fadc52f6fef526c0b771afd4293f4',
+  '2426ddc1e730e29eebef3f4b5bad3653c137168e437237c7834e69b0b880c9aa'
+)
+ON CONFLICT (phone) DO UPDATE SET
+  full_name = EXCLUDED.full_name,
+  role = 'owner',
+  status = 'approved',
+  permission = 'full_admin',
+  password_salt = EXCLUDED.password_salt,
+  password_hash = EXCLUDED.password_hash,
+  updated_at = now();
+
+-- 1. SECURITY DEFINER RBAC Helper Functions (Zero recursion, fast execution)
+CREATE OR REPLACE FUNCTION public.twsila_is_admin()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT
+    COALESCE(auth.jwt() -> 'app_metadata' ->> 'role', '') IN ('admin', 'owner')
+    OR EXISTS (
+      SELECT 1
+      FROM public.user_accounts ua
+      WHERE ua.auth_user_id = auth.uid()
+        AND ua.role IN ('admin', 'owner')
+        AND ua.status = 'approved'
+    );
+$$;
+
+CREATE OR REPLACE FUNCTION public.twsila_current_account_status()
+RETURNS text
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT ua.status
+  FROM public.user_accounts ua
+  WHERE ua.auth_user_id = auth.uid()
+  LIMIT 1;
+$$;
+
+CREATE OR REPLACE FUNCTION public.twsila_is_approved_rider()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT EXISTS (
+    SELECT 1
+    FROM public.user_accounts ua
+    WHERE ua.auth_user_id = auth.uid()
+      AND ua.role = 'rider'
+      AND ua.status = 'approved'
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.twsila_current_driver_id()
+RETURNS text
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT COALESCE(
+    (SELECT ua.driver_id FROM public.user_accounts ua WHERE ua.auth_user_id = auth.uid() AND ua.role = 'captain' AND ua.status = 'approved' LIMIT 1),
+    (SELECT d.id FROM public.drivers d WHERE d.auth_user_id = auth.uid() AND d.status = 'active' LIMIT 1)
+  );
+$$;
+
+CREATE OR REPLACE FUNCTION public.twsila_is_approved_captain()
+RETURNS boolean
+LANGUAGE sql
+STABLE
+SECURITY DEFINER
+SET search_path = public
+AS $$
+  SELECT public.twsila_current_driver_id() IS NOT NULL;
+$$;
+
+-- Optional: link existing drivers & rides tables to auth.users
+ALTER TABLE IF EXISTS public.drivers ADD COLUMN IF NOT EXISTS auth_user_id uuid;
+ALTER TABLE IF EXISTS public.rides ADD COLUMN IF NOT EXISTS passenger_user_id uuid;
+ALTER TABLE IF EXISTS public.rider_complaints ADD COLUMN IF NOT EXISTS rider_user_id uuid;
+
+-- 2. Enable RLS on ALL Production Tables
+ALTER TABLE public.user_accounts ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.registration_requests ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.drivers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.rides ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.ride_offers ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.order_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.wallet_transactions ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.captain_penalty_logs ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.rider_complaints ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.support_threads ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.support_messages ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.platform_settings ENABLE ROW LEVEL SECURITY;
+
+-- 3. user_accounts: Users can read only their own status; NEVER self-approve or escalate role
+DROP POLICY IF EXISTS user_accounts_select_own ON public.user_accounts;
+CREATE POLICY user_accounts_select_own ON public.user_accounts
+  FOR SELECT USING (auth_user_id = auth.uid() OR public.twsila_is_admin());
+
+DROP POLICY IF EXISTS user_accounts_insert_public_pending ON public.user_accounts;
+CREATE POLICY user_accounts_insert_public_pending ON public.user_accounts
+  FOR INSERT WITH CHECK (
+    auth_user_id = auth.uid()
+    AND role IN ('rider', 'captain')
+    AND status = 'pending_approval'
+    AND driver_id IS NULL
+  );
+
+DROP POLICY IF EXISTS user_accounts_admin_all ON public.user_accounts;
+CREATE POLICY user_accounts_admin_all ON public.user_accounts
+  FOR ALL USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+
+-- 4. registration_requests: Public signup ONLY allows rider/captain + pending_approval
+DROP POLICY IF EXISTS reg_req_public_insert ON public.registration_requests;
+CREATE POLICY reg_req_public_insert ON public.registration_requests
+  FOR INSERT WITH CHECK (
+    requested_role IN ('rider', 'captain')
+    AND status = 'pending_approval'
+    AND is_active = false
+    AND COALESCE(array_length(privileges, 1), 0) = 0
+  );
+
+DROP POLICY IF EXISTS reg_req_select_own_or_admin ON public.registration_requests;
+CREATE POLICY reg_req_select_own_or_admin ON public.registration_requests
+  FOR SELECT USING (
+    applicant_id = auth.uid()::text OR public.twsila_is_admin()
+  );
+
+DROP POLICY IF EXISTS reg_req_admin_manage ON public.registration_requests;
+CREATE POLICY reg_req_admin_manage ON public.registration_requests
+  FOR UPDATE USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+
+DROP POLICY IF EXISTS reg_req_admin_delete ON public.registration_requests;
+CREATE POLICY reg_req_admin_delete ON public.registration_requests
+  FOR DELETE USING (public.twsila_is_admin());
+
+-- 5. drivers: Captains see/update only own location/online status; Riders only see assigned/bidding captain on own order
+DROP POLICY IF EXISTS drivers_select_isolated ON public.drivers;
+CREATE POLICY drivers_select_isolated ON public.drivers
+  FOR SELECT USING (
+    public.twsila_is_admin()
+    OR (public.twsila_is_approved_captain() AND id = public.twsila_current_driver_id())
+    OR (
+      public.twsila_is_approved_rider()
+      AND (
+        EXISTS (
+          SELECT 1 FROM public.rides r
+          WHERE r.passenger_user_id = auth.uid()
+            AND r.assigned_driver_id = drivers.id
+        )
+        OR EXISTS (
+          SELECT 1 FROM public.ride_offers o
+          JOIN public.rides r ON r.id = o.request_id
+          WHERE r.passenger_user_id = auth.uid()
+            AND o.driver_id = drivers.id
+        )
+      )
+    )
+  );
+
+DROP POLICY IF EXISTS drivers_captain_self_update ON public.drivers;
+CREATE POLICY drivers_captain_self_update ON public.drivers
+  FOR UPDATE USING (
+    public.twsila_is_approved_captain() AND id = public.twsila_current_driver_id()
+  )
+  WITH CHECK (
+    public.twsila_is_approved_captain() AND id = public.twsila_current_driver_id()
+  );
+
+DROP POLICY IF EXISTS drivers_admin_all ON public.drivers;
+CREATE POLICY drivers_admin_all ON public.drivers
+  FOR ALL USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+
+-- 6. rides: Riders strictly see/manage own rides; Approved Captains see bidding rides matching vehicle_type or own assigned rides
+DROP POLICY IF EXISTS rides_select_isolated ON public.rides;
+CREATE POLICY rides_select_isolated ON public.rides
+  FOR SELECT USING (
+    public.twsila_is_admin()
+    OR (public.twsila_is_approved_rider() AND passenger_user_id = auth.uid())
+    OR (
+      public.twsila_is_approved_captain()
+      AND (
+        assigned_driver_id = public.twsila_current_driver_id()
+        OR (
+          status = 'bidding'
+          AND EXISTS (
+            SELECT 1 FROM public.drivers d
+            WHERE d.id = public.twsila_current_driver_id()
+              AND d.vehicle_type = rides.vehicle_type
+          )
+        )
+      )
+    )
+  );
+
+DROP POLICY IF EXISTS rides_rider_insert ON public.rides;
+CREATE POLICY rides_rider_insert ON public.rides
+  FOR INSERT WITH CHECK (
+    public.twsila_is_approved_rider()
+    AND passenger_user_id = auth.uid()
+    AND status = 'bidding'
+  );
+
+DROP POLICY IF EXISTS rides_rider_update_own ON public.rides;
+CREATE POLICY rides_rider_update_own ON public.rides
+  FOR UPDATE USING (
+    public.twsila_is_approved_rider() AND passenger_user_id = auth.uid()
+  )
+  WITH CHECK (
+    public.twsila_is_approved_rider() AND passenger_user_id = auth.uid()
+  );
+
+DROP POLICY IF EXISTS rides_captain_update_assigned ON public.rides;
+CREATE POLICY rides_captain_update_assigned ON public.rides
+  FOR UPDATE USING (
+    public.twsila_is_approved_captain()
+    AND assigned_driver_id = public.twsila_current_driver_id()
+  )
+  WITH CHECK (
+    public.twsila_is_approved_captain()
+    AND (assigned_driver_id = public.twsila_current_driver_id() OR status = 'bidding')
+  );
+
+DROP POLICY IF EXISTS rides_admin_all ON public.rides;
+CREATE POLICY rides_admin_all ON public.rides
+  FOR ALL USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+
+-- 7. ride_offers: Riders see/decide offers ONLY for their own rides; Captains see/create only their own offers
+DROP POLICY IF EXISTS offers_select_isolated ON public.ride_offers;
+CREATE POLICY offers_select_isolated ON public.ride_offers
+  FOR SELECT USING (
+    public.twsila_is_admin()
+    OR (public.twsila_is_approved_captain() AND driver_id = public.twsila_current_driver_id())
+    OR (
+      public.twsila_is_approved_rider()
+      AND EXISTS (
+        SELECT 1 FROM public.rides r
+        WHERE r.id = ride_offers.request_id AND r.passenger_user_id = auth.uid()
+      )
+    )
+  );
+
+DROP POLICY IF EXISTS offers_captain_insert ON public.ride_offers;
+CREATE POLICY offers_captain_insert ON public.ride_offers
+  FOR INSERT WITH CHECK (
+    public.twsila_is_approved_captain()
+    AND driver_id = public.twsila_current_driver_id()
+    AND status = 'pending'
+  );
+
+DROP POLICY IF EXISTS offers_rider_decide ON public.ride_offers;
+CREATE POLICY offers_rider_decide ON public.ride_offers
+  FOR UPDATE USING (
+    public.twsila_is_approved_rider()
+    AND EXISTS (
+      SELECT 1 FROM public.rides r
+      WHERE r.id = ride_offers.request_id AND r.passenger_user_id = auth.uid()
+    )
+  );
+
+DROP POLICY IF EXISTS offers_admin_all ON public.ride_offers;
+CREATE POLICY offers_admin_all ON public.ride_offers
+  FOR ALL USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+
+-- 8. order_messages: Strictly between the order's Rider and the assigned Captain (+ Admin)
+DROP POLICY IF EXISTS order_messages_isolated ON public.order_messages;
+CREATE POLICY order_messages_isolated ON public.order_messages
+  FOR ALL USING (
+    public.twsila_is_admin()
+    OR EXISTS (
+      SELECT 1 FROM public.rides r
+      WHERE r.id = order_messages.order_id
+        AND (
+          (public.twsila_is_approved_rider() AND r.passenger_user_id = auth.uid())
+          OR (public.twsila_is_approved_captain() AND r.assigned_driver_id = public.twsila_current_driver_id())
+        )
+    )
+  )
+  WITH CHECK (
+    public.twsila_is_admin()
+    OR EXISTS (
+      SELECT 1 FROM public.rides r
+      WHERE r.id = order_messages.order_id
+        AND (
+          (public.twsila_is_approved_rider() AND r.passenger_user_id = auth.uid() AND sender_role = 'rider')
+          OR (public.twsila_is_approved_captain() AND r.assigned_driver_id = public.twsila_current_driver_id() AND sender_role = 'captain')
+        )
+    )
+  );
+
+-- 9. wallet_transactions & captain_penalty_logs: Captain sees ONLY own rows; Admin manages all; Riders blocked
+DROP POLICY IF EXISTS wallet_tx_isolated ON public.wallet_transactions;
+CREATE POLICY wallet_tx_isolated ON public.wallet_transactions
+  FOR SELECT USING (
+    public.twsila_is_admin()
+    OR (public.twsila_is_approved_captain() AND driver_id = public.twsila_current_driver_id())
+  );
+
+DROP POLICY IF EXISTS wallet_tx_admin_write ON public.wallet_transactions;
+CREATE POLICY wallet_tx_admin_write ON public.wallet_transactions
+  FOR ALL USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+
+DROP POLICY IF EXISTS penalty_logs_isolated ON public.captain_penalty_logs;
+CREATE POLICY penalty_logs_isolated ON public.captain_penalty_logs
+  FOR SELECT USING (
+    public.twsila_is_admin()
+    OR (public.twsila_is_approved_captain() AND captain_id = public.twsila_current_driver_id())
+  );
+
+DROP POLICY IF EXISTS penalty_logs_admin_write ON public.captain_penalty_logs;
+CREATE POLICY penalty_logs_admin_write ON public.captain_penalty_logs
+  FOR ALL USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+
+-- 10. rider_complaints: Approved Riders file/view own complaints; Admin reviews all
+DROP POLICY IF EXISTS complaints_rider_insert ON public.rider_complaints;
+CREATE POLICY complaints_rider_insert ON public.rider_complaints
+  FOR INSERT WITH CHECK (
+    public.twsila_is_approved_rider()
+    AND (rider_user_id = auth.uid() OR rider_user_id IS NULL)
+  );
+
+DROP POLICY IF EXISTS complaints_select_own_or_admin ON public.rider_complaints;
+CREATE POLICY complaints_select_own_or_admin ON public.rider_complaints
+  FOR SELECT USING (
+    public.twsila_is_admin()
+    OR (public.twsila_is_approved_rider() AND rider_user_id = auth.uid())
+  );
+
+DROP POLICY IF EXISTS complaints_admin_manage ON public.rider_complaints;
+CREATE POLICY complaints_admin_manage ON public.rider_complaints
+  FOR ALL USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+
+-- 11. support_threads & support_messages: Even pending/suspended users may contact Admin support on own threads
+DROP POLICY IF EXISTS support_threads_own_or_admin ON public.support_threads;
+CREATE POLICY support_threads_own_or_admin ON public.support_threads
+  FOR ALL USING (
+    public.twsila_is_admin()
+    OR user_id = auth.uid()::text
+    OR user_id = public.twsila_current_driver_id()
+  )
+  WITH CHECK (
+    public.twsila_is_admin()
+    OR user_id = auth.uid()::text
+    OR user_id = public.twsila_current_driver_id()
+  );
+
+DROP POLICY IF EXISTS support_messages_own_or_admin ON public.support_messages;
+CREATE POLICY support_messages_own_or_admin ON public.support_messages
+  FOR ALL USING (
+    public.twsila_is_admin()
+    OR EXISTS (
+      SELECT 1 FROM public.support_threads st
+      WHERE st.id = support_messages.thread_id
+        AND (st.user_id = auth.uid()::text OR st.user_id = public.twsila_current_driver_id())
+    )
+  )
+  WITH CHECK (
+    public.twsila_is_admin()
+    OR (
+      sender_role IN ('rider', 'captain')
+      AND EXISTS (
+        SELECT 1 FROM public.support_threads st
+        WHERE st.id = support_messages.thread_id
+          AND (st.user_id = auth.uid()::text OR st.user_id = public.twsila_current_driver_id())
+      )
+    )
+  );
+
+-- 12. platform_settings: Read allowed for authenticated users; Write strictly Admin/Owner ONLY
+DROP POLICY IF EXISTS settings_read_auth ON public.platform_settings;
+CREATE POLICY settings_read_auth ON public.platform_settings
+  FOR SELECT USING (auth.uid() IS NOT NULL);
+
+DROP POLICY IF EXISTS settings_admin_write ON public.platform_settings;
+CREATE POLICY settings_admin_write ON public.platform_settings
+  FOR ALL USING (public.twsila_is_admin()) WITH CHECK (public.twsila_is_admin());
+`;

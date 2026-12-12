@@ -27,21 +27,19 @@ import {
   ShieldCheck,
   Snowflake,
   Star,
-  Upload,
   User,
-  UserPlus,
   Wallet,
   X,
 } from 'lucide-react';
 import {
   KFS_CENTERS,
-  VEHICLE_OPTIONS,
   getCenterById,
   getVehicleOption,
   isDriverWalletBlocked,
 } from '../data/kfsLocations';
 import {
   KfsPlaceSuggestion,
+  buildImmediateLocalPlace,
   calculateKfsPlacesDistance,
   fetchOsrmRoute,
   haversineKm,
@@ -57,7 +55,6 @@ import {
   resolveCaptainCoordinates,
   resolveRequestPickupCoordinates,
 } from '../data/kfsVectorZones';
-import { readImageFileAsDataUrl } from '../lib/gsheetsSync';
 import {
   Driver,
   OrderMessage,
@@ -69,7 +66,6 @@ import {
   TripPreferenceTag,
   TripReceipt,
   TripStatus,
-  VehicleType,
   WalletTransaction,
 } from '../types';
 import { CaptainAvatar } from './CaptainAvatar';
@@ -79,9 +75,7 @@ import { TwsilaLiveMap } from './TwsilaLiveMap';
 import { VehicleIcon } from './VehicleIcon';
 
 interface DriverModeProps {
-  drivers: Driver[];
-  selectedDriverId: string;
-  onSelectDriverId: (id: string) => void;
+  driver: Driver;
   onToggleOnline: (driverId: string) => void;
   onUpdateDriverLocation: (
     driverId: string,
@@ -95,17 +89,6 @@ interface DriverModeProps {
     opts?: { silent?: boolean }
   ) => void;
   onUpdateDriverRadius: (driverId: string, radiusKm: number) => void;
-  onRegisterDriver: (payload: {
-    name: string;
-    phone: string;
-    centerName: string;
-    vehicleType: VehicleType;
-    carModel: string;
-    plateNumber: string;
-    carColor: string;
-    licenseImageDataUrl?: string;
-    licenseFileName?: string;
-  }) => void;
   openRequests: RideRequest[];
   activeDriverTrip: RideRequest | null;
   orderMessages?: OrderMessage[];
@@ -139,9 +122,6 @@ interface DriverModeProps {
     quickTag?: string
   ) => void;
   onMarkChatRead?: (requestId: string) => void;
-  onSwitchToAdmin: () => void;
-  onSwitchToPassenger: () => void;
-  onReplenishRequests: () => void;
   submittedOfferRequestIds: string[];
   supportThreads?: SupportThread[];
   supportMessagesByThreadId?: Record<string, SupportMessage[]>;
@@ -173,13 +153,10 @@ const PREFERENCE_BADGE_MAP: Record<TripPreferenceTag, { label: string }> = {
 };
 
 export const DriverMode: React.FC<DriverModeProps> = ({
-  drivers,
-  selectedDriverId,
-  onSelectDriverId,
+  driver,
   onToggleOnline,
   onUpdateDriverLocation,
   onUpdateDriverRadius,
-  onRegisterDriver,
   openRequests,
   activeDriverTrip,
   orderMessages = [],
@@ -196,9 +173,6 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   onFailDeliveryAndReturn,
   onSendChat,
   onMarkChatRead,
-  onSwitchToAdmin,
-  onSwitchToPassenger,
-  onReplenishRequests,
   submittedOfferRequestIds,
   supportThreads = [],
   supportMessagesByThreadId = {},
@@ -206,7 +180,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   onMarkSupportThreadRead,
   onUpdateSupportThreadTopic,
 }) => {
-  const currentDriver = drivers.find((d) => d.id === selectedDriverId) || drivers[0];
+  const currentDriver = driver;
   const [counterOfferByReq, setCounterOfferByReq] = useState<Record<string, number>>({});
   const [expandedCounterReq, setExpandedCounterReq] = useState<string | null>(null);
   const [counterError, setCounterError] = useState<string | null>(null);
@@ -246,6 +220,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   );
   const [showCaptainMapPicker, setShowCaptainMapPicker] = useState(false);
   const [isLocatingCaptainGps, setIsLocatingCaptainGps] = useState(false);
+  const [captainGpsFocusNonce, setCaptainGpsFocusNonce] = useState(0);
   const [liveCaptainGpsCoords, setLiveCaptainGpsCoords] = useState<{
     lat: number;
     lng: number;
@@ -356,19 +331,6 @@ export const DriverMode: React.FC<DriverModeProps> = ({
     activeDriverTrip?.captainEnRouteConfirmed,
   ]);
 
-  // Driver Registration Modal
-  const [showRegisterModal, setShowRegisterModal] = useState(false);
-  const [regName, setRegName] = useState('');
-  const [regPhone, setRegPhone] = useState('');
-  const [regCenter, setRegCenter] = useState(KFS_CENTERS[0].name);
-  const [regVehicleType, setRegVehicleType] = useState<VehicleType>('toktok');
-  const [regModel, setRegModel] = useState('');
-  const [regPlate, setRegPlate] = useState('');
-  const [regColor, setRegColor] = useState('فضي');
-  const [regLicenseDataUrl, setRegLicenseDataUrl] = useState('');
-  const [regLicenseName, setRegLicenseName] = useState('');
-  const [regFileError, setRegFileError] = useState<string | null>(null);
-
   // Wallet Top-Up Modal (01022628521)
   const [showTopUpModal, setShowTopUpModal] = useState(false);
   const [topUpAmount, setTopUpAmount] = useState<number>(100);
@@ -376,19 +338,6 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const [copiedPhone, setCopiedPhone] = useState(false);
 
   const COLLECTION_NUMBER = '01022628521';
-
-  const handleRegLicenseChange = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (!file) return;
-    setRegFileError(null);
-    const res = await readImageFileAsDataUrl(file);
-    if (!res.ok) {
-      setRegFileError(res.error);
-      return;
-    }
-    setRegLicenseDataUrl(res.dataUrl);
-    setRegLicenseName(res.fileName);
-  };
 
   const handleCopyCollectionNumber = async () => {
     try {
@@ -423,30 +372,6 @@ export const DriverMode: React.FC<DriverModeProps> = ({
       ...prev,
       [req.id]: Math.max(10, base + increment),
     }));
-  };
-
-  const handleRegisterSubmit = (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!regName.trim() || !regPhone.trim() || !regModel.trim() || !regPlate.trim()) return;
-    onRegisterDriver({
-      name: regName.trim(),
-      phone: regPhone.trim(),
-      centerName: regCenter,
-      vehicleType: regVehicleType,
-      carModel: regModel.trim(),
-      plateNumber: regPlate.trim(),
-      carColor: regColor.trim() || 'أبيض',
-      licenseImageDataUrl: regLicenseDataUrl || undefined,
-      licenseFileName: regLicenseName || undefined,
-    });
-    setShowRegisterModal(false);
-    setRegName('');
-    setRegPhone('');
-    setRegModel('');
-    setRegPlate('');
-    setRegLicenseDataUrl('');
-    setRegLicenseName('');
-    setRegFileError(null);
   };
 
   const currentVehicleOpt = getVehicleOption(currentDriver.vehicleType);
@@ -511,38 +436,52 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const handleCaptainGps = () => {
     setCaptainLocationNotice(null);
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setCaptainLocationNotice(
-        'تعذر الوصول للـ GPS — اضغط «تحديد مكاني على الخريطة» أو اختر قريتك.'
-      );
+      setCaptainLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
       return;
     }
     setIsLocatingCaptainGps(true);
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
         const { latitude, longitude } = pos.coords;
-        setLiveCaptainGpsCoords({ lat: latitude, lng: longitude });
-        if (!isWithinKafrElSheikh(latitude, longitude)) {
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
           setIsLocatingCaptainGps(false);
-          setCaptainLocationNotice(
-            'موقعك الحالي خارج نطاق محافظة كفر الشيخ — استخدم «تحديد مكاني على الخريطة».'
-          );
+          setCaptainLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
           return;
         }
-        const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
-        setIsLocatingCaptainGps(false);
+
+        const immediate = buildImmediateLocalPlace(latitude, longitude, 'gps');
+        setLiveCaptainGpsCoords({ lat: latitude, lng: longitude });
+        setCaptainGpsFocusNonce((n) => n + 1);
         onUpdateDriverLocation(currentDriver.id, {
-          zoneId: resolved.id,
-          zoneName: resolved.name,
-          centerName: resolved.centerName,
+          zoneId: immediate.id,
+          zoneName: immediate.name,
+          centerName: immediate.centerName,
           lat: latitude,
           lng: longitude,
         });
+
+        if (!isWithinKafrElSheikh(latitude, longitude)) {
+          setCaptainLocationNotice(
+            'تم تحديد موقعك الفعلي على الخريطة (تنبيه: موقعك خارج حدود كفر الشيخ).'
+          );
+        }
+
+        try {
+          const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
+          onUpdateDriverLocation(currentDriver.id, {
+            zoneId: resolved.id,
+            zoneName: resolved.name,
+            centerName: resolved.centerName,
+            lat: latitude,
+            lng: longitude,
+          });
+        } finally {
+          setIsLocatingCaptainGps(false);
+        }
       },
       () => {
         setIsLocatingCaptainGps(false);
-        setCaptainLocationNotice(
-          'تعذر تحديد GPS تلقائياً — اضغط «تحديد مكاني على الخريطة» لتثبيت موقعك.'
-        );
+        setCaptainLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
       },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
     );
@@ -639,7 +578,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
       : captainPickupFallbackEst?.estimatedMinutes ?? null;
 
   const whatsappMessage = [
-    `مرحباً إدارة Twsila (أحمد عبدالحميد)، أرغب في تأكيد شحن محفظتي:`,
+    `مرحباً إدارة Twsilh (أحمد عبدالحميد)، أرغب في تأكيد شحن محفظتي:`,
     `• اسم الكابتن: ${currentDriver.name}`,
     `• كود الكابتن: ${currentDriver.id}`,
     `• نوع المركبة: ${currentVehicleOpt.name}`,
@@ -668,21 +607,13 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 verified={currentDriver.docStatus === 'verified'}
               />
               <div className="min-w-0 flex-1">
-                <label htmlFor="driver-select" className="sr-only">
-                  اختر حساب الكابتن للتجربة
-                </label>
-                <select
-                  id="driver-select"
-                  value={currentDriver.id}
-                  onChange={(e) => onSelectDriverId(e.target.value)}
-                  className="w-full bg-slate-800 text-white text-xs font-bold px-2.5 py-1.5 rounded-lg border border-slate-700 focus:outline-none focus:border-amber-400"
-                >
-                  {drivers.map((d) => (
-                    <option key={d.id} value={d.id}>
-                      {d.name} · {getVehicleOption(d.vehicleType).shortName} ({d.walletBalance} ج.م)
-                    </option>
-                  ))}
-                </select>
+                <div className="text-sm font-black text-white truncate">
+                  كابتن {currentDriver.name}
+                </div>
+                <div className="text-[11px] text-slate-400 truncate">
+                  {getVehicleOption(currentDriver.vehicleType).shortName} ·{' '}
+                  {currentDriver.plateNumber}
+                </div>
               </div>
             </div>
 
@@ -694,21 +625,12 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               className="relative min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-[#A6E22E]/40 text-[#A6E22E] text-[11px] font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
             >
               <Headphones className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline">الإدارة</span>
+              <span className="hidden sm:inline">دعم الإدارة</span>
               {unreadSupportCount > 0 && (
                 <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#A6E22E] text-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center">
                   {unreadSupportCount}
                 </span>
               )}
-            </button>
-
-            <button
-              type="button"
-              onClick={() => setShowRegisterModal(true)}
-              title="تسجيل كابتن جديد"
-              className="p-2 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-amber-400 cursor-pointer shrink-0"
-            >
-              <UserPlus className="w-4 h-4" />
             </button>
 
             {/* Online/Offline Switch */}
@@ -916,14 +838,16 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 type="button"
                 onClick={handleCaptainGps}
                 disabled={isLocatingCaptainGps}
-                className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-[#A6E22E] flex items-center justify-center gap-1 cursor-pointer transition-colors"
+                className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-[#A6E22E] flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
               >
                 {isLocatingCaptainGps ? (
                   <Loader2 className="w-3.5 h-3.5 animate-spin" />
                 ) : (
                   <Crosshair className="w-3.5 h-3.5" />
                 )}
-                <span>موقعي الحالي GPS</span>
+                <span>
+                  {isLocatingCaptainGps ? 'جاري تحديد موقعك بدقة...' : 'تحديد موقعي الحالي'}
+                </span>
               </button>
               <button
                 type="button"
@@ -970,6 +894,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 onPinMoveSelect={handleCaptainMapPinSelect}
                 onQuickGps={handleCaptainGps}
                 isLocatingGps={isLocatingCaptainGps}
+                gpsFocusNonce={captainGpsFocusNonce}
               />
             </div>
           )}
@@ -996,6 +921,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 estimatedMinutes={captainToPickupMinutes}
                 onQuickGps={handleCaptainGps}
                 isLocatingGps={isLocatingCaptainGps}
+                gpsFocusNonce={captainGpsFocusNonce}
               />
             </div>
           )}
@@ -1023,10 +949,10 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 </button>
                 <button
                   type="button"
-                  onClick={onSwitchToAdmin}
+                  onClick={() => setShowSupportChat(true)}
                   className="h-10 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer transition-colors"
                 >
-                  اعتماد من الإدارة
+                  مراسلة دعم الإدارة
                 </button>
               </div>
             </div>
@@ -1762,24 +1688,8 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     لا توجد طلبات قريبة حالياً لفئة {currentVehicleOpt.shortName}
                   </div>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    يتم عرض طلبات «{currentVehicleOpt.shortName}» القريبة من موقعك الحالي ({captainCoords.zoneLabel} · نطاق {matchRadiusKm} كم) فقط. يمكنك تغيير منطقتك من الأعلى أو تجربة طلب جديد من واجهة الراكب.
+                    يتم عرض طلبات «{currentVehicleOpt.shortName}» القريبة من موقعك الحالي ({captainCoords.zoneLabel} · نطاق {matchRadiusKm} كم) تلقائياً فور وصولها من الركاب.
                   </p>
-                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={onReplenishRequests}
-                      className="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
-                    >
-                      جلب طلبات جديدة
-                    </button>
-                    <button
-                      type="button"
-                      onClick={onSwitchToPassenger}
-                      className="px-4 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
-                    >
-                      اطلب مشواراً من واجهة الراكب
-                    </button>
-                  </div>
                 </div>
               ) : (
                 openRequests.map((req) => {
@@ -1965,15 +1875,8 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                         <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2">
                           <span className="text-xs font-bold text-emerald-800 flex items-center gap-1.5">
                             <CheckCircle2 className="w-4 h-4" />
-                            تم إرسال عرضك للراكب
+                            تم إرسال عرضك للراكب — بانتظار قراره
                           </span>
-                          <button
-                            type="button"
-                            onClick={onSwitchToPassenger}
-                            className="text-xs font-bold text-emerald-900 underline cursor-pointer"
-                          >
-                            قبول من واجهة الراكب
-                          </button>
                         </div>
                       ) : (
                         <div className="space-y-2">
@@ -2098,6 +2001,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
             estimatedMinutes={captainToPickupMinutes}
             onQuickGps={handleCaptainGps}
             isLocatingGps={isLocatingCaptainGps}
+            gpsFocusNonce={captainGpsFocusNonce}
           />
         ) : (
           <>
@@ -2116,6 +2020,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               onPinMoveSelect={handleCaptainMapPinSelect}
               onQuickGps={handleCaptainGps}
               isLocatingGps={isLocatingCaptainGps}
+              gpsFocusNonce={captainGpsFocusNonce}
             />
 
             <div className="bg-slate-900 text-white rounded-2xl p-5 border border-slate-800 space-y-3">
@@ -2165,10 +2070,10 @@ export const DriverMode: React.FC<DriverModeProps> = ({
             </h3>
             <button
               type="button"
-              onClick={onSwitchToAdmin}
+              onClick={() => setShowTopUpModal(true)}
               className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
             >
-              إدارة المحفظة والعمولات ←
+              طلب شحن الرصيد +
             </button>
           </div>
 
@@ -2204,182 +2109,6 @@ export const DriverMode: React.FC<DriverModeProps> = ({
           )}
         </div>
       </aside>
-
-      {/* Driver Registration Modal (3 Vehicle Categories: توكتوك / موتوسيكل / سيارة ملاكي) */}
-      {showRegisterModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
-            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
-              <div className="flex items-center gap-2">
-                <UserPlus className="w-5 h-5 text-emerald-600" />
-                <h3 className="text-base font-extrabold text-slate-900">
-                  تسجيل كابتن جديد في كفر الشيخ
-                </h3>
-              </div>
-              <button
-                type="button"
-                onClick={() => setShowRegisterModal(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
-              >
-                <X className="w-4 h-4" />
-              </button>
-            </div>
-
-            <form onSubmit={handleRegisterSubmit} className="space-y-3">
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
-                  اختر فئة المركبة
-                </label>
-                <div className="grid grid-cols-3 gap-2">
-                  {VEHICLE_OPTIONS.map((v) => (
-                    <button
-                      key={v.id}
-                      type="button"
-                      onClick={() => setRegVehicleType(v.id)}
-                      className={`p-2.5 rounded-xl border text-center flex flex-col items-center gap-1 cursor-pointer transition-colors ${
-                        regVehicleType === v.id
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
-                      }`}
-                    >
-                      <VehicleIcon type={v.id} className="w-5 h-5" />
-                      <span className="text-xs font-bold">{v.shortName}</span>
-                    </button>
-                  ))}
-                </div>
-              </div>
-
-              <div className="grid grid-cols-2 gap-2.5">
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">اسم الكابتن</label>
-                  <input
-                    type="text"
-                    required
-                    value={regName}
-                    onChange={(e) => setRegName(e.target.value)}
-                    placeholder="مثال: علي حسين سعد"
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">رقم الموبايل</label>
-                  <input
-                    type="tel"
-                    required
-                    value={regPhone}
-                    onChange={(e) => setRegPhone(e.target.value)}
-                    placeholder="010..."
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs font-mono-num"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  المدينة / المركز الأساسي
-                </label>
-                <select
-                  value={regCenter}
-                  onChange={(e) => setRegCenter(e.target.value)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold"
-                >
-                  {KFS_CENTERS.map((c) => (
-                    <option key={c.id} value={c.name}>
-                      {c.name}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              <div className="grid grid-cols-3 gap-2">
-                <div className="col-span-2">
-                  <label className="block text-xs font-bold text-slate-700 mb-1">
-                    نوع وموديل المركبة
-                  </label>
-                  <input
-                    type="text"
-                    required
-                    value={regModel}
-                    onChange={(e) => setRegModel(e.target.value)}
-                    placeholder={
-                      regVehicleType === 'toktok'
-                        ? 'بجاج RE 2024'
-                        : regVehicleType === 'motorcycle'
-                        ? 'هوجان 250'
-                        : 'شيفروليه لانوس'
-                    }
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
-                  />
-                </div>
-                <div>
-                  <label className="block text-xs font-bold text-slate-700 mb-1">اللون</label>
-                  <input
-                    type="text"
-                    value={regColor}
-                    onChange={(e) => setRegColor(e.target.value)}
-                    className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
-                  />
-                </div>
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">رقم اللوحة</label>
-                <input
-                  type="text"
-                  required
-                  value={regPlate}
-                  onChange={(e) => setRegPlate(e.target.value)}
-                  placeholder="مثال: ل ط ب 314"
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
-                />
-              </div>
-
-              <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1">
-                  صورة الرخصة أو البطاقة الشخصية (اختياري هنا / إجباري للمراجعة)
-                </label>
-                <label className="flex items-center justify-center gap-2 h-10 px-3 rounded-xl border border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-slate-700 cursor-pointer">
-                  <Upload className="w-4 h-4 text-slate-600" />
-                  <span className="truncate">
-                    {regLicenseName ? `تم اختيار: ${regLicenseName}` : 'رفع صورة الرخصة / البطاقة'}
-                  </span>
-                  <input
-                    type="file"
-                    accept="image/png,image/jpeg,image/webp"
-                    onChange={handleRegLicenseChange}
-                    className="sr-only"
-                  />
-                </label>
-                {regFileError && (
-                  <p className="text-[11px] font-bold text-rose-600 mt-1">{regFileError}</p>
-                )}
-              </div>
-
-              {settings.welcomeBonus > 0 && (
-                <div className="p-2.5 rounded-xl bg-slate-950 text-lime-400 text-xs font-bold text-center">
-                  سيحصل الكابتن الجديد على {settings.welcomeBonus} ج.م رصيد ترحيبي مجاني فور التسجيل
-                </div>
-              )}
-
-              <div className="grid grid-cols-2 gap-2 pt-1">
-                <button
-                  type="submit"
-                  className="h-11 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-sm font-black cursor-pointer"
-                >
-                  تسجيل وتفعيل الكابتن
-                </button>
-                <button
-                  type="button"
-                  onClick={() => setShowRegisterModal(false)}
-                  className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-sm font-bold cursor-pointer"
-                >
-                  إلغاء
-                </button>
-              </div>
-            </form>
-          </div>
-        </div>
-      )}
 
       {/* Driver Wallet Top-Up Modal (Vodafone Cash / InstaPay 01022628521 + WhatsApp Proof) */}
       {showTopUpModal && (

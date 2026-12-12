@@ -60,6 +60,28 @@ export type RegistrationRole = 'rider' | 'captain' | 'admin';
 
 export type RegistrationStatus = 'pending_approval' | 'approved' | 'rejected';
 
+export type AccountStatus = 'pending_approval' | 'approved' | 'suspended' | 'rejected';
+
+export type UserAccountRole = 'rider' | 'captain' | 'admin' | 'owner';
+
+export interface RegisteredAccount {
+  id: string;
+  role: UserAccountRole;
+  status: AccountStatus;
+  fullName: string;
+  phone: string;
+  centerName?: string;
+  permission?: StaffPermission;
+  passwordSalt: string;
+  passwordHash: string;
+  driverId?: string;
+  approvalRequestId?: string;
+  rejectionReason?: string;
+  suspensionReason?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface RegistrationApprovalRequest {
   approval_request_id: string;
   applicant_id: string;
@@ -115,6 +137,25 @@ export interface PassengerProfile {
   defaultHidePhoneNumber?: boolean;
 }
 
+export interface RiderRecord {
+  id: string;
+  name: string;
+  phone: string;
+  centerName?: string;
+  rating?: number;
+  createdAt: string;
+  updatedAt?: string;
+}
+
+export interface StaffRecord {
+  id: string;
+  staffCode: string;
+  name: string;
+  permission: StaffPermission;
+  isActive: boolean;
+  createdAt: string;
+}
+
 export interface StaffProfile {
   id: string;
   name: string;
@@ -127,6 +168,8 @@ export interface StaffProfile {
 export interface AuthSession {
   isAuthenticated: boolean;
   role: AppRole;
+  accountId?: string;
+  accountStatus?: AccountStatus;
   passenger?: PassengerProfile;
   driverId?: string;
   staff?: StaffProfile;
@@ -181,9 +224,11 @@ export interface Driver {
   currentLng?: number;
   searchRadiusKm?: number;
   avatarUrl?: string;
+  licenseDocUrl?: string;
   licenseImageDataUrl?: string;
   licenseFileName?: string;
   docStatus?: DriverDocStatus;
+  isVerified?: boolean;
   penaltyPoints?: number;
   reliabilityScore?: number;
   accountStatus?: CaptainReliabilityStatus;

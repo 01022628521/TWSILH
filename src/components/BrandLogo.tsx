@@ -36,7 +36,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
         {safeUrl && !imgFailed ? (
           <img
             src={safeUrl}
-            alt="شعار Twsila"
+            alt="شعار Twsilh"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
             className="w-full h-full object-cover bg-white"
@@ -67,7 +67,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
             theme === 'dark' ? 'text-white' : 'text-slate-950'
           }`}
         >
-          Twsila
+          Twsilh
         </span>
         {showSubtitle && (
           <span

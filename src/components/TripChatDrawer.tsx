@@ -156,14 +156,14 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
               <EyeOff className="w-3.5 h-3.5 text-[#4D7805] shrink-0" />
               <span>
                 {viewerRole === 'rider'
-                  ? 'رقم هاتفك مخفي عن الكابتن — التواصل يتم عبر الشات الآمن داخل Twsila.'
+                  ? 'رقم هاتفك مخفي عن الكابتن — التواصل يتم عبر الشات الآمن داخل Twsilh.'
                   : 'الراكب أخفى رقم هاتفه لحماية الخصوصية — تواصل معه مباشرة عبر هذا الشات.'}
               </span>
             </>
           ) : (
             <>
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-              <span>محادثة مباشرة وموثقة للطلب داخل تطبيق Twsila.</span>
+              <span>محادثة مباشرة وموثقة للطلب داخل تطبيق Twsilh.</span>
             </>
           )}
         </div>

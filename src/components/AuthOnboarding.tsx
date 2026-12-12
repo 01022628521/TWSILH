@@ -2,21 +2,28 @@ import React, { useRef, useState } from 'react';
 import {
   ArrowLeft,
   BadgeCheck,
+  Briefcase,
   Camera,
   Car,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
+  Eye,
+  EyeOff,
   FileImage,
+  Headphones,
   ImagePlus,
+  KeyRound,
   Loader2,
   Lock,
+  Radio,
   RefreshCw,
   ShieldAlert,
-  ShieldCheck,
   Sparkles,
   Upload,
   User,
-  UserCheck,
+  Wallet,
   X,
   XCircle,
 } from 'lucide-react';
@@ -25,15 +32,15 @@ import {
   CompressedAvatarResult,
   compressCaptainAvatarFile,
   uploadCaptainAvatarToStorage,
+  uploadDriverLicenseToStorage,
 } from '../lib/avatarUpload';
-import { readImageFileAsDataUrl } from '../lib/gsheetsSync';
+import { isValidEgyptPhone, normalizePhoneInput } from '../lib/authSecurity';
+import type { SupabaseRealtimeStatus } from '../lib/supabase';
 import {
-  AppRole,
   Driver,
   PlatformSettings,
+  RegisteredAccount,
   RegistrationApprovalRequest,
-  RegistrationRole,
-  StaffPermission,
   VehicleType,
 } from '../types';
 import { BrandLogo } from './BrandLogo';
@@ -41,81 +48,78 @@ import { CaptainAvatar } from './CaptainAvatar';
 import { VehicleIcon } from './VehicleIcon';
 
 interface AuthOnboardingProps {
-  drivers: Driver[];
   settings: PlatformSettings;
-  hasGsheetsConnected: boolean;
+  realtimeStatus?: SupabaseRealtimeStatus;
+  pendingCaptain?: Driver | null;
   pendingApprovalRequest?: RegistrationApprovalRequest | null;
-  pendingOwnerQueueCount: number;
-  onSubmitRegistration: (payload: {
-    requested_role: RegistrationRole;
-    full_name: string;
-    phone_or_email: string;
-    avatar_url?: string;
-    submitted_documents_or_details: RegistrationApprovalRequest['submitted_documents_or_details'];
-    customIp?: string;
-  }) => void;
-  onEnterApprovedAccount: (approvalRequestId: string) => void;
+  blockedAccount?: RegisteredAccount | null;
+  onRiderQuickAuth: (payload: {
+    name: string;
+    phone: string;
+    centerName?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onCaptainRegister: (payload: {
+    name: string;
+    phone: string;
+    centerName: string;
+    vehicleType: VehicleType;
+    carModel: string;
+    plateNumber: string;
+    carColor: string;
+    avatarUrl: string;
+    licenseDocUrl: string;
+    licenseFileName: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onCaptainPhoneLogin: (phone: string) => Promise<{ ok: boolean; error?: string }>;
+  onStaffCodeLogin: (payload: {
+    staffCode: string;
+    name: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onLoginWithCredentials: (payload: {
+    phone: string;
+    password: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
   onClearPendingView: () => void;
-  onPassengerLogin: (payload: { name: string; phone: string }) => void;
-  onExistingDriverLogin: (driverId: string) => void;
-  onOwnerLogin: () => void;
+  onOpenSupportForBlockedUser?: (user: {
+    userId: string;
+    userRole: 'rider' | 'captain';
+    userName: string;
+    userPhone: string;
+  }) => void;
 }
 
-const PERMISSION_OPTIONS: {
-  id: StaffPermission;
-  title: string;
-  desc: string;
-}[] = [
-  {
-    id: 'review_drivers',
-    title: 'مراجعة الكباتن والرخص',
-    desc: 'مراجعة مستندات التوثيق، تفعيل أو إيقاف الكباتن الجدد',
-  },
-  {
-    id: 'orders_and_wallets',
-    title: 'متابعة الطلبات والمحافظ',
-    desc: 'شحن المحافظ، متابعة المشاوير، ومراجعة العمليات المالية',
-  },
-  {
-    id: 'full_admin',
-    title: 'إدارة شاملة للمنصة',
-    desc: 'كامل الصلاحيات: العمولات، اللوجو، Google Sheets، والمحاسبة',
-  },
-];
-
-const ROLE_AR_LABEL: Record<RegistrationRole, string> = {
-  rider: 'راكب',
-  captain: 'كابتن',
-  admin: 'موظف / إدارة',
-};
+type RoleTab = 'rider' | 'captain' | 'staff';
 
 export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
-  drivers,
   settings,
-  hasGsheetsConnected,
+  realtimeStatus = 'idle',
+  pendingCaptain,
   pendingApprovalRequest,
-  pendingOwnerQueueCount,
-  onSubmitRegistration,
-  onEnterApprovedAccount,
+  blockedAccount,
+  onRiderQuickAuth,
+  onCaptainRegister,
+  onCaptainPhoneLogin,
+  onStaffCodeLogin,
+  onLoginWithCredentials,
   onClearPendingView,
-  onPassengerLogin,
-  onExistingDriverLogin,
-  onOwnerLogin,
+  onOpenSupportForBlockedUser,
 }) => {
-  const [selectedRole, setSelectedRole] = useState<AppRole>('passenger');
+  const [roleTab, setRoleTab] = useState<RoleTab>('rider');
 
-  // Passenger state
-  const [passengerTab, setPassengerTab] = useState<'register' | 'existing'>('register');
-  const [passengerName, setPassengerName] = useState('');
-  const [passengerPhone, setPassengerPhone] = useState('');
-  const [passengerDistrict, setPassengerDistrict] = useState('مدينة كفر الشيخ');
-  const [passengerError, setPassengerError] = useState<string | null>(null);
+  // Rider Quick Auth state (Name + Phone only)
+  const [riderName, setRiderName] = useState('');
+  const [riderPhone, setRiderPhone] = useState('');
+  const [riderCenter, setRiderCenter] = useState(KFS_CENTERS[0].name);
+  const [isSubmittingRider, setIsSubmittingRider] = useState(false);
+  const [riderError, setRiderError] = useState<string | null>(null);
 
-  // Driver state
-  const [driverTab, setDriverTab] = useState<'register' | 'existing'>('register');
-  const [selectedExistingDriverId, setSelectedExistingDriverId] = useState(
-    drivers[0]?.id || ''
-  );
+  // Captain Mode (New registration vs Returning phone login)
+  const [captainMode, setCaptainMode] = useState<'new' | 'returning'>('new');
+  const [captainLoginPhone, setCaptainLoginPhone] = useState('');
+  const [isCaptainLoggingIn, setIsCaptainLoggingIn] = useState(false);
+  const [captainLoginError, setCaptainLoginError] = useState<string | null>(null);
+
+  // New Captain fields
   const [drvName, setDrvName] = useState('');
   const [drvPhone, setDrvPhone] = useState('');
   const [drvCenter, setDrvCenter] = useState(KFS_CENTERS[0].name);
@@ -123,58 +127,82 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [drvModel, setDrvModel] = useState('');
   const [drvPlate, setDrvPlate] = useState('');
   const [drvColor, setDrvColor] = useState('أسود / أصفر');
-  const [licenseDataUrl, setLicenseDataUrl] = useState<string>('');
-  const [licenseFileName, setLicenseFileName] = useState<string>('');
   const [avatarCompressed, setAvatarCompressed] = useState<CompressedAvatarResult | null>(null);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [isProcessingAvatar, setIsProcessingAvatar] = useState(false);
-  const [isSubmittingAvatar, setIsSubmittingAvatar] = useState(false);
-  const avatarGalleryInputRef = useRef<HTMLInputElement | null>(null);
-  const avatarCameraInputRef = useRef<HTMLInputElement | null>(null);
-  const [driverError, setDriverError] = useState<string | null>(null);
-  const [isReadingFile, setIsReadingFile] = useState(false);
+  const [licenseFile, setLicenseFile] = useState<File | null>(null);
+  const [licensePreviewUrl, setLicensePreviewUrl] = useState('');
+  const [licenseFileName, setLicenseFileName] = useState('');
+  const [isReadingLicense, setIsReadingLicense] = useState(false);
+  const [isSubmittingCaptain, setIsSubmittingCaptain] = useState(false);
+  const [captainRegError, setCaptainRegError] = useState<string | null>(null);
 
-  // Staff / Admin state
-  const [staffTab, setStaffTab] = useState<'register' | 'owner'>('register');
-  const [staffName, setStaffName] = useState('');
+  // Staff / Employee login state
   const [staffCode, setStaffCode] = useState('');
-  const [staffReason, setStaffReason] = useState('');
-  const [staffPermission, setStaffPermission] = useState<StaffPermission>('review_drivers');
+  const [staffName, setStaffName] = useState('');
+  const [isSubmittingStaff, setIsSubmittingStaff] = useState(false);
   const [staffError, setStaffError] = useState<string | null>(null);
 
-  const handlePassengerRegisterSubmit = (e: React.FormEvent) => {
+  // Secondary collapsible Owner / Supervisor PBKDF2 password login inside Staff tab
+  const [showOwnerPasswordPanel, setShowOwnerPasswordPanel] = useState(false);
+  const [ownerPhone, setOwnerPhone] = useState('');
+  const [ownerPassword, setOwnerPassword] = useState('');
+  const [showOwnerPwd, setShowOwnerPwd] = useState(false);
+  const [isOwnerLoggingIn, setIsOwnerLoggingIn] = useState(false);
+  const [ownerError, setOwnerError] = useState<string | null>(null);
+
+  const avatarGalleryInputRef = useRef<HTMLInputElement | null>(null);
+  const avatarCameraInputRef = useRef<HTMLInputElement | null>(null);
+
+  const handleRiderSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanName = passengerName.trim();
-    const cleanPhone = passengerPhone.trim();
+    const cleanName = riderName.trim();
+    const normalizedPhone = normalizePhoneInput(riderPhone);
     if (cleanName.length < 2) {
-      setPassengerError('يرجى كتابة اسمك الكامل للمتابعة.');
+      setRiderError('يرجى كتابة اسمك الكريم (حرفين على الأقل).');
       return;
     }
-    if (!/^01[0125][0-9]{8}$/.test(cleanPhone) && cleanPhone.length < 10) {
-      setPassengerError('يرجى إدخال رقم موبايل مصري صحيح (11 رقم).');
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      setRiderError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم يبدأ بـ 01.');
       return;
     }
-    setPassengerError(null);
-    onSubmitRegistration({
-      requested_role: 'rider',
-      full_name: cleanName,
-      phone_or_email: cleanPhone,
-      submitted_documents_or_details: {
-        summary: `تسجيل راكب جديد — النطاق: ${passengerDistrict}`,
-        centerName: passengerDistrict,
-        notes: 'طلب تسجيل راكب جديد خاضع لمراجعة المالك',
-      },
+
+    setRiderError(null);
+    setIsSubmittingRider(true);
+    const res = await onRiderQuickAuth({
+      name: cleanName,
+      phone: normalizedPhone,
+      centerName: riderCenter,
     });
+    setIsSubmittingRider(false);
+    if (!res.ok) {
+      setRiderError(res.error || 'تعذر تسجيل الدخول — حاول مرة أخرى.');
+    }
+  };
+
+  const handleCaptainReturningSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalizedPhone = normalizePhoneInput(captainLoginPhone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      setCaptainLoginError('يرجى إدخال رقم موبايل مصري صحيح (11 رقم يبدأ بـ 01).');
+      return;
+    }
+    setCaptainLoginError(null);
+    setIsCaptainLoggingIn(true);
+    const res = await onCaptainPhoneLogin(normalizedPhone);
+    setIsCaptainLoggingIn(false);
+    if (!res.ok) {
+      setCaptainLoginError(res.error || 'رقم الموبايل غير مسجل ككابتن بعد — يمكنك التسجيل ككابتن جديد.');
+    }
   };
 
   const handleAvatarSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    // Reset input value so re-picking same image works smoothly
     e.target.value = '';
     if (!file) return;
     setIsProcessingAvatar(true);
     setAvatarError(null);
-    setDriverError(null);
+    setCaptainRegError(null);
     const res = await compressCaptainAvatarFile(file);
     setIsProcessingAvatar(false);
     if (!res.ok) {
@@ -184,706 +212,681 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     setAvatarCompressed(res);
   };
 
-  const handleLicenseUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+  const handleLicenseSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    setIsReadingFile(true);
-    setDriverError(null);
-    const res = await readImageFileAsDataUrl(file);
-    setIsReadingFile(false);
-    if (!res.ok) {
-      setDriverError(res.error);
+    setIsReadingLicense(true);
+    setCaptainRegError(null);
+    const compressed = await compressCaptainAvatarFile(file);
+    setIsReadingLicense(false);
+    if (!compressed.ok) {
+      setCaptainRegError(compressed.error);
       return;
     }
-    setLicenseDataUrl(res.dataUrl);
-    setLicenseFileName(res.fileName);
+    setLicenseFile(file);
+    setLicensePreviewUrl(compressed.dataUrl);
+    setLicenseFileName(compressed.fileName);
   };
 
-  const handleDriverRegisterSubmit = async (e: React.FormEvent) => {
+  const handleCaptainRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!drvName.trim() || !drvPhone.trim() || !drvModel.trim() || !drvPlate.trim()) {
-      setDriverError('يرجى استكمال اسم الكابتن، الموبايل، موديل المركبة، ورقم اللوحة.');
+    const cleanName = drvName.trim();
+    const normalizedPhone = normalizePhoneInput(drvPhone);
+
+    if (cleanName.length < 3) {
+      setCaptainRegError('يرجى كتابة الاسم الثلاثي الكامل للكابتن.');
+      return;
+    }
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      setCaptainRegError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم.');
+      return;
+    }
+    if (!drvModel.trim() || !drvPlate.trim()) {
+      setCaptainRegError('يرجى إدخال موديل المركبة ورقم اللوحة.');
       return;
     }
     if (!avatarCompressed) {
       setAvatarError('الصورة الشخصية للكابتن إجبارية — يرجى رفع صورة واضحة أو التقاط سيلفي.');
-      setDriverError('يرجى رفع صورة شخصية واضحة للكابتن قبل إرسال طلب التسجيل.');
+      setCaptainRegError('يرجى رفع صورة شخصية واضحة للكابتن قبل التسجيل.');
       return;
     }
-    if (!licenseDataUrl) {
-      setDriverError('يرجى رفع صورة رخصة القيادة أو البطاقة الشخصية لتوثيق الحساب.');
+    if (!licenseFile && !licensePreviewUrl) {
+      setCaptainRegError('يرجى رفع صورة رخصة القيادة أو البطاقة الشخصية (مطلوبة للتوثيق).');
       return;
     }
-    setDriverError(null);
+
+    setCaptainRegError(null);
     setAvatarError(null);
-    setIsSubmittingAvatar(true);
+    setIsSubmittingCaptain(true);
 
-    const uploaded = await uploadCaptainAvatarToStorage(
+    const avatarUploaded = await uploadCaptainAvatarToStorage(
       { blob: avatarCompressed.blob, dataUrl: avatarCompressed.dataUrl },
-      drvPhone.trim() || drvName.trim()
+      normalizedPhone
     );
-    setIsSubmittingAvatar(false);
 
-    const vehicleLabel = getVehicleOption(drvVehicleType).shortName;
-    onSubmitRegistration({
-      requested_role: 'captain',
-      full_name: drvName.trim(),
-      phone_or_email: drvPhone.trim(),
-      avatar_url: uploaded.avatarUrl,
-      submitted_documents_or_details: {
-        summary: `كابتن ${vehicleLabel} · ${drvModel.trim()} (${drvPlate.trim()}) · ${drvCenter}`,
-        centerName: drvCenter,
-        vehicleType: drvVehicleType,
-        carModel: drvModel.trim(),
-        plateNumber: drvPlate.trim(),
-        carColor: drvColor.trim() || 'أبيض',
-        avatarUrl: uploaded.avatarUrl,
-        licenseImageDataUrl: licenseDataUrl,
-        licenseFileName: licenseFileName || 'مستند_الكابتن',
-      },
+    let finalLicenseUrl = licensePreviewUrl;
+    let finalLicenseName = licenseFileName || 'مستند_الكابتن';
+    if (licenseFile) {
+      const licUploaded = await uploadDriverLicenseToStorage(licenseFile, normalizedPhone);
+      if (!licUploaded.ok) {
+        setIsSubmittingCaptain(false);
+        setCaptainRegError(licUploaded.error);
+        return;
+      }
+      finalLicenseUrl = licUploaded.publicUrl;
+      finalLicenseName = licUploaded.fileName;
+    }
+
+    const res = await onCaptainRegister({
+      name: cleanName,
+      phone: normalizedPhone,
+      centerName: drvCenter,
+      vehicleType: drvVehicleType,
+      carModel: drvModel.trim(),
+      plateNumber: drvPlate.trim(),
+      carColor: drvColor.trim() || 'أسود / أصفر',
+      avatarUrl: avatarUploaded.avatarUrl,
+      licenseDocUrl: finalLicenseUrl,
+      licenseFileName: finalLicenseName,
     });
+    setIsSubmittingCaptain(false);
+    if (!res.ok) {
+      setCaptainRegError(res.error || 'تعذر تسجيل الكابتن، يرجى المحاولة مرة أخرى.');
+    }
   };
 
-  const handleStaffRegisterSubmit = (e: React.FormEvent) => {
+  const handleStaffSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (staffName.trim().length < 2 || staffCode.trim().length < 2) {
-      setStaffError('يرجى كتابة الاسم الكامل والبريد الإلكتروني أو الهاتف.');
+    const cleanCode = staffCode.trim();
+    const cleanName = staffName.trim();
+    if (cleanCode.length < 2) {
+      setStaffError('يرجى إدخال كود الموظف (staff_code) الصحيح.');
+      return;
+    }
+    if (cleanName.length < 2) {
+      setStaffError('يرجى كتابة اسم الموظف المسجل.');
       return;
     }
     setStaffError(null);
-    const permLabel =
-      PERMISSION_OPTIONS.find((p) => p.id === staffPermission)?.title || staffPermission;
-    onSubmitRegistration({
-      requested_role: 'admin',
-      full_name: staffName.trim(),
-      phone_or_email: staffCode.trim(),
-      submitted_documents_or_details: {
-        summary: `طلب صلاحية إدارية (${permLabel})${staffReason.trim() ? ` — ${staffReason.trim()}` : ''}`,
-        requestedPermission: staffPermission,
-        notes: staffReason.trim() || 'طلب انضمام لفريق الإدارة',
-      },
-    });
+    setIsSubmittingStaff(true);
+    const res = await onStaffCodeLogin({ staffCode: cleanCode, name: cleanName });
+    setIsSubmittingStaff(false);
+    if (!res.ok) {
+      setStaffError(res.error || 'بيانات الموظف غير مطابقة أو الحساب غير مفعّل.');
+    }
   };
+
+  const handleOwnerPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalizedPhone = normalizePhoneInput(ownerPhone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      setOwnerError('يرجى إدخال رقم الموبايل المسجل للمالك أو المشرف.');
+      return;
+    }
+    if (ownerPassword.length < 4) {
+      setOwnerError('يرجى إدخال كلمة المرور.');
+      return;
+    }
+    setOwnerError(null);
+    setIsOwnerLoggingIn(true);
+    const res = await onLoginWithCredentials({
+      phone: normalizedPhone,
+      password: ownerPassword,
+    });
+    setIsOwnerLoggingIn(false);
+    if (!res.ok) {
+      setOwnerError(res.error || 'تعذر التحقق من بيانات المالك / المشرف.');
+    }
+  };
+
+  // Resolve blocked/pending gate screen (pendingCaptain from Supabase drivers, blockedAccount, or pendingApprovalRequest)
+  const gateStatus: 'pending_approval' | 'suspended' | 'rejected' | null = pendingCaptain
+    ? pendingCaptain.status === 'suspended'
+      ? 'suspended'
+      : !(pendingCaptain.isVerified ?? pendingCaptain.docStatus === 'verified')
+      ? 'pending_approval'
+      : null
+    : blockedAccount
+    ? blockedAccount.status === 'approved'
+      ? null
+      : blockedAccount.status
+    : pendingApprovalRequest
+    ? pendingApprovalRequest.status === 'approved'
+      ? null
+      : pendingApprovalRequest.status
+    : null;
+
+  const gateDisplayName =
+    pendingCaptain?.name ||
+    blockedAccount?.fullName ||
+    pendingApprovalRequest?.full_name ||
+    '';
+  const gateDisplayPhone =
+    pendingCaptain?.phone ||
+    blockedAccount?.phone ||
+    pendingApprovalRequest?.phone_or_email ||
+    '';
+  const gateDisplayRole: 'rider' | 'captain' =
+    pendingCaptain ||
+    blockedAccount?.role === 'captain' ||
+    pendingApprovalRequest?.requested_role === 'captain'
+      ? 'captain'
+      : 'rider';
+  const gateUserId =
+    pendingCaptain?.id ||
+    blockedAccount?.id ||
+    pendingApprovalRequest?.applicant_id ||
+    gateDisplayPhone;
+  const gateAvatar =
+    pendingCaptain?.avatarUrl ||
+    pendingApprovalRequest?.avatar_url ||
+    pendingApprovalRequest?.submitted_documents_or_details.avatarUrl;
+  const gateReason =
+    blockedAccount?.suspensionReason ||
+    blockedAccount?.rejectionReason ||
+    pendingApprovalRequest?.rejection_reason;
+
+  const isSupabaseConnected = realtimeStatus === 'connected';
+  const isSupabaseConnecting = realtimeStatus === 'connecting';
 
   return (
     <div
       dir="rtl"
       className="min-h-screen bg-[#0B0F19] text-white flex flex-col justify-between"
     >
-      {/* Top Identity Bar */}
-      <header className="border-b border-slate-800/80 bg-[#0B0F19]/95 backdrop-blur-md">
-        <div className="max-w-6xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+      {/* Top Header */}
+      <header className="border-b border-slate-800/80 bg-[#0B0F19]/95 backdrop-blur-md sticky top-0 z-30">
+        <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <BrandLogo logoUrl={settings.brandLogoUrl} size="md" theme="dark" />
-          <div className="flex items-center gap-2 text-xs">
-            <span className="hidden sm:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-slate-900 border border-slate-800 text-slate-300 font-semibold">
-              محافظة كفر الشيخ · 11 مركزاً
-            </span>
-            {pendingOwnerQueueCount > 0 && (
-              <button
-                type="button"
-                onClick={onOwnerLogin}
-                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-amber-400 text-slate-950 font-black text-[11px] cursor-pointer hover:bg-amber-300"
-              >
-                <ShieldAlert className="w-3.5 h-3.5" />
-                <span>بوابة المالك ({pendingOwnerQueueCount} طلب مراجعة)</span>
-              </button>
-            )}
+          <div className="flex items-center gap-2">
             <span
-              className={`hidden md:inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-[11px] font-bold border ${
-                hasGsheetsConnected
-                  ? 'bg-lime-400/15 text-lime-300 border-lime-400/30'
+              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black border ${
+                isSupabaseConnected
+                  ? 'bg-emerald-950/90 text-emerald-300 border-emerald-700/60'
+                  : isSupabaseConnecting
+                  ? 'bg-amber-950/80 text-amber-300 border-amber-700/60'
                   : 'bg-slate-900 text-slate-300 border-slate-700'
               }`}
             >
-              {hasGsheetsConnected ? 'متصل بـ Google Sheets' : 'وضع محلي احتياطي'}
+              <Radio className={`w-3 h-3 ${isSupabaseConnected ? 'animate-pulse text-[#A6E22E]' : ''}`} />
+              <span>
+                {isSupabaseConnected
+                  ? 'متصل بـ Supabase'
+                  : isSupabaseConnecting
+                  ? 'جاري الربط بـ Supabase...'
+                  : 'حفظ محلي احتياطي'}
+              </span>
             </span>
           </div>
         </div>
       </header>
 
-      {/* Main Centered Onboarding Experience */}
-      <main className="flex-1 max-w-6xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-10 grid grid-cols-1 lg:grid-cols-12 gap-6 lg:gap-8 items-start">
-        {/* Welcome & Role Selector Column */}
-        <section className="lg:col-span-5 space-y-5 pt-1">
+      <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-10 grid grid-cols-1 lg:grid-cols-12 gap-7 items-center">
+        {/* Brand Intro Column */}
+        <section className="lg:col-span-5 space-y-5">
           <div className="space-y-3">
-            <div className="inline-flex items-center gap-1.5 text-xs font-extrabold text-lime-400">
-              <Sparkles className="w-4 h-4" />
-              <span>بوابة التسجيل المحمية بمراجعة المالك اليدوية</span>
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-[#A6E22E]/15 border border-[#A6E22E]/35 text-[#A6E22E] text-xs font-black">
+              <Sparkles className="w-3.5 h-3.5" />
+              <span>إدارة أحمد عبدالحميد · كفر الشيخ</span>
             </div>
+
             <h1 className="text-3xl sm:text-4xl font-black leading-tight tracking-tight">
-              أهلاً بك في <span dir="ltr" className="text-lime-400">Twsila</span>
+              تحرك بذكاء مع{' '}
+              <span dir="ltr" className="text-[#A6E22E]">
+                Twsilh
+              </span>
             </h1>
-            <p className="text-sm sm:text-base font-bold text-slate-200">
-              تحت إشراف: <span className="text-lime-300">إدارة أحمد عبدالحميد</span>
-            </p>
-            <p className="text-xs sm:text-sm text-slate-400 leading-relaxed">
-              تخضع كافة طلبات التسجيل الجديدة لجميع الفئات (الراكب، الكابتن، والإدارة) لبوابة
-              المراجعة والاعتماد اليدوي (<span dir="ltr" className="font-mono-num">pending_approval</span>)
-              قبل تفعيل الحساب ومنح أي صلاحيات.
+
+            <p className="text-sm text-slate-300 leading-relaxed">
+              منصة المشاوير والتوصيل السريع في جميع مراكز وقرى محافظة كفر الشيخ — تفاوض مباشر على
+              الأجرة، متابعة حية عبر الخريطة، ومزامنة فورية على Supabase.
             </p>
           </div>
 
-          {/* 3 Role Selector Cards */}
-          <div className="grid grid-cols-3 lg:grid-cols-1 gap-2.5">
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedRole('passenger');
-                if (pendingApprovalRequest) onClearPendingView();
-              }}
-              className={`p-3.5 rounded-2xl border text-right transition-all cursor-pointer flex flex-col lg:flex-row items-center lg:items-center justify-between gap-2 ${
-                selectedRole === 'passenger' && !pendingApprovalRequest
-                  ? 'bg-lime-400 text-slate-950 border-lime-300 shadow-lg shadow-lime-400/15'
-                  : 'bg-slate-900/90 text-white border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              <div className="flex flex-col lg:flex-row items-center gap-2.5 text-center lg:text-right">
-                <div
-                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                    selectedRole === 'passenger' && !pendingApprovalRequest
-                      ? 'bg-slate-950 text-lime-400'
-                      : 'bg-slate-800 text-lime-400'
-                  }`}
-                >
-                  <User className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="text-xs sm:text-sm font-black">راكب / مرسل طرد</div>
-                  <div
-                    className={`hidden lg:block text-xs mt-0.5 ${
-                      selectedRole === 'passenger' && !pendingApprovalRequest
-                        ? 'text-slate-800 font-semibold'
-                        : 'text-slate-400'
-                    }`}
-                  >
-                    سجّل طلب انضمام أو ادخل بحساب راكب معتمد
-                  </div>
+          <div className="space-y-2.5 text-xs text-slate-300">
+            <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-[#A6E22E] text-[#0F172A] flex items-center justify-center shrink-0">
+                <User className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="font-black text-white">دخول فوري للراكب</div>
+                <div className="text-slate-400 mt-0.5 leading-relaxed">
+                  سجل بالاسم ورقم الموبايل فقط وابدأ طلب مشوارك في ثوانٍ مع عروض متعددة من الكباتن.
                 </div>
               </div>
-              <ArrowLeft className="hidden lg:block w-4 h-4 shrink-0" />
-            </button>
+            </div>
 
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedRole('driver');
-                if (pendingApprovalRequest) onClearPendingView();
-              }}
-              className={`p-3.5 rounded-2xl border text-right transition-all cursor-pointer flex flex-col lg:flex-row items-center lg:items-center justify-between gap-2 ${
-                selectedRole === 'driver' && !pendingApprovalRequest
-                  ? 'bg-lime-400 text-slate-950 border-lime-300 shadow-lg shadow-lime-400/15'
-                  : 'bg-slate-900/90 text-white border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              <div className="flex flex-col lg:flex-row items-center gap-2.5 text-center lg:text-right">
-                <div
-                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                    selectedRole === 'driver' && !pendingApprovalRequest
-                      ? 'bg-slate-950 text-lime-400'
-                      : 'bg-slate-800 text-lime-400'
-                  }`}
-                >
-                  <Car className="w-5 h-5" />
+            <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-3">
+              <div className="w-10 h-10 rounded-xl bg-slate-800 text-[#A6E22E] flex items-center justify-center shrink-0">
+                <Wallet className="w-5 h-5" />
+              </div>
+              <div>
+                <div className="font-black text-white">
+                  رصيد ترحيبي {settings.welcomeBonus || 20} ج.م للكابتن الجديد
                 </div>
-                <div>
-                  <div className="text-xs sm:text-sm font-black">كابتن / مندوب توصيل</div>
-                  <div
-                    className={`hidden lg:block text-xs mt-0.5 ${
-                      selectedRole === 'driver' && !pendingApprovalRequest
-                        ? 'text-slate-800 font-semibold'
-                        : 'text-slate-400'
-                    }`}
-                  >
-                    توكتوك، موتوسيكل، أو سيارة · رصيد ترحيبي{' '}
-                    <span className="font-mono-num">{settings.welcomeBonus}</span> ج.م عند الاعتماد
-                  </div>
+                <div className="text-slate-400 mt-0.5 leading-relaxed">
+                  استقبل طلبات منطقتك، قدّم سعرك المناسب، وابدأ فور توثيق رخصتك من الإدارة.
                 </div>
               </div>
-              <ArrowLeft className="hidden lg:block w-4 h-4 shrink-0" />
-            </button>
-
-            <button
-              type="button"
-              onClick={() => {
-                setSelectedRole('admin');
-                if (pendingApprovalRequest) onClearPendingView();
-              }}
-              className={`p-3.5 rounded-2xl border text-right transition-all cursor-pointer flex flex-col lg:flex-row items-center lg:items-center justify-between gap-2 ${
-                selectedRole === 'admin' && !pendingApprovalRequest
-                  ? 'bg-lime-400 text-slate-950 border-lime-300 shadow-lg shadow-lime-400/15'
-                  : 'bg-slate-900/90 text-white border-slate-800 hover:border-slate-700'
-              }`}
-            >
-              <div className="flex flex-col lg:flex-row items-center gap-2.5 text-center lg:text-right">
-                <div
-                  className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 ${
-                    selectedRole === 'admin' && !pendingApprovalRequest
-                      ? 'bg-slate-950 text-lime-400'
-                      : 'bg-slate-800 text-lime-400'
-                  }`}
-                >
-                  <ShieldCheck className="w-5 h-5" />
-                </div>
-                <div>
-                  <div className="text-xs sm:text-sm font-black">موظف / إدارة</div>
-                  <div
-                    className={`hidden lg:block text-xs mt-0.5 ${
-                      selectedRole === 'admin' && !pendingApprovalRequest
-                        ? 'text-slate-800 font-semibold'
-                        : 'text-slate-400'
-                    }`}
-                  >
-                    طلب صلاحية إدارية (تنبيه P0 للمالك) أو دخول المالك المعتمد
-                  </div>
-                </div>
-              </div>
-              <ArrowLeft className="hidden lg:block w-4 h-4 shrink-0" />
-            </button>
-          </div>
-
-          {/* Pre-approved Demo Shortcuts */}
-          <div className="pt-1 flex flex-wrap items-center gap-2 text-xs text-slate-400">
-            <span>حسابات مُعتمدة مسبقاً للمعاينة:</span>
-            <button
-              type="button"
-              onClick={() =>
-                onPassengerLogin({ name: 'زائر كفر الشيخ (معتمد)', phone: '01000000000' })
-              }
-              className="text-lime-400 hover:text-lime-300 font-bold underline cursor-pointer"
-            >
-              راكب معتمد
-            </button>
-            <span aria-hidden="true">·</span>
-            <button
-              type="button"
-              onClick={() => drivers[0] && onExistingDriverLogin(drivers[0].id)}
-              className="text-lime-400 hover:text-lime-300 font-bold underline cursor-pointer"
-            >
-              كابتن معتمد
-            </button>
-            <span aria-hidden="true">·</span>
-            <button
-              type="button"
-              onClick={onOwnerLogin}
-              className="text-amber-300 hover:text-amber-200 font-bold underline cursor-pointer"
-            >
-              دخول المالك (أحمد عبدالحميد)
-            </button>
+            </div>
           </div>
         </section>
 
-        {/* Right Form / Pending Approval Gate Card */}
-        <section className="lg:col-span-7 bg-white text-slate-950 rounded-3xl p-5 sm:p-7 shadow-2xl border border-slate-200">
-          {pendingApprovalRequest ? (
+        {/* Auth Card Column */}
+        <section className="lg:col-span-7 bg-white text-[#0F172A] rounded-3xl p-5 sm:p-7 shadow-2xl border border-slate-200">
+          {gateStatus ? (
+            /* STATUS GATE SCREEN (pending_approval / suspended / rejected) */
             <div className="space-y-5">
               <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-4">
                 <div className="flex items-center gap-3">
                   <div
                     className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${
-                      pendingApprovalRequest.status === 'approved'
-                        ? 'bg-emerald-600 text-white'
-                        : pendingApprovalRequest.status === 'rejected'
+                      gateStatus === 'suspended' || gateStatus === 'rejected'
                         ? 'bg-rose-600 text-white'
-                        : 'bg-slate-950 text-amber-400'
+                        : 'bg-[#0F172A] text-[#A6E22E]'
                     }`}
                   >
-                    {pendingApprovalRequest.status === 'approved' ? (
-                      <CheckCircle2 className="w-6 h-6" />
-                    ) : pendingApprovalRequest.status === 'rejected' ? (
+                    {gateStatus === 'rejected' ? (
                       <XCircle className="w-6 h-6" />
+                    ) : gateStatus === 'suspended' ? (
+                      <ShieldAlert className="w-6 h-6" />
                     ) : (
-                      <Lock className="w-6 h-6" />
+                      <Clock className="w-6 h-6" />
                     )}
                   </div>
                   <div>
-                    <div className="text-xs font-extrabold text-slate-500 font-mono-num">
-                      #{pendingApprovalRequest.approval_request_id} ·{' '}
-                      {ROLE_AR_LABEL[pendingApprovalRequest.requested_role]}
+                    <div className="text-xs font-extrabold text-slate-500">
+                      حساب {gateDisplayRole === 'captain' ? 'كابتن' : 'راكب'} ·{' '}
+                      <span dir="ltr" className="font-mono-num">
+                        {gateDisplayPhone}
+                      </span>
                     </div>
-                    <h2 className="text-lg sm:text-xl font-black text-slate-950">
-                      {pendingApprovalRequest.status === 'approved'
-                        ? 'تم اعتماد حسابك وتفعيله بواسطة المالك!'
-                        : pendingApprovalRequest.status === 'rejected'
-                        ? 'تم رفض طلب التسجيل'
-                        : 'الحساب مقفل — بانتظار موافقة المالك اليدوية'}
+                    <h2 className="text-lg sm:text-xl font-black text-[#0F172A] mt-0.5">
+                      {gateStatus === 'pending_approval'
+                        ? 'حسابك قيد المراجعة والتوثيق من الإدارة'
+                        : gateStatus === 'suspended'
+                        ? 'تم إيقاف حسابك مؤقتاً للمراجعة'
+                        : 'تعذر اعتماد طلب التسجيل'}
                     </h2>
                   </div>
                 </div>
-
-                <button
-                  type="button"
-                  onClick={onClearPendingView}
-                  className="p-2 rounded-xl hover:bg-slate-100 text-slate-500 cursor-pointer"
-                  aria-label="تسجيل طلب آخر"
-                >
-                  <X className="w-4 h-4" />
-                </button>
               </div>
 
-              {/* Access Gate Status Matrix */}
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3 text-xs">
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="text-slate-500 font-semibold">حالة التسجيل (Status)</div>
-                  <div
-                    dir="ltr"
-                    className={`font-mono-num font-black mt-1 ${
-                      pendingApprovalRequest.status === 'approved'
-                        ? 'text-emerald-700'
-                        : pendingApprovalRequest.status === 'rejected'
-                        ? 'text-rose-600'
-                        : 'text-amber-700'
-                    }`}
-                  >
-                    {pendingApprovalRequest.status}
-                  </div>
-                </div>
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="text-slate-500 font-semibold">تفعيل الحساب (is_active)</div>
-                  <div dir="ltr" className="font-mono-num font-black text-slate-900 mt-1">
-                    {String(pendingApprovalRequest.is_active)}
-                  </div>
-                </div>
-                <div className="p-3 rounded-xl bg-slate-50 border border-slate-200">
-                  <div className="text-slate-500 font-semibold">الصلاحيات (privileges)</div>
-                  <div dir="ltr" className="font-mono-num font-black text-slate-900 mt-1 truncate">
-                    {pendingApprovalRequest.privileges.length === 0
-                      ? '[] (Zero Access)'
-                      : `${pendingApprovalRequest.privileges.length} granted`}
-                  </div>
-                </div>
-              </div>
-
-              {/* Captured Applicant Details */}
-              <div className="p-4 rounded-2xl bg-slate-950 text-white space-y-2 text-xs border border-slate-800">
-                <div className="flex items-center justify-between border-b border-slate-800 pb-2">
-                  <span className="font-bold text-lime-400">بيانات الطلب المُرسلة للمالك للمراجعة</span>
-                  <span className="font-mono-num text-slate-400">
-                    {pendingApprovalRequest.applicant_id}
-                  </span>
-                </div>
-                {(pendingApprovalRequest.avatar_url ||
-                  pendingApprovalRequest.submitted_documents_or_details.avatarUrl) && (
-                  <div className="flex items-center gap-3 py-1.5 border-b border-slate-800/80">
-                    <CaptainAvatar
-                      avatarUrl={
-                        pendingApprovalRequest.avatar_url ||
-                        pendingApprovalRequest.submitted_documents_or_details.avatarUrl
-                      }
-                      name={pendingApprovalRequest.full_name}
-                      size="lg"
-                    />
-                    <div>
-                      <div className="text-xs font-black text-white">الصورة الشخصية المرفوعة للمراجعة</div>
-                      <div className="text-[11px] text-lime-400">مرفقة مع طلب التوثيق للمالك</div>
+              {(gateAvatar || gateDisplayName) && (
+                <div className="flex items-center gap-3 p-3.5 rounded-2xl bg-slate-50 border border-slate-200">
+                  <CaptainAvatar avatarUrl={gateAvatar} name={gateDisplayName || 'كابتن'} size="lg" />
+                  <div className="text-xs space-y-0.5 min-w-0">
+                    <div className="font-black text-[#0F172A] truncate">{gateDisplayName}</div>
+                    {pendingCaptain && (
+                      <div className="text-slate-600 font-bold">
+                        {getVehicleOption(pendingCaptain.vehicleType).shortName} ·{' '}
+                        {pendingCaptain.carModel} ({pendingCaptain.plateNumber})
+                      </div>
+                    )}
+                    <div className="text-slate-500">
+                      {pendingCaptain
+                        ? `رصيد ترحيبي محجوز: ${pendingCaptain.walletBalance} ج.م`
+                        : 'تم إرفاق بياناتك ومستنداتك للمراجعة'}
                     </div>
                   </div>
-                )}
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-slate-300">
-                  <div>
-                    الاسم: <strong className="text-white">{pendingApprovalRequest.full_name}</strong>
-                  </div>
-                  <div>
-                    التواصل:{' '}
-                    <strong className="text-white font-mono-num">
-                      {pendingApprovalRequest.phone_or_email}
-                    </strong>
-                  </div>
-                  <div>
-                    الجهاز:{' '}
-                    <span className="text-slate-400 font-mono-num">
-                      {pendingApprovalRequest.device_info.slice(0, 42)}
-                    </span>
-                  </div>
-                  <div>
-                    IP:{' '}
-                    <span className="text-lime-300 font-mono-num">
-                      {pendingApprovalRequest.ip_address}
-                    </span>
-                  </div>
-                </div>
-                <div className="text-slate-300 pt-1">
-                  التفاصيل: {pendingApprovalRequest.submitted_documents_or_details.summary}
-                </div>
-              </div>
-
-              {pendingApprovalRequest.status === 'rejected' && (
-                <div className="p-3.5 rounded-xl bg-rose-50 border border-rose-200 text-xs text-rose-900 space-y-1">
-                  <div className="font-black">سبب الرفض من المالك:</div>
-                  <div>{pendingApprovalRequest.rejection_reason}</div>
                 </div>
               )}
 
-              {pendingApprovalRequest.status === 'pending_approval' && (
-                <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5 leading-relaxed">
-                  <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
-                  <div>
-                    تم إرسال إشعار فوري للمالك (
-                    <span className="font-mono-num font-bold">
-                      {pendingApprovalRequest.requested_role === 'admin'
-                        ? 'P0 Critical — admin.registration.approval_required'
-                        : 'P1 High — admin.user.pending_review'}
-                    </span>
-                    ). لا يمكن دخول التطبيق أو لوحة الإدارة إلا بعد الضغط على{' '}
-                    <strong>اعتماد وتفعيل</strong> من لوحة المالك.
+              {gateStatus === 'pending_approval' && (
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed space-y-1.5">
+                  <div className="font-black flex items-center gap-1.5">
+                    <Lock className="w-4 h-4 text-amber-700" />
+                    <span>بانتظار توثيق المستندات (is_verified)</span>
                   </div>
+                  <p>
+                    أهلاً بك يا <strong>{gateDisplayName}</strong>. بمجرد مراجعة رخصتك واعتمادها من
+                    فريق إدارة Twsilh، سيتم فتح لوحة الكابتن لك تلقائياً دون إعادة تسجيل.
+                  </p>
                 </div>
               )}
 
-              <div className="flex flex-col sm:flex-row gap-2.5">
-                {pendingApprovalRequest.status === 'approved' ? (
+              {(gateStatus === 'suspended' || gateStatus === 'rejected') && (
+                <div className="p-4 rounded-2xl bg-rose-50 border border-rose-200 text-xs text-rose-950 leading-relaxed space-y-1">
+                  <div className="font-black">
+                    {gateStatus === 'suspended' ? 'سبب الإيقاف:' : 'سبب الرفض:'}
+                  </div>
+                  <p>
+                    {gateReason ||
+                      (gateStatus === 'suspended'
+                        ? 'تم تقييد الحساب مؤقتاً بسبب نقاط الالتزام أو قرار الإدارة. يمكنك التواصل مع الدعم للمراجعة.'
+                        : 'يرجى مراجعة البيانات والمستندات والتواصل مع دعم الإدارة.')}
+                  </p>
+                </div>
+              )}
+
+              <div className="flex flex-col sm:flex-row gap-2.5 pt-1">
+                {onOpenSupportForBlockedUser && (
                   <button
                     type="button"
                     onClick={() =>
-                      onEnterApprovedAccount(pendingApprovalRequest.approval_request_id)
+                      onOpenSupportForBlockedUser({
+                        userId: gateUserId,
+                        userRole: gateDisplayRole,
+                        userName: gateDisplayName || 'مستخدم Twsilh',
+                        userPhone: gateDisplayPhone,
+                      })
                     }
-                    className="flex-1 h-12 rounded-2xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-black text-sm cursor-pointer flex items-center justify-center gap-2"
+                    className="flex-1 min-h-[48px] rounded-2xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] font-black text-sm cursor-pointer flex items-center justify-center gap-2"
                   >
-                    <span>الدخول إلى حسابي المُفعّل الآن</span>
-                    <ArrowLeft className="w-4 h-4" />
-                  </button>
-                ) : (
-                  <button
-                    type="button"
-                    onClick={onOwnerLogin}
-                    className="flex-1 h-12 rounded-2xl bg-slate-950 hover:bg-slate-800 text-lime-400 font-black text-sm cursor-pointer flex items-center justify-center gap-2"
-                  >
-                    <ShieldCheck className="w-4 h-4" />
-                    <span>فتح لوحة المالك للمراجعة والاعتماد الآن</span>
+                    <Headphones className="w-4 h-4" />
+                    <span>مراسلة دعم الإدارة</span>
                   </button>
                 )}
+
                 <button
                   type="button"
                   onClick={onClearPendingView}
-                  className="h-12 px-5 rounded-2xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 font-bold text-xs cursor-pointer"
+                  className="flex-1 min-h-[48px] rounded-2xl border border-slate-300 bg-slate-50 hover:bg-slate-100 text-slate-900 font-extrabold text-sm cursor-pointer"
                 >
-                  العودة لنماذج التسجيل
+                  العودة لشاشة الدخول
                 </button>
               </div>
             </div>
           ) : (
-            <>
-              {/* PASSENGER FORM */}
-              {selectedRole === 'passenger' && (
-                <div className="space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3.5">
-                    <div>
-                      <h2 className="text-lg sm:text-xl font-black text-slate-950">
-                        بوابة الراكب والمرسل — Twsila
-                      </h2>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        يخضع كل تسجيل جديد لمراجعة وموافقة المالك اليدوية قبل التفعيل
-                      </p>
-                    </div>
-                    <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setPassengerTab('register')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer transition-colors ${
-                          passengerTab === 'register'
-                            ? 'bg-slate-950 text-lime-400'
-                            : 'text-slate-600 hover:text-slate-950'
-                        }`}
-                      >
-                        تسجيل جديد
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPassengerTab('existing')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer transition-colors ${
-                          passengerTab === 'existing'
-                            ? 'bg-slate-950 text-lime-400'
-                            : 'text-slate-600 hover:text-slate-950'
-                        }`}
-                      >
-                        حساب معتمد
-                      </button>
-                    </div>
+            <div className="space-y-5">
+              {/* inDrive 3-Role Selector ("راكب" | "كابتن" | "موظف") */}
+              <div className="grid grid-cols-3 gap-1.5 p-1.5 bg-[#0F172A] rounded-2xl">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoleTab('rider');
+                    setRiderError(null);
+                  }}
+                  className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                    roleTab === 'rider'
+                      ? 'bg-[#A6E22E] text-[#0F172A] shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <User className="w-4 h-4 shrink-0" />
+                  <span>راكب</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoleTab('captain');
+                    setCaptainRegError(null);
+                    setCaptainLoginError(null);
+                  }}
+                  className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                    roleTab === 'captain'
+                      ? 'bg-[#A6E22E] text-[#0F172A] shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Car className="w-4 h-4 shrink-0" />
+                  <span>كابتن</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setRoleTab('staff');
+                    setStaffError(null);
+                    setOwnerError(null);
+                  }}
+                  className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                    roleTab === 'staff'
+                      ? 'bg-[#A6E22E] text-[#0F172A] shadow-sm'
+                      : 'text-slate-300 hover:text-white'
+                  }`}
+                >
+                  <Briefcase className="w-4 h-4 shrink-0" />
+                  <span>موظف</span>
+                </button>
+              </div>
+
+              {/* TAB 1: RIDER (Name + Phone only) */}
+              {roleTab === 'rider' && (
+                <form onSubmit={handleRiderSubmit} className="space-y-4">
+                  <div>
+                    <h2 className="text-lg font-black text-[#0F172A]">
+                      دخول سريع للراكب
+                    </h2>
+                    <p className="text-xs text-slate-500 mt-0.5">
+                      أدخل اسمك ورقم موبايلك فقط لطلب مشوارك فوراً في كفر الشيخ
+                    </p>
                   </div>
 
-                  {passengerTab === 'register' ? (
-                    <form onSubmit={handlePassengerRegisterSubmit} className="space-y-3.5">
+                  <div>
+                    <label
+                      htmlFor="rider-name-input"
+                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                    >
+                      الاسم
+                    </label>
+                    <input
+                      id="rider-name-input"
+                      type="text"
+                      required
+                      value={riderName}
+                      onChange={(e) => {
+                        setRiderName(e.target.value);
+                        setRiderError(null);
+                      }}
+                      placeholder="مثال: أحمد محمد"
+                      className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="rider-phone-input"
+                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                    >
+                      رقم الموبايل
+                    </label>
+                    <input
+                      id="rider-phone-input"
+                      type="tel"
+                      required
+                      value={riderPhone}
+                      onChange={(e) => {
+                        setRiderPhone(e.target.value);
+                        setRiderError(null);
+                      }}
+                      placeholder="01012345678"
+                      dir="ltr"
+                      autoComplete="tel"
+                      className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="rider-center-select"
+                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                    >
+                      المركز / المنطقة
+                    </label>
+                    <select
+                      id="rider-center-select"
+                      value={riderCenter}
+                      onChange={(e) => setRiderCenter(e.target.value)}
+                      className="w-full h-12 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                    >
+                      {KFS_CENTERS.map((c) => (
+                        <option key={c.id} value={c.name}>
+                          {c.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
+
+                  {riderError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                      {riderError}
+                    </div>
+                  )}
+
+                  <button
+                    type="submit"
+                    disabled={isSubmittingRider}
+                    className="w-full min-h-[52px] rounded-2xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black text-base shadow-lg shadow-[#A6E22E]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    {isSubmittingRider ? (
+                      <>
+                        <Loader2 className="w-5 h-5 animate-spin" />
+                        <span>جاري تسجيل الدخول...</span>
+                      </>
+                    ) : (
+                      <>
+                        <span>ابدأ مشوارك الآن</span>
+                        <ArrowLeft className="w-4 h-4" />
+                      </>
+                    )}
+                  </button>
+                </form>
+              )}
+
+              {/* TAB 2: CAPTAIN (New Registration or Returning Phone Login) */}
+              {roleTab === 'captain' && (
+                <div className="space-y-4">
+                  {/* Sub-toggle: New Captain vs Returning Captain */}
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCaptainMode('new');
+                        setCaptainLoginError(null);
+                      }}
+                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer ${
+                        captainMode === 'new'
+                          ? 'bg-[#0F172A] text-[#A6E22E]'
+                          : 'text-slate-600 hover:text-[#0F172A]'
+                      }`}
+                    >
+                      كابتن جديد
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCaptainMode('returning');
+                        setCaptainRegError(null);
+                      }}
+                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer ${
+                        captainMode === 'returning'
+                          ? 'bg-[#0F172A] text-[#A6E22E]'
+                          : 'text-slate-600 hover:text-[#0F172A]'
+                      }`}
+                    >
+                      دخول كابتن مسجل برقم الموبايل
+                    </button>
+                  </div>
+
+                  {captainMode === 'returning' ? (
+                    <form onSubmit={handleCaptainReturningSubmit} className="space-y-4">
+                      <div>
+                        <h2 className="text-lg font-black text-[#0F172A]">
+                          دخول الكابتن المسجل
+                        </h2>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          أدخل رقم الموبايل المسجل به للتحقق من حالة التوثيق ودخول لوحة الطلبات
+                        </p>
+                      </div>
+
                       <div>
                         <label
-                          htmlFor="auth-passenger-name"
+                          htmlFor="captain-login-phone"
                           className="block text-xs font-extrabold text-slate-800 mb-1.5"
                         >
-                          الاسم بالكامل
+                          رقم الموبايل
                         </label>
                         <input
-                          id="auth-passenger-name"
-                          type="text"
+                          id="captain-login-phone"
+                          type="tel"
                           required
-                          value={passengerName}
+                          value={captainLoginPhone}
                           onChange={(e) => {
-                            setPassengerName(e.target.value);
-                            setPassengerError(null);
+                            setCaptainLoginPhone(e.target.value);
+                            setCaptainLoginError(null);
                           }}
-                          placeholder="مثال: محمود السيد عبد الله"
-                          className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 text-sm font-semibold focus:outline-none focus:border-slate-950 focus:bg-white"
+                          placeholder="01012345678"
+                          dir="ltr"
+                          autoComplete="tel"
+                          className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
                         />
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label
-                            htmlFor="auth-passenger-phone"
-                            className="block text-xs font-extrabold text-slate-800 mb-1.5"
-                          >
-                            رقم الموبايل
-                          </label>
-                          <input
-                            id="auth-passenger-phone"
-                            type="tel"
-                            required
-                            value={passengerPhone}
-                            onChange={(e) => {
-                              setPassengerPhone(e.target.value);
-                              setPassengerError(null);
-                            }}
-                            placeholder="01012345678"
-                            dir="ltr"
-                            className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-slate-50 text-sm font-mono-num font-bold text-right focus:outline-none focus:border-slate-950 focus:bg-white"
-                          />
-                        </div>
-                        <div>
-                          <label
-                            htmlFor="auth-passenger-center"
-                            className="block text-xs font-extrabold text-slate-800 mb-1.5"
-                          >
-                            المركز السكني
-                          </label>
-                          <select
-                            id="auth-passenger-center"
-                            value={passengerDistrict}
-                            onChange={(e) => setPassengerDistrict(e.target.value)}
-                            className="w-full h-12 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold"
-                          >
-                            {KFS_CENTERS.map((c) => (
-                              <option key={c.id} value={c.name}>
-                                {c.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-                      </div>
-
-                      <div className="p-2.5 rounded-xl bg-slate-100 border border-slate-200 text-[11px] text-slate-700 font-semibold">
-                        سيظل الحساب في حالة <span className="font-mono-num font-bold">pending_approval</span> حتى تتم المراجعة والاعتماد من المالك.
-                      </div>
-
-                      {passengerError && (
+                      {captainLoginError && (
                         <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
-                          {passengerError}
+                          {captainLoginError}
                         </div>
                       )}
 
                       <button
                         type="submit"
-                        className="w-full h-13 rounded-2xl bg-lime-400 hover:bg-lime-300 active:scale-[0.99] text-slate-950 font-black text-base shadow-lg shadow-lime-400/20 transition-all cursor-pointer flex items-center justify-center gap-2"
+                        disabled={isCaptainLoggingIn}
+                        className="w-full min-h-[52px] rounded-2xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black text-base shadow-lg shadow-[#A6E22E]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
                       >
-                        <span>إرسال طلب التسجيل لمراجعة المالك</span>
-                        <ArrowLeft className="w-4 h-4" />
+                        {isCaptainLoggingIn ? (
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin" />
+                            <span>جاري التحقق من حساب الكابتن...</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>دخول لوحة الكابتن</span>
+                            <ArrowLeft className="w-4 h-4" />
+                          </>
+                        )}
                       </button>
                     </form>
                   ) : (
-                    <div className="space-y-4">
-                      <p className="text-xs text-slate-600 leading-relaxed">
-                        دخول سريع بحساب راكب مُعتمد مسبقاً لتجربة طلب مشوار أو توصيل طرد والتفاوض
-                        مع الكباتن مباشرة:
-                      </p>
-                      <button
-                        type="button"
-                        onClick={() =>
-                          onPassengerLogin({
-                            name: passengerName.trim() || 'زائر كفر الشيخ (معتمد)',
-                            phone: passengerPhone.trim() || '01000000000',
-                          })
-                        }
-                        className="w-full h-12 rounded-2xl bg-slate-950 hover:bg-slate-800 text-lime-400 font-black text-sm cursor-pointer flex items-center justify-center gap-2"
-                      >
-                        <span>دخول بحساب الراكب المعتمد</span>
-                        <ArrowLeft className="w-4 h-4" />
-                      </button>
-                    </div>
-                  )}
-                </div>
-              )}
-
-              {/* DRIVER FORM */}
-              {selectedRole === 'driver' && (
-                <div className="space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3.5">
-                    <div>
-                      <h2 className="text-lg sm:text-xl font-black text-slate-950">
-                        بوابة الكابتن والمندوب — Twsila
-                      </h2>
-                      <p className="text-xs text-slate-500 mt-0.5">
-                        يُشترط مراجعة الرخصة والاعتماد اليدوي من المالك قبل استلام الطلبات
-                      </p>
-                    </div>
-
-                    <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setDriverTab('register')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer transition-colors ${
-                          driverTab === 'register'
-                            ? 'bg-slate-950 text-lime-400'
-                            : 'text-slate-600 hover:text-slate-950'
-                        }`}
-                      >
-                        تسجيل جديد
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setDriverTab('existing')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer transition-colors ${
-                          driverTab === 'existing'
-                            ? 'bg-slate-950 text-lime-400'
-                            : 'text-slate-600 hover:text-slate-950'
-                        }`}
-                      >
-                        كابتن معتمد
-                      </button>
-                    </div>
-                  </div>
-
-                  {driverTab === 'existing' ? (
-                    <div className="space-y-4">
-                      <div className="space-y-2">
-                        <label
-                          htmlFor="existing-driver-select"
-                          className="block text-xs font-extrabold text-slate-800"
-                        >
-                          اختر حساب الكابتن المعتمد
-                        </label>
-                        <select
-                          id="existing-driver-select"
-                          value={selectedExistingDriverId}
-                          onChange={(e) => setSelectedExistingDriverId(e.target.value)}
-                          className="w-full h-12 px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-bold text-slate-900"
-                        >
-                          {drivers.map((d) => (
-                            <option key={d.id} value={d.id}>
-                              {d.name} · {getVehicleOption(d.vehicleType).shortName} ({d.centerName})
-                            </option>
-                          ))}
-                        </select>
+                    <form onSubmit={handleCaptainRegisterSubmit} className="space-y-3.5">
+                      <div className="flex items-center justify-between gap-2">
+                        <div>
+                          <h2 className="text-lg font-black text-[#0F172A]">
+                            تسجيل كابتن جديد
+                          </h2>
+                          <p className="text-xs text-slate-500">
+                            رصيد ترحيبي فوري{' '}
+                            <strong className="text-[#4D7805]">
+                              {settings.welcomeBonus || 20} ج.م
+                            </strong>{' '}
+                            عند التوثيق
+                          </p>
+                        </div>
+                        <span className="px-2.5 py-1 rounded-lg bg-[#0F172A] text-[#A6E22E] text-[11px] font-black shrink-0">
+                          +{settings.welcomeBonus || 20} ج.م
+                        </span>
                       </div>
 
-                      <button
-                        type="button"
-                        onClick={() =>
-                          selectedExistingDriverId && onExistingDriverLogin(selectedExistingDriverId)
-                        }
-                        className="w-full h-13 rounded-2xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-black text-base cursor-pointer flex items-center justify-center gap-2"
-                      >
-                        <span>دخول إلى لوحة الكابتن المعتمد</span>
-                        <ArrowLeft className="w-4 h-4" />
-                      </button>
-                    </div>
-                  ) : (
-                    <form onSubmit={handleDriverRegisterSubmit} className="space-y-3.5">
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                        <div>
+                          <label className="block text-xs font-extrabold text-slate-800 mb-1">
+                            الاسم الثلاثي الكامل
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={drvName}
+                            onChange={(e) => setDrvName(e.target.value)}
+                            placeholder="مثال: محمود السيد عبد الله"
+                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold focus:bg-white focus:outline-none focus:border-[#0F172A]"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-extrabold text-slate-800 mb-1">
+                            رقم الموبايل
+                          </label>
+                          <input
+                            type="tel"
+                            required
+                            value={drvPhone}
+                            onChange={(e) => setDrvPhone(e.target.value)}
+                            placeholder="01012345678"
+                            dir="ltr"
+                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-mono-num font-bold text-right focus:bg-white focus:outline-none focus:border-[#0F172A]"
+                          />
+                        </div>
+                      </div>
+
                       <div>
                         <label className="block text-xs font-extrabold text-slate-800 mb-1.5">
                           نوع المركبة
@@ -896,64 +899,18 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                               onClick={() => setDrvVehicleType(v.id)}
                               className={`p-2.5 rounded-xl border flex flex-col items-center gap-1 cursor-pointer transition-colors ${
                                 drvVehicleType === v.id
-                                  ? 'bg-slate-950 text-lime-400 border-slate-950'
-                                  : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                                  ? 'bg-[#0F172A] text-[#A6E22E] border-[#0F172A]'
+                                  : 'bg-[#F4F6F5] text-slate-800 border-slate-200 hover:bg-slate-100'
                               }`}
                             >
-                              <VehicleIcon type={v.id} className="w-5 h-5" />
+                              <VehicleIcon type={v.id} className="w-7 h-5" />
                               <span className="text-xs font-extrabold">{v.shortName}</span>
                             </button>
                           ))}
                         </div>
                       </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            اسم الكابتن
-                          </label>
-                          <input
-                            type="text"
-                            required
-                            value={drvName}
-                            onChange={(e) => setDrvName(e.target.value)}
-                            placeholder="الاسم الثلاثي"
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold focus:bg-white focus:outline-none focus:border-slate-950"
-                          />
-                        </div>
-                        <div>
-                          <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            رقم الموبايل
-                          </label>
-                          <input
-                            type="tel"
-                            required
-                            value={drvPhone}
-                            onChange={(e) => setDrvPhone(e.target.value)}
-                            placeholder="010..."
-                            dir="ltr"
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono-num font-bold text-right focus:bg-white focus:outline-none focus:border-slate-950"
-                          />
-                        </div>
-                      </div>
-
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            المركز / المدينة
-                          </label>
-                          <select
-                            value={drvCenter}
-                            onChange={(e) => setDrvCenter(e.target.value)}
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold"
-                          >
-                            {KFS_CENTERS.map((c) => (
-                              <option key={c.id} value={c.name}>
-                                {c.name}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                         <div>
                           <label className="block text-xs font-extrabold text-slate-800 mb-1">
                             موديل المركبة
@@ -963,19 +920,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             required
                             value={drvModel}
                             onChange={(e) => setDrvModel(e.target.value)}
-                            placeholder={
-                              drvVehicleType === 'toktok'
-                                ? 'بجاج RE 2024'
-                                : drvVehicleType === 'motorcycle'
-                                ? 'هوجان F250'
-                                : 'نيسان صني 2023'
-                            }
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold focus:bg-white focus:outline-none focus:border-slate-950"
+                            placeholder="بجاج RE / صني"
+                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-semibold focus:bg-white focus:outline-none focus:border-[#0F172A]"
                           />
                         </div>
-                      </div>
-
-                      <div className="grid grid-cols-2 gap-3">
                         <div>
                           <label className="block text-xs font-extrabold text-slate-800 mb-1">
                             رقم اللوحة
@@ -986,23 +934,41 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             value={drvPlate}
                             onChange={(e) => setDrvPlate(e.target.value)}
                             placeholder="ك ف ش 841"
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold focus:bg-white focus:outline-none focus:border-slate-950"
+                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold focus:bg-white focus:outline-none focus:border-[#0F172A]"
                           />
                         </div>
                         <div>
                           <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            لون المركبة
+                            المركز
                           </label>
-                          <input
-                            type="text"
-                            value={drvColor}
-                            onChange={(e) => setDrvColor(e.target.value)}
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold focus:bg-white focus:outline-none focus:border-slate-950"
-                          />
+                          <select
+                            value={drvCenter}
+                            onChange={(e) => setDrvCenter(e.target.value)}
+                            className="w-full h-11 px-2.5 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold"
+                          >
+                            {KFS_CENTERS.map((c) => (
+                              <option key={c.id} value={c.name}>
+                                {c.name}
+                              </option>
+                            ))}
+                          </select>
                         </div>
                       </div>
 
-                      {/* Mandatory Captain Profile Photo Picker (Gallery + Live Selfie) */}
+                      <div>
+                        <label className="block text-xs font-extrabold text-slate-800 mb-1">
+                          لون المركبة
+                        </label>
+                        <input
+                          type="text"
+                          value={drvColor}
+                          onChange={(e) => setDrvColor(e.target.value)}
+                          placeholder="أسود / أصفر"
+                          className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-semibold focus:bg-white focus:outline-none focus:border-[#0F172A]"
+                        />
+                      </div>
+
+                      {/* Mandatory Captain Profile Photo Picker */}
                       <div className="space-y-2">
                         <div className="flex items-center justify-between gap-2">
                           <label className="block text-xs font-extrabold text-slate-800">
@@ -1014,7 +980,6 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                           </span>
                         </div>
 
-                        {/* Hidden File Inputs: Gallery & Front Camera Selfie */}
                         <input
                           ref={avatarGalleryInputRef}
                           type="file"
@@ -1032,23 +997,23 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         />
 
                         {!avatarCompressed ? (
-                          <div className="p-3.5 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 space-y-2.5">
+                          <div className="p-3 rounded-2xl border-2 border-dashed border-slate-300 bg-[#F4F6F5] space-y-2">
                             <div className="flex items-center gap-3">
-                              <div className="w-12 h-12 rounded-full bg-[#0F172A] text-[#A6E22E] flex items-center justify-center shrink-0 ring-2 ring-[#A6E22E]/40">
+                              <div className="w-10 h-10 rounded-full bg-[#0F172A] text-[#A6E22E] flex items-center justify-center shrink-0">
                                 {isProcessingAvatar ? (
                                   <Loader2 className="w-5 h-5 animate-spin" />
                                 ) : (
                                   <User className="w-5 h-5" />
                                 )}
                               </div>
-                              <div className="min-w-0">
-                                <div className="text-xs font-black text-slate-900">
+                              <div className="text-xs">
+                                <div className="font-black text-[#0F172A]">
                                   {isProcessingAvatar
-                                    ? 'جاري تجهيز وضغط الصورة...'
+                                    ? 'جاري تجهيز الصورة...'
                                     : 'رفع صورة شخصية واضحة للكابتن'}
                                 </div>
-                                <div className="text-[11px] text-slate-600 mt-0.5">
-                                  تظهر صورتك للمالك عند المراجعة وللراكب أثناء الرحلة لزيادة الثقة والأمان.
+                                <div className="text-[11px] text-slate-600">
+                                  ترفع مباشرة إلى باكت twsilh-assets وتظهر للراكب.
                                 </div>
                               </div>
                             </div>
@@ -1058,67 +1023,54 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                                 type="button"
                                 disabled={isProcessingAvatar}
                                 onClick={() => avatarCameraInputRef.current?.click()}
-                                className="min-h-[42px] px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                                className="min-h-[44px] px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
                               >
-                                <Camera className="w-4 h-4 shrink-0" />
+                                <Camera className="w-4 h-4" />
                                 <span>التقاط سيلفي</span>
                               </button>
                               <button
                                 type="button"
                                 disabled={isProcessingAvatar}
                                 onClick={() => avatarGalleryInputRef.current?.click()}
-                                className="min-h-[42px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-900 text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                                className="min-h-[44px] px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-300 text-[#0F172A] text-xs font-extrabold flex items-center justify-center gap-1.5 cursor-pointer"
                               >
-                                <ImagePlus className="w-4 h-4 shrink-0 text-slate-700" />
+                                <ImagePlus className="w-4 h-4" />
                                 <span>اختيار من المعرض</span>
                               </button>
                             </div>
                           </div>
                         ) : (
-                          <div className="p-3 rounded-2xl border-2 border-[#A6E22E] bg-lime-50/70 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-                            <div className="flex items-center gap-3 min-w-0">
+                          <div className="p-3 rounded-2xl border-2 border-[#A6E22E] bg-lime-50/70 flex items-center justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
                               <img
                                 src={avatarCompressed.dataUrl}
-                                alt="معاينة الصورة الشخصية للكابتن"
-                                className="w-16 h-16 rounded-full object-cover border-2 border-[#0F172A] shadow-sm shrink-0 bg-white"
+                                alt="معاينة الصورة الشخصية"
+                                className="w-12 h-12 rounded-full object-cover border-2 border-[#0F172A] shrink-0 bg-white"
                               />
                               <div className="min-w-0">
                                 <div className="text-xs font-black text-[#0F172A] flex items-center gap-1">
                                   <CheckCircle2 className="w-4 h-4 text-[#4D7805] shrink-0" />
-                                  <span>تم تجهيز الصورة الشخصية بنجاح</span>
+                                  <span>تم تجهيز الصورة</span>
                                 </div>
-                                <div className="text-[11px] font-bold text-slate-600 truncate mt-0.5 font-mono-num">
-                                  {avatarCompressed.fileName} · {avatarCompressed.sizeKb} KB (600px JPEG)
+                                <div className="text-[11px] text-slate-600 truncate font-mono-num">
+                                  {avatarCompressed.sizeKb} KB
                                 </div>
                               </div>
                             </div>
-
                             <div className="flex items-center gap-1.5 shrink-0">
                               <button
                                 type="button"
-                                onClick={() => avatarCameraInputRef.current?.click()}
-                                className="px-2.5 h-9 rounded-xl bg-[#0F172A] text-[#A6E22E] text-[11px] font-black flex items-center gap-1 cursor-pointer"
-                                title="تصوير سيلفي جديد"
-                              >
-                                <Camera className="w-3.5 h-3.5" />
-                                <span>سيلفي</span>
-                              </button>
-                              <button
-                                type="button"
                                 onClick={() => avatarGalleryInputRef.current?.click()}
-                                className="px-2.5 h-9 rounded-xl bg-white border border-slate-300 hover:bg-slate-100 text-slate-900 text-[11px] font-extrabold flex items-center gap-1 cursor-pointer"
+                                className="px-2.5 h-9 rounded-xl bg-white border border-slate-300 text-xs font-extrabold flex items-center gap-1 cursor-pointer"
                               >
                                 <RefreshCw className="w-3.5 h-3.5" />
-                                <span>تغيير الصورة</span>
+                                <span>تغيير</span>
                               </button>
                               <button
                                 type="button"
-                                onClick={() => {
-                                  setAvatarCompressed(null);
-                                  setAvatarError(null);
-                                }}
+                                onClick={() => setAvatarCompressed(null)}
                                 className="p-2 rounded-xl hover:bg-white text-slate-500 cursor-pointer"
-                                aria-label="حذف الصورة الشخصية"
+                                aria-label="حذف الصورة"
                               >
                                 <X className="w-4 h-4" />
                               </button>
@@ -1126,11 +1078,6 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                           </div>
                         )}
 
-                        {!avatarCompressed && !avatarError && (
-                          <p className="text-[11px] font-bold text-amber-700">
-                            تنبيه: يجب رفع صورتك الشخصية الواضحة لتفعيل زر إرسال طلب الكابتن.
-                          </p>
-                        )}
                         {avatarError && (
                           <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] font-bold text-rose-700">
                             {avatarError}
@@ -1138,51 +1085,49 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         )}
                       </div>
 
-                      {/* Driver License / ID Upload + Live Preview */}
-                      <div className="space-y-2">
+                      {/* Mandatory Driver License / ID Upload to twsilh-assets */}
+                      <div className="space-y-1.5">
                         <label className="block text-xs font-extrabold text-slate-800">
-                          صورة رخصة القيادة أو البطاقة الشخصية (مطلوبة للمراجعة)
+                          صورة رخصة القيادة أو البطاقة الشخصية{' '}
+                          <span className="text-rose-600 font-black">(إجبارية)</span>
                         </label>
-                        {!licenseDataUrl ? (
-                          <label className="flex flex-col items-center justify-center gap-1.5 p-4 rounded-2xl border-2 border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100 cursor-pointer transition-colors text-center">
+                        {!licensePreviewUrl ? (
+                          <label className="flex flex-col items-center justify-center gap-1.5 p-3.5 rounded-2xl border-2 border-dashed border-slate-300 bg-[#F4F6F5] hover:bg-slate-100 cursor-pointer text-center">
                             <Upload className="w-5 h-5 text-slate-700" />
                             <span className="text-xs font-bold text-slate-800">
-                              {isReadingFile
-                                ? 'جاري تجهيز الصورة...'
-                                : 'اضغط لرفع صورة الرخصة أو البطاقة (PNG / JPG)'}
+                              {isReadingLicense
+                                ? 'جاري ضغط وتجهيز المستند...'
+                                : 'اضغط لرفع صورة الرخصة أو البطاقة (PNG / JPG / WEBP)'}
                             </span>
                             <input
                               type="file"
                               accept="image/png,image/jpeg,image/webp"
-                              onChange={handleLicenseUpload}
+                              onChange={handleLicenseSelected}
                               className="sr-only"
                             />
                           </label>
                         ) : (
-                          <div className="flex items-center gap-3 p-2.5 rounded-2xl border border-lime-500/40 bg-lime-50">
+                          <div className="flex items-center gap-3 p-2.5 rounded-2xl border border-[#A6E22E] bg-lime-50">
                             <img
-                              src={licenseDataUrl}
-                              alt="معاينة مستند الكابتن"
-                              className="w-16 h-12 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
+                              src={licensePreviewUrl}
+                              alt="معاينة الرخصة"
+                              className="w-14 h-11 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
                             />
                             <div className="min-w-0 flex-1">
-                              <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1 truncate">
-                                <FileImage className="w-3.5 h-3.5 text-lime-700 shrink-0" />
+                              <div className="text-xs font-extrabold text-[#0F172A] flex items-center gap-1 truncate">
+                                <FileImage className="w-3.5 h-3.5 text-[#4D7805] shrink-0" />
                                 <span className="truncate">{licenseFileName}</span>
-                              </div>
-                              <div className="text-[11px] font-bold text-lime-800 flex items-center gap-1 mt-0.5">
-                                <CheckCircle2 className="w-3.5 h-3.5" />
-                                <span>جاهز للإرسال للمالك (pending_approval)</span>
                               </div>
                             </div>
                             <button
                               type="button"
                               onClick={() => {
-                                setLicenseDataUrl('');
+                                setLicenseFile(null);
+                                setLicensePreviewUrl('');
                                 setLicenseFileName('');
                               }}
                               className="p-2 rounded-lg hover:bg-white text-slate-600 cursor-pointer"
-                              aria-label="إزالة الصورة"
+                              aria-label="حذف صورة الرخصة"
                             >
                               <X className="w-4 h-4" />
                             </button>
@@ -1190,36 +1135,41 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         )}
                       </div>
 
-                      {settings.welcomeBonus > 0 && (
-                        <div className="p-2.5 rounded-xl bg-slate-950 text-lime-400 text-xs font-extrabold text-center">
-                          يُصرف الرصيد الترحيبي ({settings.welcomeBonus} ج.م) فور اعتماد المالك للحساب
-                        </div>
-                      )}
-
-                      {driverError && (
+                      {captainRegError && (
                         <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
-                          {driverError}
+                          {captainRegError}
                         </div>
                       )}
 
                       <button
                         type="submit"
-                        disabled={!avatarCompressed || isProcessingAvatar || isSubmittingAvatar}
-                        className={`w-full h-13 rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 ${
-                          !avatarCompressed || isProcessingAvatar || isSubmittingAvatar
+                        disabled={
+                          isSubmittingCaptain ||
+                          !avatarCompressed ||
+                          !licensePreviewUrl ||
+                          isProcessingAvatar ||
+                          isReadingLicense
+                        }
+                        className={`w-full min-h-[52px] rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 ${
+                          isSubmittingCaptain ||
+                          !avatarCompressed ||
+                          !licensePreviewUrl ||
+                          isProcessingAvatar ||
+                          isReadingLicense
                             ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
-                            : 'bg-lime-400 hover:bg-lime-300 text-slate-950 shadow-lg shadow-lime-400/20 cursor-pointer'
+                            : 'bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] shadow-lg shadow-[#A6E22E]/25 cursor-pointer'
                         }`}
                       >
-                        {isSubmittingAvatar ? (
+                        {isSubmittingCaptain ? (
                           <>
                             <Loader2 className="w-5 h-5 animate-spin" />
-                            <span>جاري رفع الصورة وتقديم الطلب...</span>
+                            <span>جاري الرفع والتسجيل على Supabase...</span>
                           </>
-                        ) : !avatarCompressed ? (
-                          <span>ارفع الصورة الشخصية للكابتن أولاً للمتابعة</span>
                         ) : (
-                          <span>إرسال طلب الكابتن للمراجعة والاعتماد</span>
+                          <>
+                            <BadgeCheck className="w-5 h-5" />
+                            <span>تسجيل كابتن وإرسال المستندات للتوثيق</span>
+                          </>
                         )}
                       </button>
                     </form>
@@ -1227,214 +1177,211 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                 </div>
               )}
 
-              {/* STAFF / ADMIN FORM */}
-              {selectedRole === 'admin' && (
+              {/* TAB 3: STAFF (staff_code + name verified against Supabase staff, plus secondary Owner password toggle) */}
+              {roleTab === 'staff' && (
                 <div className="space-y-4">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3.5">
+                  <form onSubmit={handleStaffSubmit} className="space-y-4">
                     <div>
-                      <h2 className="text-lg sm:text-xl font-black text-slate-950">
-                        بوابة الإدارة والموظفين — Twsila
+                      <h2 className="text-lg font-black text-[#0F172A]">
+                        بوابة الموظفين والإدارة
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        يُحظر التفعيل التلقائي لأي حساب إداري جديد ويُرسل تنبيه P0 فوري للمالك
+                        أدخل كود الموظف (staff_code) واسمك المسجل في جدول الموظفين للدخول للوحة الإدارة
                       </p>
                     </div>
-                    <div className="grid grid-cols-2 gap-1 p-1 bg-slate-100 rounded-xl shrink-0">
-                      <button
-                        type="button"
-                        onClick={() => setStaffTab('register')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer transition-colors ${
-                          staffTab === 'register'
-                            ? 'bg-slate-950 text-lime-400'
-                            : 'text-slate-600 hover:text-slate-950'
-                        }`}
+
+                    <div>
+                      <label
+                        htmlFor="staff-code-input"
+                        className="block text-xs font-extrabold text-slate-800 mb-1.5"
                       >
-                        طلب صلاحية جديد
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setStaffTab('owner')}
-                        className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer transition-colors ${
-                          staffTab === 'owner'
-                            ? 'bg-slate-950 text-lime-400'
-                            : 'text-slate-600 hover:text-slate-950'
-                        }`}
-                      >
-                        دخول المالك
-                      </button>
+                        كود الموظف (staff_code)
+                      </label>
+                      <input
+                        id="staff-code-input"
+                        type="text"
+                        required
+                        value={staffCode}
+                        onChange={(e) => {
+                          setStaffCode(e.target.value);
+                          setStaffError(null);
+                        }}
+                        placeholder="أدخل كود الموظف المعتمد"
+                        dir="ltr"
+                        className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                      />
                     </div>
-                  </div>
 
-                  {staffTab === 'owner' ? (
-                    <div className="space-y-4">
-                      <div className="p-4 rounded-2xl bg-slate-950 text-white space-y-2 border border-slate-800">
-                        <div className="flex items-center justify-between">
-                          <span className="text-sm font-black text-lime-400">
-                            حساب المالك المعتمد — أحمد عبدالحميد
-                          </span>
-                          <span className="px-2 py-0.5 rounded bg-lime-400 text-slate-950 text-[10px] font-black">
-                            OWNER
-                          </span>
-                        </div>
-                        <p className="text-xs text-slate-300 leading-relaxed">
-                          يمنح الدخول بصلاحية المالك إمكانية مراجعة طلبات التسجيل المعلقة (الراكب،
-                          الكابتن، والإدارة)، اعتمادها أو رفضها، مراقبة تنبيهات P0، وتشغيل مختبر
-                          الإشعارات.
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={onOwnerLogin}
-                        className="w-full h-13 rounded-2xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-black text-base cursor-pointer flex items-center justify-center gap-2"
+                    <div>
+                      <label
+                        htmlFor="staff-name-input"
+                        className="block text-xs font-extrabold text-slate-800 mb-1.5"
                       >
-                        <ShieldCheck className="w-5 h-5" />
-                        <span>فتح لوحة المالك والإدارة</span>
-                      </button>
+                        اسم الموظف
+                      </label>
+                      <input
+                        id="staff-name-input"
+                        type="text"
+                        required
+                        value={staffName}
+                        onChange={(e) => {
+                          setStaffName(e.target.value);
+                          setStaffError(null);
+                        }}
+                        placeholder="الاسم المسجل للموظف"
+                        className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                      />
                     </div>
-                  ) : (
-                    <form onSubmit={handleStaffRegisterSubmit} className="space-y-4">
-                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-[11px] font-bold text-rose-900 flex items-start gap-2">
-                        <ShieldAlert className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
-                        <span>
-                          تحذير أمني: أي تسجيل لحساب إداري جديد يدخل في{' '}
-                          <span className="font-mono-num">pending_approval</span> بدون صلاحيات ويُطلق
-                          تنبيه طوارئ P0 للمالك. المحاولات المتكررة تطلق إنذاراً أمنياً.
-                        </span>
-                      </div>
 
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-                        <div>
-                          <label
-                            htmlFor="staff-name-input"
-                            className="block text-xs font-extrabold text-slate-800 mb-1"
-                          >
-                            الاسم الكامل للمتقدم
-                          </label>
-                          <input
-                            id="staff-name-input"
-                            type="text"
-                            required
-                            value={staffName}
-                            onChange={(e) => {
-                              setStaffName(e.target.value);
-                              setStaffError(null);
-                            }}
-                            placeholder="مثال: كريم مصطفى"
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-semibold focus:bg-white focus:outline-none focus:border-slate-950"
-                          />
-                        </div>
-                        <div>
-                          <label
-                            htmlFor="staff-code-input"
-                            className="block text-xs font-extrabold text-slate-800 mb-1"
-                          >
-                            الموبايل أو البريد الإلكتروني
-                          </label>
-                          <input
-                            id="staff-code-input"
-                            type="text"
-                            required
-                            value={staffCode}
-                            onChange={(e) => {
-                              setStaffCode(e.target.value);
-                              setStaffError(null);
-                            }}
-                            placeholder="staff@twsilh.com أو 010..."
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-sm font-semibold focus:bg-white focus:outline-none focus:border-slate-950"
-                          />
-                        </div>
+                    {staffError && (
+                      <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                        {staffError}
                       </div>
+                    )}
 
-                      <div>
-                        <label
-                          htmlFor="staff-reason-input"
-                          className="block text-xs font-extrabold text-slate-800 mb-1"
-                        >
-                          تفاصيل الوظيفة / المرجع للمراجعة
-                        </label>
-                        <input
-                          id="staff-reason-input"
-                          type="text"
-                          value={staffReason}
-                          onChange={(e) => setStaffReason(e.target.value)}
-                          placeholder="مثال: مشرف شيفت مسائي — فرع كفر الشيخ"
-                          className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-semibold focus:bg-white focus:outline-none focus:border-slate-950"
-                        />
-                      </div>
-
-                      <div className="space-y-2">
-                        <label className="block text-xs font-extrabold text-slate-800">
-                          الصلاحية المطلوبة (تُمنح فقط بعد موافقة المالك)
-                        </label>
-                        <div className="space-y-2">
-                          {PERMISSION_OPTIONS.map((perm) => {
-                            const active = staffPermission === perm.id;
-                            return (
-                              <button
-                                key={perm.id}
-                                type="button"
-                                onClick={() => setStaffPermission(perm.id)}
-                                className={`w-full p-3 rounded-xl border text-right flex items-start justify-between gap-2 cursor-pointer transition-colors ${
-                                  active
-                                    ? 'bg-slate-950 text-white border-slate-950'
-                                    : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
-                                }`}
-                              >
-                                <div>
-                                  <div className="text-xs font-black flex items-center gap-1.5">
-                                    <BadgeCheck
-                                      className={`w-4 h-4 ${active ? 'text-lime-400' : 'text-slate-500'}`}
-                                    />
-                                    <span>{perm.title}</span>
-                                  </div>
-                                  <div
-                                    className={`text-[11px] mt-0.5 ${
-                                      active ? 'text-slate-300' : 'text-slate-500'
-                                    }`}
-                                  >
-                                    {perm.desc}
-                                  </div>
-                                </div>
-                                <UserCheck
-                                  className={`w-4 h-4 shrink-0 mt-0.5 ${
-                                    active ? 'text-lime-400' : 'text-transparent'
-                                  }`}
-                                />
-                              </button>
-                            );
-                          })}
-                        </div>
-                      </div>
-
-                      {staffError && (
-                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
-                          {staffError}
-                        </div>
+                    <button
+                      type="submit"
+                      disabled={isSubmittingStaff}
+                      className="w-full min-h-[52px] rounded-2xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black text-base shadow-lg shadow-[#A6E22E]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      {isSubmittingStaff ? (
+                        <>
+                          <Loader2 className="w-5 h-5 animate-spin" />
+                          <span>جاري التحقق من كود الموظف...</span>
+                        </>
+                      ) : (
+                        <>
+                          <span>دخول لوحة الإدارة</span>
+                          <ArrowLeft className="w-4 h-4" />
+                        </>
                       )}
+                    </button>
+                  </form>
 
-                      <button
-                        type="submit"
-                        className="w-full h-13 rounded-2xl bg-lime-400 hover:bg-lime-300 text-slate-950 font-black text-base shadow-lg shadow-lime-400/20 cursor-pointer transition-all"
+                  {/* Secondary Collapsible Owner / Supervisor PBKDF2 Password Toggle */}
+                  <div className="border-t border-slate-200 pt-3">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowOwnerPasswordPanel((prev) => !prev);
+                        setOwnerError(null);
+                      }}
+                      className="w-full min-h-[42px] px-3 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-extrabold text-slate-700 flex items-center justify-between cursor-pointer"
+                    >
+                      <span className="flex items-center gap-1.5">
+                        <KeyRound className="w-4 h-4 text-[#0F172A]" />
+                        <span>دخول المالك / المشرف بكلمة المرور</span>
+                      </span>
+                      {showOwnerPasswordPanel ? (
+                        <ChevronUp className="w-4 h-4" />
+                      ) : (
+                        <ChevronDown className="w-4 h-4" />
+                      )}
+                    </button>
+
+                    {showOwnerPasswordPanel && (
+                      <form
+                        onSubmit={handleOwnerPasswordSubmit}
+                        className="mt-3 p-3.5 rounded-2xl bg-[#F4F6F5] border border-slate-200 space-y-3"
                       >
-                        إرسال طلب الحساب الإداري لموافقة المالك (P0)
-                      </button>
-                    </form>
-                  )}
+                        <div>
+                          <label
+                            htmlFor="owner-phone-input"
+                            className="block text-[11px] font-extrabold text-slate-700 mb-1"
+                          >
+                            رقم موبايل المالك / المشرف
+                          </label>
+                          <input
+                            id="owner-phone-input"
+                            type="tel"
+                            required
+                            value={ownerPhone}
+                            onChange={(e) => {
+                              setOwnerPhone(e.target.value);
+                              setOwnerError(null);
+                            }}
+                            placeholder="010••••••••"
+                            dir="ltr"
+                            autoComplete="tel"
+                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A]"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor="owner-password-input"
+                            className="block text-[11px] font-extrabold text-slate-700 mb-1"
+                          >
+                            كلمة المرور
+                          </label>
+                          <div className="relative">
+                            <input
+                              id="owner-password-input"
+                              type={showOwnerPwd ? 'text' : 'password'}
+                              required
+                              value={ownerPassword}
+                              onChange={(e) => {
+                                setOwnerPassword(e.target.value);
+                                setOwnerError(null);
+                              }}
+                              placeholder="••••••••"
+                              dir="ltr"
+                              autoComplete="current-password"
+                              className="w-full h-11 pl-10 pr-3 rounded-xl border border-slate-200 bg-white text-xs font-bold text-right focus:outline-none focus:border-[#0F172A]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => setShowOwnerPwd((v) => !v)}
+                              aria-label={showOwnerPwd ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                              className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 cursor-pointer"
+                            >
+                              {showOwnerPwd ? (
+                                <EyeOff className="w-4 h-4" />
+                              ) : (
+                                <Eye className="w-4 h-4" />
+                              )}
+                            </button>
+                          </div>
+                        </div>
+
+                        {ownerError && (
+                          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] font-bold text-rose-700">
+                            {ownerError}
+                          </div>
+                        )}
+
+                        <button
+                          type="submit"
+                          disabled={isOwnerLoggingIn}
+                          className="w-full min-h-[44px] rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] font-black text-xs cursor-pointer flex items-center justify-center gap-2"
+                        >
+                          {isOwnerLoggingIn ? (
+                            <>
+                              <Loader2 className="w-4 h-4 animate-spin" />
+                              <span>جاري التحقق...</span>
+                            </>
+                          ) : (
+                            <>
+                              <Lock className="w-3.5 h-3.5" />
+                              <span>دخول الإدارة بكلمة المرور</span>
+                            </>
+                          )}
+                        </button>
+                      </form>
+                    )}
+                  </div>
                 </div>
               )}
-            </>
+            </div>
           )}
         </section>
       </main>
 
-      <footer className="border-t border-slate-800/80 py-3 px-4 text-center text-[11px] text-slate-400">
-        <span dir="ltr" className="font-bold text-slate-200">
-          Twsila
+      <footer className="border-t border-slate-800/80 py-3.5 px-4 text-center text-[11px] text-slate-400">
+        <span dir="ltr" className="font-bold text-[#A6E22E]">
+          Twsilh
         </span>{' '}
-        · إدارة أحمد عبدالحميد · محافظة كفر الشيخ · شحن المحافظ:{' '}
-        <span dir="ltr" className="font-mono-num text-lime-400 font-bold">
-          01022628521
-        </span>
+        · إدارة أحمد عبدالحميد · خدمة المشاوير وتوصيل الطلبات في محافظة كفر الشيخ
       </footer>
     </div>
   );

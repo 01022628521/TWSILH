@@ -58,7 +58,7 @@ function formatShortTime(iso: string): string {
 export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
   threads,
   messagesByThreadId,
-  adminName = 'إدارة Twsila',
+  adminName = 'إدارة Twsilh',
   onSendReply,
   onMarkThreadRead,
   onResolveThread,

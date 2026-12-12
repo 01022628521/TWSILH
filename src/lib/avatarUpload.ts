@@ -1,6 +1,7 @@
 import { supabase } from './supabase';
 
-export const CAPTAIN_AVATAR_BUCKET = 'captain-avatars';
+export const TWSILH_ASSETS_BUCKET = 'twsilh-assets';
+export const CAPTAIN_AVATAR_BUCKET = TWSILH_ASSETS_BUCKET;
 export const MAX_AVATAR_BYTES = 5 * 1024 * 1024; // 5 MB
 export const AVATAR_MAX_DIMENSION = 600;
 export const AVATAR_JPEG_QUALITY = 0.8;
@@ -20,7 +21,7 @@ export function sanitizeAvatarUrl(rawUrl?: string | null): string {
   if (/^https?:\/\/[^\s"'<>]+$/i.test(trimmed)) {
     return trimmed;
   }
-  if (/^data:image\/(jpeg|jpg|png|webp);base64,[a-z0-9+/=]+$/i.test(trimmed)) {
+  if (/^data:image\/(jpeg|jpg|png|webp|svg\+xml|gif);base64,[a-z0-9+/=]+$/i.test(trimmed)) {
     return trimmed;
   }
   return '';
@@ -39,19 +40,13 @@ export type AvatarProcessError = {
   error: string;
 };
 
-export async function compressCaptainAvatarFile(
-  file: File
+export async function compressImageFile(
+  file: File,
+  maxDimension = AVATAR_MAX_DIMENSION,
+  allowSvg = false
 ): Promise<CompressedAvatarResult | AvatarProcessError> {
   const mimeLower = (file.type || '').toLowerCase();
-  const hasValidMime = ALLOWED_AVATAR_MIME.has(mimeLower);
-  const hasValidExt = !mimeLower && ALLOWED_AVATAR_EXT.test(file.name || '');
-
-  if (!hasValidMime && !hasValidExt) {
-    return {
-      ok: false,
-      error: 'يرجى اختيار صورة شخصية صالحة بصيغة JPG أو PNG أو WEBP فقط.',
-    };
-  }
+  const isSvg = mimeLower === 'image/svg+xml' || /\.svg$/i.test(file.name || '');
 
   if (file.size <= 0) {
     return {
@@ -67,6 +62,37 @@ export async function compressCaptainAvatarFile(
     };
   }
 
+  if (allowSvg && isSvg) {
+    const rawSvgDataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('read_error'));
+      reader.readAsDataURL(file);
+    }).catch(() => '');
+    if (!rawSvgDataUrl) {
+      return { ok: false, error: 'تعذر قراءة ملف SVG المختار.' };
+    }
+    return {
+      ok: true,
+      blob: file,
+      dataUrl: rawSvgDataUrl,
+      fileName: file.name || `logo-${Date.now()}.svg`,
+      sizeKb: Math.max(1, Math.round(file.size / 1024)),
+    };
+  }
+
+  const hasValidMime = ALLOWED_AVATAR_MIME.has(mimeLower);
+  const hasValidExt = !mimeLower && ALLOWED_AVATAR_EXT.test(file.name || '');
+
+  if (!hasValidMime && !hasValidExt) {
+    return {
+      ok: false,
+      error: allowSvg
+        ? 'يرجى اختيار صورة صالحة بصيغة JPG أو PNG أو WEBP أو SVG فقط.'
+        : 'يرجى اختيار صورة صالحة بصيغة JPG أو PNG أو WEBP فقط.',
+    };
+  }
+
   const rawDataUrl = await new Promise<string>((resolve, reject) => {
     const reader = new FileReader();
     reader.onload = () => resolve(String(reader.result || ''));
@@ -78,6 +104,9 @@ export async function compressCaptainAvatarFile(
     return { ok: false, error: 'تعذر قراءة الصورة المختارة، يرجى المحاولة مرة أخرى.' };
   }
 
+  const isPng = mimeLower === 'image/png';
+  const targetMime = allowSvg && isPng ? 'image/png' : 'image/jpeg';
+
   const compressed = await new Promise<{ blob: Blob | null; dataUrl: string } | null>(
     (resolve) => {
       const img = new Image();
@@ -85,7 +114,7 @@ export async function compressCaptainAvatarFile(
         try {
           const naturalW = img.naturalWidth || img.width || 1;
           const naturalH = img.naturalHeight || img.height || 1;
-          const scale = Math.min(1, AVATAR_MAX_DIMENSION / Math.max(naturalW, naturalH));
+          const scale = Math.min(1, maxDimension / Math.max(naturalW, naturalH));
           const width = Math.max(1, Math.round(naturalW * scale));
           const height = Math.max(1, Math.round(naturalH * scale));
 
@@ -98,17 +127,18 @@ export async function compressCaptainAvatarFile(
             return;
           }
 
-          // Fill white background so PNG/WEBP transparency encodes cleanly as JPEG
-          ctx.fillStyle = '#FFFFFF';
-          ctx.fillRect(0, 0, width, height);
+          if (targetMime === 'image/jpeg') {
+            ctx.fillStyle = '#FFFFFF';
+            ctx.fillRect(0, 0, width, height);
+          }
           ctx.drawImage(img, 0, 0, width, height);
 
-          const jpegDataUrl = canvas.toDataURL('image/jpeg', AVATAR_JPEG_QUALITY);
+          const outDataUrl = canvas.toDataURL(targetMime, AVATAR_JPEG_QUALITY);
           canvas.toBlob(
             (blob) => {
-              resolve({ blob, dataUrl: jpegDataUrl });
+              resolve({ blob, dataUrl: outDataUrl });
             },
-            'image/jpeg',
+            targetMime,
             AVATAR_JPEG_QUALITY
           );
         } catch {
@@ -131,7 +161,7 @@ export async function compressCaptainAvatarFile(
     compressed.blob ??
     (await fetch(compressed.dataUrl)
       .then((r) => r.blob())
-      .catch(() => new Blob([], { type: 'image/jpeg' })));
+      .catch(() => new Blob([], { type: targetMime })));
 
   const sizeKb = Math.max(
     1,
@@ -142,9 +172,67 @@ export async function compressCaptainAvatarFile(
     ok: true,
     blob: finalBlob,
     dataUrl: compressed.dataUrl,
-    fileName: file.name || `captain-avatar-${Date.now()}.jpg`,
+    fileName: file.name || `image-${Date.now()}.${targetMime === 'image/png' ? 'png' : 'jpg'}`,
     sizeKb,
   };
+}
+
+export async function compressCaptainAvatarFile(
+  file: File
+): Promise<CompressedAvatarResult | AvatarProcessError> {
+  return compressImageFile(file, AVATAR_MAX_DIMENSION, false);
+}
+
+async function uploadToTwsilhAssetsBucket(
+  blob: Blob,
+  dataUrlFallback: string,
+  folder: 'captains' | 'licenses' | 'logos',
+  hint: string,
+  contentType = 'image/jpeg',
+  ext = 'jpg'
+): Promise<{
+  publicUrl: string;
+  storageMode: 'supabase_storage' | 'data_url_fallback';
+}> {
+  const safeFallback = sanitizeAvatarUrl(dataUrlFallback);
+
+  if (!supabase || blob.size <= 0) {
+    return { publicUrl: safeFallback, storageMode: 'data_url_fallback' };
+  }
+
+  try {
+    const cleanSlug =
+      hint
+        .replace(/[^a-zA-Z0-9_-]/g, '')
+        .slice(0, 24) || folder;
+    const rand = Math.random().toString(36).slice(2, 8);
+    const objectPath = `${folder}/${cleanSlug}-${Date.now()}-${rand}.${ext}`;
+
+    const { error: uploadError } = await supabase.storage
+      .from(TWSILH_ASSETS_BUCKET)
+      .upload(objectPath, blob, {
+        contentType,
+        cacheControl: '31536000',
+        upsert: true,
+      });
+
+    if (uploadError) {
+      return { publicUrl: safeFallback, storageMode: 'data_url_fallback' };
+    }
+
+    const { data } = supabase.storage
+      .from(TWSILH_ASSETS_BUCKET)
+      .getPublicUrl(objectPath);
+
+    const publicUrl = sanitizeAvatarUrl(data?.publicUrl);
+    if (!publicUrl) {
+      return { publicUrl: safeFallback, storageMode: 'data_url_fallback' };
+    }
+
+    return { publicUrl, storageMode: 'supabase_storage' };
+  } catch {
+    return { publicUrl: safeFallback, storageMode: 'data_url_fallback' };
+  }
 }
 
 export async function uploadCaptainAvatarToStorage(
@@ -154,43 +242,80 @@ export async function uploadCaptainAvatarToStorage(
   avatarUrl: string;
   storageMode: 'supabase_storage' | 'data_url_fallback';
 }> {
-  const safeFallback = sanitizeAvatarUrl(compressed.dataUrl);
+  const res = await uploadToTwsilhAssetsBucket(
+    compressed.blob,
+    compressed.dataUrl,
+    'captains',
+    captainHint,
+    'image/jpeg',
+    'jpg'
+  );
+  return { avatarUrl: res.publicUrl, storageMode: res.storageMode };
+}
 
-  if (!supabase || compressed.blob.size <= 0) {
-    return { avatarUrl: safeFallback, storageMode: 'data_url_fallback' };
-  }
-
-  try {
-    const cleanSlug =
-      captainHint
-        .replace(/[^a-zA-Z0-9_-]/g, '')
-        .slice(0, 24) || 'captain';
-    const rand = Math.random().toString(36).slice(2, 8);
-    const objectPath = `captains/${cleanSlug}-${Date.now()}-${rand}.jpg`;
-
-    const { error: uploadError } = await supabase.storage
-      .from(CAPTAIN_AVATAR_BUCKET)
-      .upload(objectPath, compressed.blob, {
-        contentType: 'image/jpeg',
-        cacheControl: '31536000',
-        upsert: true,
-      });
-
-    if (uploadError) {
-      return { avatarUrl: safeFallback, storageMode: 'data_url_fallback' };
+export async function uploadDriverLicenseToStorage(
+  file: File,
+  phoneHint = 'license'
+): Promise<
+  | {
+      ok: true;
+      publicUrl: string;
+      fileName: string;
+      storageMode: 'supabase_storage' | 'data_url_fallback';
     }
-
-    const { data } = supabase.storage
-      .from(CAPTAIN_AVATAR_BUCKET)
-      .getPublicUrl(objectPath);
-
-    const publicUrl = sanitizeAvatarUrl(data?.publicUrl);
-    if (!publicUrl) {
-      return { avatarUrl: safeFallback, storageMode: 'data_url_fallback' };
-    }
-
-    return { avatarUrl: publicUrl, storageMode: 'supabase_storage' };
-  } catch {
-    return { avatarUrl: safeFallback, storageMode: 'data_url_fallback' };
+  | { ok: false; error: string }
+> {
+  const compressed = await compressImageFile(file, 960, false);
+  if (!compressed.ok) {
+    return { ok: false, error: compressed.error };
   }
+  const uploaded = await uploadToTwsilhAssetsBucket(
+    compressed.blob,
+    compressed.dataUrl,
+    'licenses',
+    phoneHint,
+    'image/jpeg',
+    'jpg'
+  );
+  return {
+    ok: true,
+    publicUrl: uploaded.publicUrl,
+    fileName: compressed.fileName,
+    storageMode: uploaded.storageMode,
+  };
+}
+
+export async function uploadBrandLogoToStorage(
+  file: File
+): Promise<
+  | {
+      ok: true;
+      publicUrl: string;
+      fileName: string;
+      storageMode: 'supabase_storage' | 'data_url_fallback';
+    }
+  | { ok: false; error: string }
+> {
+  const compressed = await compressImageFile(file, 512, true);
+  if (!compressed.ok) {
+    return { ok: false, error: compressed.error };
+  }
+  const isSvg = compressed.dataUrl.startsWith('data:image/svg+xml');
+  const isPng = compressed.dataUrl.startsWith('data:image/png');
+  const contentType = isSvg ? 'image/svg+xml' : isPng ? 'image/png' : 'image/jpeg';
+  const ext = isSvg ? 'svg' : isPng ? 'png' : 'jpg';
+  const uploaded = await uploadToTwsilhAssetsBucket(
+    compressed.blob,
+    compressed.dataUrl,
+    'logos',
+    'twsilh-brand',
+    contentType,
+    ext
+  );
+  return {
+    ok: true,
+    publicUrl: uploaded.publicUrl,
+    fileName: compressed.fileName,
+    storageMode: uploaded.storageMode,
+  };
 }

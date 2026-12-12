@@ -28,8 +28,9 @@ const ALLOWED_IMAGE_MIME = new Set([
 
 export function resolveGsheetWebhookUrl(settingsUrl?: string): string {
   const fromSettings = (settingsUrl ?? '').trim();
-  const fromEnv = (import.meta.env.VITE_GSHEET_WEBHOOK_URL ?? '').trim();
-  const candidate = fromSettings || fromEnv;
+  const fromEnvPrimary = (import.meta.env.VITE_GOOGLE_SHEETS_WEBHOOK_URL ?? '').trim();
+  const fromEnvLegacy = (import.meta.env.VITE_GSHEET_WEBHOOK_URL ?? '').trim();
+  const candidate = fromSettings || fromEnvPrimary || fromEnvLegacy;
   return /^https:\/\/[^\s]+/i.test(candidate) ? candidate : '';
 }
 
@@ -187,21 +188,4 @@ export async function sendToGoogleSheets(
   }
 }
 
-export const GSHEET_APPS_SCRIPT_CODE = `function doPost(e) {
-  var ss = SpreadsheetApp.getActiveSpreadsheet();
-  var payload = JSON.parse(e.postData.contents || '{}');
-  var sheetName = payload.eventType || 'Twsila_Logs';
-  var sheet = ss.getSheetByName(sheetName) || ss.insertSheet(sheetName);
-  if (sheet.getLastRow() === 0) {
-    sheet.appendRow(['التاريخ', 'نوع الحدث', 'الاسم / المرجع', 'التفاصيل JSON']);
-  }
-  sheet.appendRow([
-    payload.timestamp || new Date().toISOString(),
-    payload.eventType || '',
-    payload.name || payload.driverName || payload.passengerName || payload.id || '',
-    JSON.stringify(payload)
-  ]);
-  return ContentService
-    .createTextOutput(JSON.stringify({ status: 'ok' }))
-    .setMimeType(ContentService.MimeType.JSON);
-}`;
+export { GOOGLE_APPS_SCRIPT_CODE_GS as GSHEET_APPS_SCRIPT_CODE } from '../services/googleSheetsSync';

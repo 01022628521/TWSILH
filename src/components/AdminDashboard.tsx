@@ -11,9 +11,11 @@ import {
   CreditCard,
   Database,
   Eye,
+  EyeOff,
   FileSpreadsheet,
   FlaskConical,
   ImagePlus,
+  KeyRound,
   Lock,
   Package,
   Percent,
@@ -24,8 +26,10 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Trash2,
   TrendingUp,
   Upload,
+  UserCheck,
   UserPlus,
   Users,
   Wallet,
@@ -39,15 +43,25 @@ import {
   getVehicleOption,
   isDriverWalletBlocked,
 } from '../data/kfsLocations';
-import { sanitizeAvatarUrl } from '../lib/avatarUpload';
 import {
-  GSHEET_APPS_SCRIPT_CODE,
-  readImageFileAsDataUrl,
-  resolveGsheetWebhookUrl,
-  sanitizeBrandLogoUrl,
-  sendToGoogleSheets,
-} from '../lib/gsheetsSync';
-import { SUPABASE_SETUP_SQL } from '../lib/supabaseSync';
+  sanitizeAvatarUrl,
+  uploadBrandLogoToStorage,
+} from '../lib/avatarUpload';
+import { sanitizeBrandLogoUrl } from '../lib/gsheetsSync';
+import {
+  GSHEET_TABS,
+  GOOGLE_APPS_SCRIPT_CODE_GS,
+  GsheetSyncStatusSnapshot,
+  flushGoogleSheetsQueue,
+  getGoogleSheetsSyncStatus,
+  resolveGoogleSheetsWebhookUrl,
+  subscribeGoogleSheetsSyncStatus,
+  testGoogleSheetsSync,
+} from '../services/googleSheetsSync';
+import {
+  SUPABASE_PRODUCTION_RLS_SQL,
+  SUPABASE_SETUP_SQL,
+} from '../lib/supabaseSync';
 import { QUEUE_TOPOLOGY_SPEC, SQL_SCHEMA_DDL } from '../notifications/schema';
 import {
   SelfTestCaseResult,
@@ -61,12 +75,14 @@ import {
   DriverDocStatus,
   PenaltyReasonType,
   PlatformSettings,
+  RegisteredAccount,
   RegistrationApprovalRequest,
   RegistrationAuditEntry,
   RevenueModel,
   RiderComplaint,
   StaffPermission,
   StaffProfile,
+  StaffRecord,
   SubscriptionCadence,
   SupportMessage,
   SupportThread,
@@ -135,6 +151,34 @@ interface AdminDashboardProps {
   onMarkSupportThreadReadByAdmin?: (threadId: string) => void;
   onResolveSupportThread?: (threadId: string) => void;
   onReopenSupportThread?: (threadId: string) => void;
+  accounts?: RegisteredAccount[];
+  onToggleAccountStatus?: (accountId: string, nextStatus: 'approved' | 'suspended') => void;
+  onCreateAdminStaff?: (payload: {
+    fullName: string;
+    phone: string;
+    password: string;
+    permission: StaffPermission;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onPromoteUserToAdmin?: (
+    accountId: string,
+    permission: StaffPermission
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onUpdateAdminPermission?: (
+    accountId: string,
+    permission: StaffPermission
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onRemoveAdminStaff?: (accountId: string) => Promise<{ ok: boolean; error?: string }>;
+  onChangeAdminPassword?: (payload: {
+    currentPassword: string;
+    newPassword: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  staffList?: StaffRecord[];
+  onCreateStaffRecord?: (payload: {
+    staffCode: string;
+    name: string;
+    permission: StaffPermission;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onDeleteStaffRecord?: (staffId: string) => Promise<{ ok: boolean; error?: string }>;
 }
 
 const PERMISSION_LABELS: Record<StaffPermission, string> = {
@@ -186,6 +230,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onMarkSupportThreadReadByAdmin,
   onResolveSupportThread,
   onReopenSupportThread,
+  accounts = [],
+  onToggleAccountStatus,
+  onCreateAdminStaff,
+  onPromoteUserToAdmin,
+  onUpdateAdminPermission,
+  onRemoveAdminStaff,
+  onChangeAdminPassword,
+  staffList = [],
+  onCreateStaffRecord,
+  onDeleteStaffRecord,
 }) => {
   const [draftSettings, setDraftSettings] = useState<PlatformSettings>(settings);
   const [settingsSavedMsg, setSettingsSavedMsg] = useState(false);
@@ -194,17 +248,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   // Brand Logo & Google Sheets customization state
   const [logoUrlInput, setLogoUrlInput] = useState(settings.brandLogoUrl || '');
   const [logoStatusMsg, setLogoStatusMsg] = useState<string | null>(null);
+  const [isUploadingLogo, setIsUploadingLogo] = useState(false);
+  const [newStaffCodeInput, setNewStaffCodeInput] = useState('');
+  const [newStaffNameInput, setNewStaffNameInput] = useState('');
+  const [newStaffPermInput, setNewStaffPermInput] = useState<StaffPermission>('review_drivers');
+  const [staffCodeMsg, setStaffCodeMsg] = useState<string | null>(null);
+  const [isSavingStaffCode, setIsSavingStaffCode] = useState(false);
   const [gsheetInput, setGsheetInput] = useState(settings.gsheetWebhookUrl || '');
   const [gsheetStatusMsg, setGsheetStatusMsg] = useState<string | null>(null);
   const [testingGsheet, setTestingGsheet] = useState(false);
   const [showAppsScript, setShowAppsScript] = useState(false);
   const [copiedAppsScript, setCopiedAppsScript] = useState(false);
+  const [gsheetSyncStatus, setGsheetSyncStatus] = useState<GsheetSyncStatusSnapshot>(() =>
+    getGoogleSheetsSyncStatus()
+  );
 
   // Driver document review modal
   const [reviewDriver, setReviewDriver] = useState<Driver | null>(null);
 
-  // Manual Registration Review Gate UI State
-  const [regTab, setRegTab] = useState<'pending' | 'approved' | 'rejected' | 'audit'>('pending');
+  // Manual Registration Review Gate & Users/Admin Staff UI State
+  const [regTab, setRegTab] = useState<'pending' | 'approved' | 'rejected' | 'accounts' | 'audit'>('pending');
   const [rejectTarget, setRejectTarget] = useState<RegistrationApprovalRequest | null>(null);
   const [rejectReason, setRejectReason] = useState('بيانات غير مكتملة أو مستند غير واضح');
   const [previewRegDoc, setPreviewRegDoc] = useState<RegistrationApprovalRequest | null>(null);
@@ -215,25 +278,57 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     approvalRequest?: RegistrationApprovalRequest;
   } | null>(null);
 
+  // Owner-only Add Admin Staff & Promote to Admin modals
+  const [showAddStaffModal, setShowAddStaffModal] = useState(false);
+  const [staffFullName, setStaffFullName] = useState('');
+  const [staffPhone, setStaffPhone] = useState('');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [staffConfirmPassword, setStaffConfirmPassword] = useState('');
+  const [staffPermission, setStaffPermission] = useState<StaffPermission>('review_drivers');
+  const [staffBusy, setStaffBusy] = useState(false);
+  const [staffError, setStaffError] = useState<string | null>(null);
+  const [promoteTarget, setPromoteTarget] = useState<RegisteredAccount | null>(null);
+  const [promotePermission, setPromotePermission] = useState<StaffPermission>('review_drivers');
+  const [promoteBusy, setPromoteBusy] = useState(false);
+
+  // Admin / Owner Change Password Card state
+  const [curPwd, setCurPwd] = useState('');
+  const [newPwd, setNewPwd] = useState('');
+  const [confirmNewPwd, setConfirmNewPwd] = useState('');
+  const [showChangePwd, setShowChangePwd] = useState(false);
+  const [pwdBusy, setPwdBusy] = useState(false);
+  const [pwdError, setPwdError] = useState<string | null>(null);
+  const [pwdSuccess, setPwdSuccess] = useState<string | null>(null);
+
   // Architecture / Schema & Self-Test Lab
   const [showEngineLab, setShowEngineLab] = useState(false);
   const [selfTestResults, setSelfTestResults] = useState<SelfTestCaseResult[] | null>(null);
   const [runningTests, setRunningTests] = useState(false);
   const [copiedSchemaDdl, setCopiedSchemaDdl] = useState(false);
+  const [copiedRlsSql, setCopiedRlsSql] = useState(false);
 
-  const activePermission: StaffPermission = staffProfile?.permission || 'full_admin';
+  const isOwner = Boolean(staffProfile?.isOwner);
+  const activePermission: StaffPermission = isOwner
+    ? 'full_admin'
+    : staffProfile?.permission || 'full_admin';
   const canEditSettings = activePermission === 'full_admin';
   const canManageWallets =
     activePermission === 'full_admin' || activePermission === 'orders_and_wallets';
   const canReviewDrivers =
     activePermission === 'full_admin' || activePermission === 'review_drivers';
-  const effectiveGsheetUrl = resolveGsheetWebhookUrl(settings.gsheetWebhookUrl);
+  const effectiveGsheetUrl = resolveGoogleSheetsWebhookUrl(settings.gsheetWebhookUrl);
 
   useEffect(() => {
     setDraftSettings(settings);
     setLogoUrlInput(settings.brandLogoUrl || '');
     setGsheetInput(settings.gsheetWebhookUrl || '');
   }, [settings]);
+
+  useEffect(() => {
+    return subscribeGoogleSheetsSyncStatus((snapshot) => {
+      setGsheetSyncStatus(snapshot);
+    });
+  }, []);
 
   // Top-up modal state
   const [topUpDriver, setTopUpDriver] = useState<Driver | null>(null);
@@ -416,17 +511,25 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleLogoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
+    e.target.value = '';
     if (!file) return;
-    const res = await readImageFileAsDataUrl(file, 480);
+    setIsUploadingLogo(true);
+    setLogoStatusMsg('جاري رفع الشعار إلى باكت twsilh-assets...');
+    const res = await uploadBrandLogoToStorage(file);
+    setIsUploadingLogo(false);
     if (!res.ok) {
       setLogoStatusMsg(res.error);
       return;
     }
-    const next = { ...settings, brandLogoUrl: res.dataUrl };
-    setLogoUrlInput(res.dataUrl);
+    const next = { ...settings, brandLogoUrl: res.publicUrl };
+    setLogoUrlInput(res.publicUrl);
     onSaveSettings(next);
-    setLogoStatusMsg(`تم تحديث شعار Twsila من الملف (${res.fileName}) وحفظه محلياً.`);
-    setTimeout(() => setLogoStatusMsg(null), 4000);
+    setLogoStatusMsg(
+      res.storageMode === 'supabase_storage'
+        ? `تم رفع شعار Twsilh (${res.fileName}) إلى Supabase Storage ومزامنته لحظياً.`
+        : `تم تحديث شعار Twsilh من الملف (${res.fileName}) وحفظه محلياً.`
+    );
+    setTimeout(() => setLogoStatusMsg(null), 4500);
   };
 
   const handleSaveLogoUrl = (e: React.FormEvent) => {
@@ -438,7 +541,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     onSaveSettings({ ...settings, brandLogoUrl: cleaned });
     setLogoStatusMsg(
-      cleaned ? 'تم تحديث شعار Twsila بالرابط الجديد بنجاح.' : 'تمت استعادة الشعار الافتراضي لـ Twsila.'
+      cleaned ? 'تم تحديث شعار Twsilh بالرابط الجديد بنجاح.' : 'تمت استعادة الشعار الافتراضي لـ Twsilh.'
     );
     setTimeout(() => setLogoStatusMsg(null), 4000);
   };
@@ -453,16 +556,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     const nextSettings = { ...settings, gsheetWebhookUrl: trimmed };
     onSaveSettings(nextSettings);
 
-    if (!trimmed) {
-      setGsheetStatusMsg('تم إزالة رابط Google Sheets — يعمل التطبيق الآن بالوضع المحلي الاحتياطي.');
+    const targetToTest = resolveGoogleSheetsWebhookUrl(trimmed);
+    if (!targetToTest) {
+      setGsheetStatusMsg('تم حفظ الوضع المحلي الاحتياطي (يمكنك تفعيل الربط بإضافة رابط Web App أو متغير البيئة).');
       return;
     }
 
     setTestingGsheet(true);
-    const res = await sendToGoogleSheets(trimmed, 'connection_test', {
-      name: staffProfile?.name || 'إدارة أحمد عبدالحميد',
-      action: 'اختبار ربط Google Sheets من لوحة الإدارة',
-    });
+    const res = await testGoogleSheetsSync(targetToTest);
+    setTestingGsheet(false);
+    setGsheetStatusMsg(res.message);
+  };
+
+  const handleQuickTestGsheetsNow = async () => {
+    const target = resolveGoogleSheetsWebhookUrl(gsheetInput.trim() || settings.gsheetWebhookUrl);
+    if (!target) {
+      setGsheetStatusMsg('يرجى إدخال رابط Google Apps Script Web App أو ضبط VITE_GOOGLE_SHEETS_WEBHOOK_URL أولاً.');
+      return;
+    }
+    setTestingGsheet(true);
+    await flushGoogleSheetsQueue(target);
+    const res = await testGoogleSheetsSync(target);
     setTestingGsheet(false);
     setGsheetStatusMsg(res.message);
   };
@@ -474,7 +588,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div>
           <div className="flex items-center gap-2 flex-wrap">
             <h1 className="text-xl sm:text-2xl font-black text-slate-950">
-              لوحة إدارة <span dir="ltr">Twsila</span> — إدارة أحمد عبدالحميد
+              لوحة إدارة <span dir="ltr">Twsilh</span> — إدارة أحمد عبدالحميد
             </h1>
             {staffProfile && (
               <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 text-lime-400 text-[11px] font-bold">
@@ -616,7 +730,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <AdminSupportInbox
           threads={supportThreads}
           messagesByThreadId={supportMessagesByThreadId}
-          adminName={staffProfile?.name || 'إدارة Twsila'}
+          adminName={staffProfile?.name || 'إدارة Twsilh'}
           onSendReply={onSendAdminSupportReply}
           onMarkThreadRead={(threadId) => onMarkSupportThreadReadByAdmin?.(threadId)}
           onResolveThread={(threadId) => onResolveSupportThread?.(threadId)}
@@ -733,17 +847,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
             <div>
               <h2 className="text-base font-extrabold text-slate-900">
-                بوابة مراجعة واعتماد الحسابات الجديدة (
+                المستخدمين والإدارة — فريق العمل واعتماد الحسابات (
                 {registrationRequests.filter((r) => r.status === 'pending_approval').length} معلّق)
               </h2>
               <p className="text-xs text-slate-500">
-                حظر التفعيل التلقائي لجميع الفئات — مراجعة بيانات الجهاز وIP والمستندات قبل منح الصلاحيات
+                مراجعة الطلبات الجديدة، إدارة حسابات الركاب والكباتن، وتعيين موظفي الإدارة من حساب المالك
               </p>
             </div>
           </div>
 
           <div className="flex flex-wrap items-center gap-2">
-            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
+            <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl flex-wrap">
               <button
                 type="button"
                 onClick={() => setRegTab('pending')}
@@ -773,6 +887,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
               <button
                 type="button"
+                onClick={() => setRegTab('accounts')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
+                  regTab === 'accounts' ? 'bg-slate-950 text-lime-400' : 'text-slate-600'
+                }`}
+              >
+                المستخدمين والإدارة ({accounts.length})
+              </button>
+              <button
+                type="button"
                 onClick={() => setRegTab('audit')}
                 className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
                   regTab === 'audit' ? 'bg-slate-900 text-white' : 'text-slate-600'
@@ -781,6 +904,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 سجل التدقيق ({registrationAuditLog.length})
               </button>
             </div>
+
+            {isOwner && onCreateAdminStaff && (
+              <button
+                type="button"
+                onClick={() => {
+                  setRegTab('accounts');
+                  setStaffFullName('');
+                  setStaffPhone('');
+                  setStaffPassword('');
+                  setStaffConfirmPassword('');
+                  setStaffPermission('review_drivers');
+                  setStaffError(null);
+                  setShowAddStaffModal(true);
+                }}
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer whitespace-nowrap"
+              >
+                <UserPlus className="w-4 h-4" />
+                <span>إضافة موظف إدارة جديد</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -792,7 +935,337 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
 
-        {regTab === 'audit' ? (
+        {regTab === 'accounts' ? (
+          <div className="divide-y divide-slate-200">
+            {/* Admin & Owner Team Roster */}
+            <div className="p-4 sm:px-5 bg-slate-50/70 space-y-3">
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                <div>
+                  <h3 className="text-sm font-black text-slate-950 flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                    <span>إدارة فريق العمل والمشرفين (Admin Team)</span>
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    {isOwner
+                      ? 'بصفتك مالك المنصة، يمكنك إضافة مشرفين جدد، ترقية المستخدمين، تعديل الصلاحيات، أو سحب صلاحية الإدارة.'
+                      : 'تُدار صلاحيات فريق العمل وإضافة المشرفين حصرياً من حساب المالك الرئيسي.'}
+                  </p>
+                </div>
+                {isOwner && onCreateAdminStaff && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStaffFullName('');
+                      setStaffPhone('');
+                      setStaffPassword('');
+                      setStaffConfirmPassword('');
+                      setStaffPermission('review_drivers');
+                      setStaffError(null);
+                      setShowAddStaffModal(true);
+                    }}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] text-xs font-black cursor-pointer shrink-0"
+                  >
+                    <UserPlus className="w-3.5 h-3.5" />
+                    <span>إضافة موظف إدارة جديد</span>
+                  </button>
+                )}
+              </div>
+
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
+                {accounts
+                  .filter((a) => a.role === 'owner' || a.role === 'admin')
+                  .map((staffAcc) => {
+                    const isOwnerAcc = staffAcc.role === 'owner';
+                    const permLabel =
+                      PERMISSION_LABELS[staffAcc.permission || 'full_admin'];
+                    return (
+                      <div
+                        key={staffAcc.id}
+                        className={`p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs ${
+                          isOwnerAcc
+                            ? 'bg-[#0B0F19] text-white border-slate-800'
+                            : 'bg-white text-slate-900 border-slate-200'
+                        }`}
+                      >
+                        <div className="space-y-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span
+                              className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                isOwnerAcc
+                                  ? 'bg-[#A6E22E] text-[#0F172A]'
+                                  : 'bg-slate-900 text-[#A6E22E]'
+                              }`}
+                            >
+                              {isOwnerAcc ? 'المالك (Owner)' : 'مشرف (Admin)'}
+                            </span>
+                            <span className="font-black truncate">{staffAcc.fullName}</span>
+                            <span
+                              dir="ltr"
+                              className={`font-mono-num ${
+                                isOwnerAcc ? 'text-slate-300' : 'text-slate-600'
+                              }`}
+                            >
+                              {staffAcc.phone}
+                            </span>
+                          </div>
+                          <div
+                            className={`text-[11px] ${
+                              isOwnerAcc ? 'text-slate-400' : 'text-slate-500'
+                            }`}
+                          >
+                            {isOwnerAcc ? 'كامل الصلاحيات — المالك الرئيسي للمنصة' : permLabel}
+                          </div>
+                        </div>
+
+                        {!isOwnerAcc && isOwner && (
+                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+                            {onUpdateAdminPermission && (
+                              <select
+                                value={staffAcc.permission || 'full_admin'}
+                                onChange={(e) =>
+                                  void onUpdateAdminPermission(
+                                    staffAcc.id,
+                                    e.target.value as StaffPermission
+                                  )
+                                }
+                                className="h-8 px-2 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-800"
+                              >
+                                <option value="review_drivers">مراجعة الكباتن</option>
+                                <option value="orders_and_wallets">الطلبات والمحافظ</option>
+                                <option value="full_admin">إدارة شاملة</option>
+                              </select>
+                            )}
+                            {onRemoveAdminStaff && (
+                              <button
+                                type="button"
+                                onClick={() => void onRemoveAdminStaff(staffAcc.id)}
+                                className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-bold cursor-pointer"
+                                title="حذف من فريق الإدارة"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                                <span>إزالة</span>
+                              </button>
+                            )}
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })}
+              </div>
+
+              {/* Supabase `staff` Table Codes Manager */}
+              {onCreateStaffRecord && (
+                <div className="pt-3 mt-3 border-t border-slate-200 space-y-3">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <div>
+                      <h4 className="text-xs font-black text-slate-950 flex items-center gap-1.5">
+                        <KeyRound className="w-3.5 h-3.5 text-[#4D7805]" />
+                        <span>أكواد دخول الموظفين السريعة (جدول staff في Supabase)</span>
+                      </h4>
+                      <p className="text-[11px] text-slate-500">
+                        تُستخدم هذه الأكواد مع الاسم للدخول المباشر عبر تبويب &quot;موظف&quot; في شاشة الدخول.
+                      </p>
+                    </div>
+                  </div>
+
+                  {canEditSettings && (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        const cleanCode = newStaffCodeInput.trim();
+                        const cleanName = newStaffNameInput.trim();
+                        if (cleanCode.length < 2 || cleanName.length < 2) {
+                          setStaffCodeMsg('يرجى كتابة كود الموظف واسم الموظف (حرفين على الأقل).');
+                          return;
+                        }
+                        setIsSavingStaffCode(true);
+                        setStaffCodeMsg(null);
+                        const res = await onCreateStaffRecord({
+                          staffCode: cleanCode,
+                          name: cleanName,
+                          permission: newStaffPermInput,
+                        });
+                        setIsSavingStaffCode(false);
+                        if (!res.ok) {
+                          setStaffCodeMsg(res.error || 'تعذر حفظ كود الموظف.');
+                          return;
+                        }
+                        setNewStaffCodeInput('');
+                        setNewStaffNameInput('');
+                        setStaffCodeMsg('تمت إضافة كود الموظف ومزامنته مع Supabase بنجاح.');
+                        setTimeout(() => setStaffCodeMsg(null), 3500);
+                      }}
+                      className="grid grid-cols-1 sm:grid-cols-12 gap-2"
+                    >
+                      <input
+                        type="text"
+                        value={newStaffCodeInput}
+                        onChange={(e) => setNewStaffCodeInput(e.target.value)}
+                        placeholder="كود الموظف (staff_code)"
+                        dir="ltr"
+                        className="sm:col-span-3 h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono-num font-bold text-right"
+                      />
+                      <input
+                        type="text"
+                        value={newStaffNameInput}
+                        onChange={(e) => setNewStaffNameInput(e.target.value)}
+                        placeholder="اسم الموظف الكامل"
+                        className="sm:col-span-4 h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-bold"
+                      />
+                      <select
+                        value={newStaffPermInput}
+                        onChange={(e) => setNewStaffPermInput(e.target.value as StaffPermission)}
+                        className="sm:col-span-3 h-10 px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
+                      >
+                        <option value="review_drivers">مراجعة الكباتن</option>
+                        <option value="orders_and_wallets">الطلبات والمحافظ</option>
+                        <option value="full_admin">إدارة شاملة</option>
+                      </select>
+                      <button
+                        type="submit"
+                        disabled={isSavingStaffCode}
+                        className="sm:col-span-2 h-10 px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
+                      >
+                        {isSavingStaffCode ? 'جاري الحفظ...' : 'إضافة كود'}
+                      </button>
+                    </form>
+                  )}
+
+                  {staffCodeMsg && (
+                    <p className="text-[11px] font-bold text-slate-800 bg-white border border-slate-200 rounded-lg px-3 py-1.5">
+                      {staffCodeMsg}
+                    </p>
+                  )}
+
+                  {staffList.length > 0 && (
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {staffList.map((st) => (
+                        <div
+                          key={st.id}
+                          className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2 text-xs"
+                        >
+                          <div className="min-w-0">
+                            <div className="font-black text-slate-900 flex items-center gap-1.5 flex-wrap">
+                              <span
+                                dir="ltr"
+                                className="px-2 py-0.5 rounded bg-slate-900 text-[#A6E22E] font-mono-num text-[10px]"
+                              >
+                                {st.staffCode}
+                              </span>
+                              <span className="truncate">{st.name}</span>
+                            </div>
+                            <div className="text-[10px] text-slate-500 mt-0.5">
+                              {PERMISSION_LABELS[st.permission]} · {st.isActive ? 'نشط' : 'موقوف'}
+                            </div>
+                          </div>
+                          {canEditSettings && onDeleteStaffRecord && (
+                            <button
+                              type="button"
+                              onClick={() => void onDeleteStaffRecord(st.id)}
+                              className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-bold cursor-pointer shrink-0"
+                            >
+                              <Trash2 className="w-3.5 h-3.5" />
+                              <span>حذف</span>
+                            </button>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Registered Riders & Captains Accounts */}
+            {accounts.filter((a) => a.role !== 'owner' && a.role !== 'admin').length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                لا توجد حسابات ركاب أو كباتن مسجلة بعد.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                {accounts
+                  .filter((a) => a.role !== 'owner' && a.role !== 'admin')
+                  .map((acc) => {
+                    const statusPill =
+                      acc.status === 'approved'
+                        ? 'bg-emerald-100 text-emerald-800'
+                        : acc.status === 'pending_approval'
+                        ? 'bg-amber-100 text-amber-800'
+                        : 'bg-rose-100 text-rose-800';
+                    const statusText =
+                      acc.status === 'approved'
+                        ? 'مفعل'
+                        : acc.status === 'pending_approval'
+                        ? 'قيد المراجعة'
+                        : acc.status === 'rejected'
+                        ? 'مرفوض'
+                        : 'موقوف';
+                    return (
+                      <div
+                        key={acc.id}
+                        className="p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs"
+                      >
+                        <div className="space-y-1">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="px-2 py-0.5 rounded bg-slate-900 text-lime-400 text-[10px] font-black">
+                              {acc.role === 'captain' ? 'كابتن' : 'راكب'}
+                            </span>
+                            <span className="font-black text-slate-900">{acc.fullName}</span>
+                            <span dir="ltr" className="font-mono-num text-slate-600">
+                              {acc.phone}
+                            </span>
+                            <span className={`px-2 py-0.5 rounded text-[10px] font-black ${statusPill}`}>
+                              {statusText}
+                            </span>
+                          </div>
+                          <div className="text-[11px] text-slate-500 font-mono-num">
+                            ID: {acc.id} · أُنشئ في {acc.createdAt}
+                          </div>
+                        </div>
+
+                        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                          {isOwner && onPromoteUserToAdmin && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setPromoteTarget(acc);
+                                setPromotePermission('review_drivers');
+                              }}
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
+                            >
+                              <UserCheck className="w-3.5 h-3.5" />
+                              <span>ترقية إلى مشرف (Admin)</span>
+                            </button>
+                          )}
+                          {onToggleAccountStatus && (
+                            <>
+                              {acc.status === 'approved' ? (
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleAccountStatus(acc.id, 'suspended')}
+                                  className="px-3 py-1.5 rounded-lg bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer"
+                                >
+                                  إيقاف الحساب
+                                </button>
+                              ) : (
+                                <button
+                                  type="button"
+                                  onClick={() => onToggleAccountStatus(acc.id, 'approved')}
+                                  className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer"
+                                >
+                                  {acc.status === 'suspended' ? 'إعادة التفعيل' : 'اعتماد وتفعيل'}
+                                </button>
+                              )}
+                            </>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })}
+              </div>
+            )}
+          </div>
+        ) : regTab === 'audit' ? (
           registrationAuditLog.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
               لا توجد سجلات تدقيق تسجيل بعد — سيتم تسجيل كل عملية إرسال واعتماد ورفض وحظر أمني هنا.
@@ -1372,6 +1845,137 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
           </form>
+
+          {onChangeAdminPassword && (
+            <div className="pt-4 border-t border-slate-200 space-y-3">
+              <div className="flex items-center gap-2">
+                <KeyRound className="w-4 h-4 text-slate-900" />
+                <h3 className="text-sm font-black text-slate-900">تغيير كلمة المرور</h3>
+              </div>
+              <p className="text-[11px] text-slate-500">
+                تحديث كلمة مرور حسابك الإداري ({staffProfile?.name || 'أحمد عبدالحميد'}) بأمان.
+              </p>
+
+              <form
+                onSubmit={async (e) => {
+                  e.preventDefault();
+                  setPwdError(null);
+                  setPwdSuccess(null);
+                  if (newPwd.length < 6) {
+                    setPwdError('كلمة المرور الجديدة يجب أن تكون 6 أحرف على الأقل.');
+                    return;
+                  }
+                  if (newPwd !== confirmNewPwd) {
+                    setPwdError('تأكيد كلمة المرور الجديدة غير متطابق.');
+                    return;
+                  }
+                  setPwdBusy(true);
+                  const res = await onChangeAdminPassword({
+                    currentPassword: curPwd,
+                    newPassword: newPwd,
+                  });
+                  setPwdBusy(false);
+                  if (!res.ok) {
+                    setPwdError(res.error || 'تعذر تحديث كلمة المرور.');
+                    return;
+                  }
+                  setCurPwd('');
+                  setNewPwd('');
+                  setConfirmNewPwd('');
+                  setPwdSuccess('تم تغيير كلمة المرور بنجاح وحفظها في قاعدة البيانات.');
+                }}
+                className="space-y-2.5"
+              >
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    كلمة المرور الحالية
+                  </label>
+                  <div className="relative">
+                    <input
+                      type={showChangePwd ? 'text' : 'password'}
+                      required
+                      value={curPwd}
+                      onChange={(e) => {
+                        setCurPwd(e.target.value);
+                        setPwdError(null);
+                      }}
+                      placeholder="••••••••"
+                      dir="ltr"
+                      autoComplete="current-password"
+                      className="w-full h-10 pl-9 pr-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-right focus:bg-white focus:outline-none focus:border-slate-900"
+                    />
+                    <button
+                      type="button"
+                      onClick={() => setShowChangePwd((v) => !v)}
+                      className="absolute left-2.5 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
+                    >
+                      {showChangePwd ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
+                    </button>
+                  </div>
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    كلمة المرور الجديدة (6 أحرف على الأقل)
+                  </label>
+                  <input
+                    type={showChangePwd ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={newPwd}
+                    onChange={(e) => {
+                      setNewPwd(e.target.value);
+                      setPwdError(null);
+                    }}
+                    placeholder="••••••••"
+                    dir="ltr"
+                    autoComplete="new-password"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-right focus:bg-white focus:outline-none focus:border-slate-900"
+                  />
+                </div>
+
+                <div>
+                  <label className="block text-[11px] font-bold text-slate-700 mb-1">
+                    تأكيد كلمة المرور الجديدة
+                  </label>
+                  <input
+                    type={showChangePwd ? 'text' : 'password'}
+                    required
+                    minLength={6}
+                    value={confirmNewPwd}
+                    onChange={(e) => {
+                      setConfirmNewPwd(e.target.value);
+                      setPwdError(null);
+                    }}
+                    placeholder="••••••••"
+                    dir="ltr"
+                    autoComplete="new-password"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-right focus:bg-white focus:outline-none focus:border-slate-900"
+                  />
+                </div>
+
+                {pwdError && (
+                  <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] font-bold text-rose-700">
+                    {pwdError}
+                  </div>
+                )}
+                {pwdSuccess && (
+                  <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-[11px] font-bold text-emerald-800 flex items-center gap-1.5">
+                    <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+                    <span>{pwdSuccess}</span>
+                  </div>
+                )}
+
+                <button
+                  type="submit"
+                  disabled={pwdBusy}
+                  className="w-full h-10 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
+                >
+                  {pwdBusy ? 'جاري التحديث...' : 'حفظ كلمة المرور الجديدة'}
+                </button>
+              </form>
+            </div>
+          )}
         </section>
 
         {/* Drivers & Wallet Management Table */}
@@ -1416,6 +2020,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   );
                   const vehicleOpt = getVehicleOption(driver.vehicleType);
                   const docStatus = driver.docStatus || 'verified';
+                  const isVerified = driver.isVerified ?? docStatus === 'verified';
                   return (
                     <tr key={driver.id} className="hover:bg-slate-50/80 transition-colors">
                       <td className="py-3 px-4">
@@ -1424,7 +2029,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             avatarUrl={driver.avatarUrl}
                             name={driver.name}
                             size="sm"
-                            verified={docStatus === 'verified'}
+                            verified={isVerified}
                             onClick={
                               driver.avatarUrl
                                 ? () =>
@@ -1459,29 +2064,41 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         <div className="flex flex-col items-start gap-1">
                           <span
                             className={`text-[11px] font-bold ${
-                              docStatus === 'verified'
+                              isVerified
                                 ? 'text-emerald-700'
                                 : docStatus === 'rejected'
                                 ? 'text-rose-600'
                                 : 'text-amber-700'
                             }`}
                           >
-                            {docStatus === 'verified'
+                            {isVerified
                               ? 'مستند موثق'
                               : docStatus === 'rejected'
                               ? 'مستند مرفوض'
-                              : 'قيد المراجعة'}
+                              : 'بانتظار التوثيق'}
                           </span>
-                          {canReviewDrivers && (
-                            <button
-                              type="button"
-                              onClick={() => setReviewDriver(driver)}
-                              className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700 hover:text-slate-950 underline cursor-pointer"
-                            >
-                              <Eye className="w-3 h-3" />
-                              <span>مراجعة الرخصة</span>
-                            </button>
-                          )}
+                          <div className="flex items-center gap-1.5 flex-wrap">
+                            {canReviewDrivers && (
+                              <button
+                                type="button"
+                                onClick={() => setReviewDriver(driver)}
+                                className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700 hover:text-slate-950 underline cursor-pointer"
+                              >
+                                <Eye className="w-3 h-3" />
+                                <span>مراجعة الرخصة</span>
+                              </button>
+                            )}
+                            {canReviewDrivers && !isVerified && (
+                              <button
+                                type="button"
+                                onClick={() => onReviewDriverDoc(driver.id, 'verified')}
+                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] text-[10px] font-black cursor-pointer"
+                              >
+                                <BadgeCheck className="w-3 h-3" />
+                                <span>توثيق الكابتن</span>
+                              </button>
+                            )}
+                          </div>
                         </div>
                       </td>
                       <td className="py-3 px-3">
@@ -1642,7 +2259,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="flex items-center gap-2">
               <ImagePlus className="w-5 h-5 text-slate-800" />
               <h2 className="text-base font-extrabold text-slate-900">
-                تخصيص شعار التطبيق (Twsila)
+                تخصيص شعار التطبيق (Twsilh)
               </h2>
             </div>
             {settings.brandLogoUrl && canEditSettings && (
@@ -1669,11 +2286,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="space-y-3">
             <label className="flex items-center justify-center gap-2 h-11 px-4 rounded-xl border-2 border-dashed border-slate-300 bg-slate-50 hover:bg-slate-100 text-xs font-extrabold text-slate-800 cursor-pointer transition-colors">
               <Upload className="w-4 h-4" />
-              <span>رفع لوجو جديد من جهازك (PNG / JPG / SVG)</span>
+              <span>
+                {isUploadingLogo
+                  ? 'جاري رفع الشعار إلى twsilh-assets...'
+                  : 'رفع لوجو جديد من جهازك (يرفع إلى twsilh-assets)'}
+              </span>
               <input
                 type="file"
                 accept="image/png,image/jpeg,image/webp,image/svg+xml"
-                disabled={!canEditSettings}
+                disabled={!canEditSettings || isUploadingLogo}
                 onChange={handleLogoFileUpload}
                 className="sr-only"
               />
@@ -1708,27 +2329,65 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
         {/* Google Sheets Web App Integration Card */}
         <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
-          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+          <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3 flex-wrap">
             <div className="flex items-center gap-2">
               <FileSpreadsheet className="w-5 h-5 text-emerald-600" />
               <h2 className="text-base font-extrabold text-slate-900">
-                الربط المباشر مع Google Sheets
+                المزامنة اللحظية مع Google Sheets (7 تبويبات عربية)
               </h2>
             </div>
             <span
               className={`text-[11px] font-extrabold px-2.5 py-1 rounded-lg border ${
-                effectiveGsheetUrl
-                  ? 'bg-lime-50 text-lime-900 border-lime-300'
-                  : 'bg-slate-100 text-slate-600 border-slate-200'
+                !effectiveGsheetUrl
+                  ? 'bg-slate-100 text-slate-600 border-slate-200'
+                  : gsheetSyncStatus.pendingCount > 0 || gsheetSyncStatus.state === 'queued'
+                  ? 'bg-amber-50 text-amber-800 border-amber-300'
+                  : gsheetSyncStatus.state === 'error'
+                  ? 'bg-rose-50 text-rose-800 border-rose-300'
+                  : 'bg-lime-50 text-lime-900 border-lime-300'
               }`}
             >
-              {effectiveGsheetUrl ? 'مُفعّل (Google Sheets)' : 'وضع محلي احتياطي'}
+              {!effectiveGsheetUrl
+                ? 'وضع محلي احتياطي'
+                : gsheetSyncStatus.pendingCount > 0
+                ? `في انتظار المزامنة (${gsheetSyncStatus.pendingCount})`
+                : gsheetSyncStatus.state === 'syncing'
+                ? 'جاري المزامنة...'
+                : 'متصل لحظياً'}
             </span>
           </div>
 
+          <div className="grid grid-cols-2 sm:grid-cols-3 gap-2 text-[11px] bg-slate-50 border border-slate-200 rounded-xl p-3">
+            <div>
+              <span className="text-slate-500 block">حالة الطابور المحلي</span>
+              <span className="font-extrabold text-slate-900 font-mono-num">
+                {gsheetSyncStatus.pendingCount} سجل معلق
+              </span>
+            </div>
+            <div>
+              <span className="text-slate-500 block">آخر مزامنة ناجحة</span>
+              <span className="font-extrabold text-slate-900 font-mono-num">
+                {gsheetSyncStatus.lastSyncAt
+                  ? new Date(gsheetSyncStatus.lastSyncAt).toLocaleTimeString('ar-EG', {
+                      hour: '2-digit',
+                      minute: '2-digit',
+                      second: '2-digit',
+                    })
+                  : 'لم تتم بعد'}
+              </span>
+            </div>
+            <div className="col-span-2 sm:col-span-1">
+              <span className="text-slate-500 block">آخر تبويب محدّث</span>
+              <span className="font-extrabold text-slate-900 truncate block">
+                {gsheetSyncStatus.lastSheetName || '—'}
+              </span>
+            </div>
+          </div>
+
           <p className="text-xs text-slate-600 leading-relaxed">
-            يتم إرسال تسجيلات الركاب، الكباتن، مستندات الرخص، الرحلات، وشحن المحافظ تلقائياً إلى
-            جدول Google Sheets عبر رابط Web App (مع حفظ احتياطي محلي في المتصفح دائماً).
+            يتم إرسال كل حركات المستخدمين والكباتن، الطلبات والرحلات، عروض الأسعار، نقاط الجزاء،
+            محادثات الطلبات، تذاكر الدعم، والسجل المالي لحظياً إلى Google Sheets مع حفظ تلقائي في
+            طابور إعادة المحاولة عند انقطاع الشبكة.
           </p>
 
           <form onSubmit={handleSaveAndTestGsheets} className="space-y-3">
@@ -1737,7 +2396,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               value={gsheetInput}
               disabled={!canEditSettings}
               onChange={(e) => setGsheetInput(e.target.value)}
-              placeholder="https://script.google.com/macros/s/.../exec"
+              placeholder="https://script.google.com/macros/s/.../exec (أو عبر VITE_GOOGLE_SHEETS_WEBHOOK_URL)"
               dir="ltr"
               className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-mono-num text-right focus:bg-white focus:outline-none focus:border-slate-950"
             />
@@ -1747,14 +2406,23 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 disabled={!canEditSettings || testingGsheet}
                 className="h-10 px-4 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
               >
-                {testingGsheet ? 'جاري اختبار الاتصال...' : 'حفظ واختبار الاتصال'}
+                {testingGsheet ? 'جاري المزامنة...' : 'حفظ وربط'}
+              </button>
+              <button
+                type="button"
+                onClick={handleQuickTestGsheetsNow}
+                disabled={testingGsheet}
+                className="h-10 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-lime-400 text-xs font-black cursor-pointer inline-flex items-center gap-1.5"
+              >
+                <RefreshCw className={`w-3.5 h-3.5 ${testingGsheet ? 'animate-spin' : ''}`} />
+                <span>اختبار الربط والمزامنة الآن</span>
               </button>
               <button
                 type="button"
                 onClick={() => setShowAppsScript((v) => !v)}
                 className="h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-800 text-xs font-bold cursor-pointer"
               >
-                {showAppsScript ? 'إخفاء كود Apps Script' : 'عرض كود Apps Script الجاهز'}
+                {showAppsScript ? 'إخفاء Code.gs والدليل' : 'عرض كود Code.gs وخطوات الربط'}
               </button>
             </div>
           </form>
@@ -1765,34 +2433,52 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </p>
           )}
 
+          <div className="flex flex-wrap gap-1.5 text-[11px] text-slate-600 pt-1">
+            {Object.values(GSHEET_TABS).map((tabName) => (
+              <span
+                key={tabName}
+                className="px-2 py-0.5 rounded-md bg-slate-100 border border-slate-200 font-bold text-slate-700"
+              >
+                {tabName}
+              </span>
+            ))}
+          </div>
+
           {showAppsScript && (
-            <div className="space-y-2 bg-slate-950 text-slate-100 rounded-xl p-3 border border-slate-800">
-              <div className="flex items-center justify-between">
+            <div className="space-y-3 bg-slate-950 text-slate-100 rounded-xl p-4 border border-slate-800">
+              <div className="space-y-1.5 text-[11px] text-slate-300 border-b border-slate-800 pb-3">
+                <p className="font-black text-lime-400">خطوات الربط السريع في 4 خطوات:</p>
+                <p>1. افتح ملف Google Sheet جديد ثم من القائمة العلوية اختر: الإضافات (Extensions) ← Apps Script.</p>
+                <p>2. امسح الكود الموجود والصق كود Code.gs بالأسفل ثم اضغط حفظ (Ctrl+S).</p>
+                <p>3. اضغط نشر (Deploy) ← نشر جديد (New deployment) ← اختر نوع Web app ← Execute as: Me ← Who has access: Anyone.</p>
+                <p>4. انسخ رابط Web App (/exec) والصقه في الحقل بالأعلى أو في متغير البيئة VITE_GOOGLE_SHEETS_WEBHOOK_URL.</p>
+              </div>
+              <div className="flex items-center justify-between gap-2">
                 <span className="text-[11px] font-bold text-lime-400">
-                  الصق هذا الكود في Google Apps Script ثم انشره كـ Web App
+                  كود Google Apps Script الكامل (Code.gs) — ينشئ الـ 7 تبويبات تلقائياً
                 </span>
                 <button
                   type="button"
                   onClick={async () => {
                     try {
-                      await navigator.clipboard.writeText(GSHEET_APPS_SCRIPT_CODE);
+                      await navigator.clipboard.writeText(GOOGLE_APPS_SCRIPT_CODE_GS);
                       setCopiedAppsScript(true);
                       setTimeout(() => setCopiedAppsScript(false), 2500);
                     } catch {
                       // ignore
                     }
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold cursor-pointer"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold cursor-pointer shrink-0"
                 >
                   {copiedAppsScript ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
-                  <span>{copiedAppsScript ? 'تم النسخ' : 'نسخ الكود'}</span>
+                  <span>{copiedAppsScript ? 'تم النسخ' : 'نسخ Code.gs'}</span>
                 </button>
               </div>
               <pre
                 dir="ltr"
-                className="text-[10px] leading-relaxed overflow-x-auto text-slate-300 font-mono-num"
+                className="text-[10px] leading-relaxed overflow-x-auto max-h-80 text-slate-300 font-mono-num"
               >
-                {GSHEET_APPS_SCRIPT_CODE}
+                {GOOGLE_APPS_SCRIPT_CODE_GS}
               </pre>
             </div>
           )}
@@ -2468,22 +3154,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
-            {reviewDriver.licenseImageDataUrl ? (
-              <div className="space-y-1.5">
-                <div className="text-xs font-bold text-slate-700">
-                  الملف المرفق: {reviewDriver.licenseFileName || 'صورة الرخصة / البطاقة'}
+            {(() => {
+              const docImageSrc = sanitizeAvatarUrl(
+                reviewDriver.licenseDocUrl || reviewDriver.licenseImageDataUrl
+              );
+              return docImageSrc ? (
+                <div className="space-y-1.5">
+                  <div className="text-xs font-bold text-slate-700">
+                    الملف المرفق: {reviewDriver.licenseFileName || 'صورة الرخصة / البطاقة'}
+                  </div>
+                  <img
+                    src={docImageSrc}
+                    alt={`مستند كابتن ${reviewDriver.name}`}
+                    referrerPolicy="no-referrer"
+                    className="w-full max-h-72 object-contain rounded-xl border border-slate-200 bg-slate-950"
+                  />
                 </div>
-                <img
-                  src={reviewDriver.licenseImageDataUrl}
-                  alt={`مستند كابتن ${reviewDriver.name}`}
-                  className="w-full max-h-72 object-contain rounded-xl border border-slate-200 bg-slate-950"
-                />
-              </div>
-            ) : (
-              <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
-                لم يقم هذا الكابتن برفع صورة رخصة إضافية (حساب مُعتمد مبدئياً).
-              </div>
-            )}
+              ) : (
+                <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
+                  لم يقم هذا الكابتن برفع صورة رخصة إضافية (حساب مُعتمد مبدئياً).
+                </div>
+              );
+            })()}
 
             <div className="grid grid-cols-3 gap-2 pt-1">
               <button
@@ -2683,7 +3375,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     const req = zoomAvatarTarget.approvalRequest!;
                     setZoomAvatarTarget(null);
                     setRejectTarget(req);
-                    setRejectReason('الصورة الشخصية غير واضحة أو لا تطابق شروط Twsila');
+                    setRejectReason('الصورة الشخصية غير واضحة أو لا تطابق شروط Twsilh');
                   }}
                   className="h-11 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
@@ -2849,6 +3541,40 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </pre>
               </div>
             </div>
+
+            <div className="space-y-2 pt-2 border-t border-slate-800">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
+                <h3 className="text-xs font-black text-lime-400">
+                  Supabase Production Row-Level Security (RLS) Policies — عزل البيانات الصارم
+                </h3>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    try {
+                      await navigator.clipboard.writeText(SUPABASE_PRODUCTION_RLS_SQL);
+                      setCopiedRlsSql(true);
+                      setTimeout(() => setCopiedRlsSql(false), 2500);
+                    } catch {
+                      // ignore
+                    }
+                  }}
+                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+                >
+                  {copiedRlsSql ? (
+                    <Check className="w-3.5 h-3.5" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  <span>{copiedRlsSql ? 'تم نسخ سياسات RLS' : 'نسخ Supabase RLS SQL'}</span>
+                </button>
+              </div>
+              <pre
+                dir="ltr"
+                className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-[10px] leading-relaxed text-emerald-200 font-mono-num max-h-72 overflow-auto"
+              >
+                {SUPABASE_PRODUCTION_RLS_SQL}
+              </pre>
+            </div>
           </div>
         )}
       </section>
@@ -2961,6 +3687,210 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setManualPenaltyDriver(null)}
+                className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
+              >
+                إلغاء
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Owner-Only Modal: Add New Admin Staff */}
+      {showAddStaffModal && isOwner && onCreateAdminStaff && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <UserPlus className="w-5 h-5 text-slate-900" />
+                <h3 className="text-base font-black text-slate-900">إضافة موظف إدارة جديد</h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAddStaffModal(false)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form
+              onSubmit={async (e) => {
+                e.preventDefault();
+                if (staffPassword !== staffConfirmPassword) {
+                  setStaffError('كلمتا المرور غير متطابقتين.');
+                  return;
+                }
+                setStaffError(null);
+                setStaffBusy(true);
+                const res = await onCreateAdminStaff({
+                  fullName: staffFullName,
+                  phone: staffPhone,
+                  password: staffPassword,
+                  permission: staffPermission,
+                });
+                setStaffBusy(false);
+                if (!res.ok) {
+                  setStaffError(res.error || 'تعذر إضافة موظف الإدارة.');
+                  return;
+                }
+                setShowAddStaffModal(false);
+              }}
+              className="space-y-3 text-xs"
+            >
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">اسم الموظف الكامل</label>
+                <input
+                  type="text"
+                  required
+                  value={staffFullName}
+                  onChange={(e) => setStaffFullName(e.target.value)}
+                  placeholder="مثال: كريم مصطفى"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 font-semibold focus:bg-white focus:outline-none focus:border-slate-900"
+                />
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">رقم الموبايل</label>
+                <input
+                  type="tel"
+                  required
+                  value={staffPhone}
+                  onChange={(e) => setStaffPhone(e.target.value)}
+                  placeholder="01012345678"
+                  dir="ltr"
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 font-mono-num font-bold text-right focus:bg-white focus:outline-none focus:border-slate-900"
+                />
+              </div>
+
+              <div className="grid grid-cols-2 gap-2.5">
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">
+                    كلمة المرور (6 أحرف فأكثر)
+                  </label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={staffPassword}
+                    onChange={(e) => setStaffPassword(e.target.value)}
+                    placeholder="••••••"
+                    dir="ltr"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 font-bold text-right focus:bg-white focus:outline-none focus:border-slate-900"
+                  />
+                </div>
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">تأكيد كلمة المرور</label>
+                  <input
+                    type="password"
+                    required
+                    minLength={6}
+                    value={staffConfirmPassword}
+                    onChange={(e) => setStaffConfirmPassword(e.target.value)}
+                    placeholder="••••••"
+                    dir="ltr"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 font-bold text-right focus:bg-white focus:outline-none focus:border-slate-900"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="block font-bold text-slate-700 mb-1">الصلاحيات الإدارية</label>
+                <select
+                  value={staffPermission}
+                  onChange={(e) => setStaffPermission(e.target.value as StaffPermission)}
+                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 font-bold text-slate-900"
+                >
+                  <option value="review_drivers">{PERMISSION_LABELS.review_drivers}</option>
+                  <option value="orders_and_wallets">{PERMISSION_LABELS.orders_and_wallets}</option>
+                  <option value="full_admin">{PERMISSION_LABELS.full_admin}</option>
+                </select>
+              </div>
+
+              {staffError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-bold">
+                  {staffError}
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={staffBusy}
+                  className="h-11 rounded-xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black cursor-pointer"
+                >
+                  {staffBusy ? 'جاري الإنشاء...' : 'إنشاء وتفعيل المشرف'}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowAddStaffModal(false)}
+                  className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 font-bold cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </form>
+          </div>
+        </div>
+      )}
+
+      {/* Owner-Only Modal: Promote Existing Registered User to Admin */}
+      {promoteTarget && isOwner && onPromoteUserToAdmin && (
+        <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
+            <div className="flex items-center justify-between border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2">
+                <UserCheck className="w-5 h-5 text-emerald-600" />
+                <h3 className="text-base font-black text-slate-900">
+                  ترقية إلى مشرف (Admin)
+                </h3>
+              </div>
+              <button
+                type="button"
+                onClick={() => setPromoteTarget(null)}
+                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-xs space-y-1">
+              <div className="font-black text-slate-900">{promoteTarget.fullName}</div>
+              <div dir="ltr" className="font-mono-num text-slate-600 text-right">
+                {promoteTarget.phone}
+              </div>
+            </div>
+
+            <div className="space-y-1.5 text-xs">
+              <label className="block font-bold text-slate-700">اختر مستوى الصلاحية</label>
+              <select
+                value={promotePermission}
+                onChange={(e) => setPromotePermission(e.target.value as StaffPermission)}
+                className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 font-bold text-slate-900"
+              >
+                <option value="review_drivers">{PERMISSION_LABELS.review_drivers}</option>
+                <option value="orders_and_wallets">{PERMISSION_LABELS.orders_and_wallets}</option>
+                <option value="full_admin">{PERMISSION_LABELS.full_admin}</option>
+              </select>
+            </div>
+
+            <div className="grid grid-cols-2 gap-2 pt-1">
+              <button
+                type="button"
+                disabled={promoteBusy}
+                onClick={async () => {
+                  setPromoteBusy(true);
+                  await onPromoteUserToAdmin(promoteTarget.id, promotePermission);
+                  setPromoteBusy(false);
+                  setPromoteTarget(null);
+                }}
+                className="h-11 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
+              >
+                {promoteBusy ? 'جاري الترقية...' : 'تأكيد الترقية الآن'}
+              </button>
+              <button
+                type="button"
+                onClick={() => setPromoteTarget(null)}
                 className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 text-xs font-bold cursor-pointer"
               >
                 إلغاء

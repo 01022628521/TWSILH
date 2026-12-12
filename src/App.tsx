@@ -1,9 +1,11 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { AdminDashboard } from './components/AdminDashboard';
+import { AdminPortalAuth } from './components/AdminPortalAuth';
 import { AuthOnboarding } from './components/AuthOnboarding';
 import { DriverMode } from './components/DriverMode';
 import { NotificationCenter } from './components/NotificationCenter';
 import { PassengerMode } from './components/PassengerMode';
+import { SupportChatModal } from './components/SupportChatModal';
 import { TopRoleBar } from './components/TopRoleBar';
 import {
   calculateKfsFairPrice,
@@ -22,24 +24,57 @@ import {
   INITIAL_SETTINGS,
   INITIAL_TRANSACTIONS,
 } from './data/seedData';
+import {
+  OWNER_ACCOUNT_ID,
+  ensureOwnerAccountPresent,
+  hashSecret,
+  isAdminPortalPath,
+  isValidEgyptPhone,
+  navigateToPublicRootSpa,
+  normalizePhoneInput,
+  syncStoredOwnerCredentialFromAccount,
+  verifySecret,
+} from './lib/authSecurity';
 import { resolveGsheetWebhookUrl, sendToGoogleSheets } from './lib/gsheetsSync';
+import {
+  flushGoogleSheetsQueue,
+  setGoogleSheetsWebhookOverride,
+  syncSheetAuditOrFinance,
+  syncSheetBid,
+  syncSheetDriverRecord,
+  syncSheetOrder,
+  syncSheetOrderChatMessage,
+  syncSheetPenaltyLog,
+  syncSheetRegistrationRequest,
+  syncSheetSupportMessage,
+  syncSheetUserOrCaptain,
+} from './services/googleSheetsSync';
 import { sanitizeSupportAttachmentUrl } from './lib/supportAttachment';
 import { SupabaseRealtimeStatus, supabase } from './lib/supabase';
 import {
   RowRecord,
   SupabaseSchemaHints,
+  authenticateStaffFromSupabase,
   fetchAllSupabaseState,
+  fetchDriverByPhoneFromSupabase,
+  fetchRiderByPhoneFromSupabase,
+  fetchUserAccountByPhoneFromSupabase,
   mapRowToDriver,
   mapRowToComplaint,
   mapRowToOffer,
   mapRowToOrderMessage,
   mapRowToPenaltyLog,
   mapRowToRide,
+  mapRowToRider,
   mapRowToSettings,
+  mapRowToStaff,
   mapRowToSupportMessage,
   mapRowToSupportThread,
   mapRowToTx,
+  mapRowToUserAccount,
   seedEmptySupabaseTables,
+  syncDeleteStaff,
+  syncDeleteUserAccount,
   syncInsertOrderMessage,
   syncInsertPenaltyLog,
   syncInsertSupportMessage,
@@ -48,11 +83,14 @@ import {
   syncUpsertDriver,
   syncUpsertOffers,
   syncUpsertRegistrationRequest,
+  syncUpsertRider,
   syncUpsertRiderComplaint,
   syncUpsertRide,
   syncUpsertSettings,
+  syncUpsertStaff,
   syncUpsertSupportThread,
   syncUpsertTransaction,
+  syncUpsertUserAccount,
 } from './lib/supabaseSync';
 import { NotificationDispatcher } from './notifications/dispatcher';
 import { RegistrationApprovalGate } from './notifications/registrationGate';
@@ -88,14 +126,17 @@ import {
   OrderPaymentMethod,
   PenaltyReasonType,
   PlatformSettings,
+  RegisteredAccount,
   RegistrationApprovalRequest,
   RegistrationAuditEntry,
-  RegistrationRole,
   RideRequest,
   RiderComplaint,
   RiderComplaintCategory,
+  RiderRecord,
   ServiceType,
+  StaffPermission,
   StaffProfile,
+  StaffRecord,
   SupportMessage,
   SupportThread,
   SupportUserRole,
@@ -141,7 +182,10 @@ interface PersistedState {
   passengerActiveRequest: RideRequest | null;
   passengerOffers: DriverOffer[];
   selectedDriverId: string;
+  riders: RiderRecord[];
+  staffList: StaffRecord[];
   staffMembers: StaffProfile[];
+  accounts: RegisteredAccount[];
   authSession: AuthSession;
   registrationRequests: RegistrationApprovalRequest[];
   registrationAuditLog: RegistrationAuditEntry[];
@@ -199,7 +243,12 @@ function loadInitialState(): PersistedState {
           passengerOffers: parsed.passengerOffers || [],
           selectedDriverId:
             parsed.selectedDriverId || parsed.drivers[0]?.id || INITIAL_DRIVERS[0].id,
+          riders: Array.isArray(parsed.riders) ? parsed.riders : [],
+          staffList: Array.isArray(parsed.staffList) ? parsed.staffList : [],
           staffMembers: Array.isArray(parsed.staffMembers) ? parsed.staffMembers : [],
+          accounts: ensureOwnerAccountPresent(
+            Array.isArray(parsed.accounts) ? parsed.accounts : []
+          ),
           authSession: parsed.authSession || DEFAULT_AUTH_SESSION,
           registrationRequests: Array.isArray(parsed.registrationRequests)
             ? parsed.registrationRequests
@@ -228,7 +277,10 @@ function loadInitialState(): PersistedState {
     passengerActiveRequest: null,
     passengerOffers: [],
     selectedDriverId: INITIAL_DRIVERS[0].id,
+    riders: [],
+    staffList: [],
     staffMembers: [],
+    accounts: ensureOwnerAccountPresent([]),
     authSession: DEFAULT_AUTH_SESSION,
     registrationRequests: [],
     registrationAuditLog: [],
@@ -242,6 +294,17 @@ export default function App() {
   const [activeRole, setActiveRole] = useState<AppRole>(
     state.authSession?.role || 'passenger'
   );
+  const [isAdminPortalRoute, setIsAdminPortalRoute] = useState<boolean>(() =>
+    isAdminPortalPath()
+  );
+  const [blockedAccount, setBlockedAccount] = useState<RegisteredAccount | null>(null);
+  const [pendingCaptainId, setPendingCaptainId] = useState<string | null>(null);
+  const [blockedSupportUser, setBlockedSupportUser] = useState<{
+    userId: string;
+    userRole: 'rider' | 'captain';
+    userName: string;
+    userPhone: string;
+  } | null>(null);
   const [lastReceipt, setLastReceipt] = useState<TripReceipt | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [realtimeStatus, setRealtimeStatus] =
@@ -333,6 +396,11 @@ export default function App() {
   }, [state]);
 
   useEffect(() => {
+    setGoogleSheetsWebhookOverride(state.settings.gsheetWebhookUrl);
+    void flushGoogleSheetsQueue(state.settings.gsheetWebhookUrl);
+  }, [state.settings.gsheetWebhookUrl]);
+
+  useEffect(() => {
     try {
       localStorage.setItem(SUPPORT_THREADS_KEY, JSON.stringify(supportThreads));
     } catch {
@@ -357,6 +425,118 @@ export default function App() {
       setToastMsg((curr) => (curr === msg ? null : curr));
     }, 3500);
   }, []);
+
+  // Track hidden /admin-portal route & prevent non-admin access
+  useEffect(() => {
+    const syncRoute = () => {
+      setIsAdminPortalRoute(isAdminPortalPath());
+    };
+    window.addEventListener('popstate', syncRoute);
+    window.addEventListener('hashchange', syncRoute);
+    return () => {
+      window.removeEventListener('popstate', syncRoute);
+      window.removeEventListener('hashchange', syncRoute);
+    };
+  }, []);
+
+  // Strict RBAC Lock + Real-time Account Status Enforcement
+  useEffect(() => {
+    if (!state.authSession.isAuthenticated) return;
+
+    // 1. Keep activeRole strictly locked to authenticated role
+    if (activeRole !== state.authSession.role) {
+      setActiveRole(state.authSession.role);
+    }
+
+    // 2. Reject non-admin sessions attempting to open /admin-portal
+    if (isAdminPortalRoute && state.authSession.role !== 'admin') {
+      showToast('غير مصرح لك بالوصول إلى بوابة الإدارة');
+      navigateToPublicRootSpa();
+      setIsAdminPortalRoute(false);
+    }
+
+    // 3. Enforce account approval / suspension / revocation gate
+    if (state.authSession.role === 'admin') {
+      const accId = state.authSession.accountId;
+      if (accId && accId !== OWNER_ACCOUNT_ID && !state.authSession.staff?.isOwner) {
+        const matchedAdmin = state.accounts.find((a) => a.id === accId);
+        if (
+          matchedAdmin &&
+          ((matchedAdmin.role !== 'admin' && matchedAdmin.role !== 'owner') ||
+            matchedAdmin.status !== 'approved')
+        ) {
+          setState((prev) => ({
+            ...prev,
+            authSession: DEFAULT_AUTH_SESSION,
+          }));
+          showToast('تم تعديل أو سحب صلاحيات الإدارة من هذا الحساب');
+          return;
+        }
+      }
+    } else {
+      const matchedAccount = state.authSession.accountId
+        ? state.accounts.find((a) => a.id === state.authSession.accountId)
+        : undefined;
+
+      if (matchedAccount && matchedAccount.status !== 'approved') {
+        setBlockedAccount(matchedAccount);
+        setState((prev) => ({
+          ...prev,
+          authSession: {
+            ...DEFAULT_AUTH_SESSION,
+            pendingApprovalRequestId:
+              matchedAccount.status === 'pending_approval'
+                ? matchedAccount.approvalRequestId
+                : undefined,
+          },
+        }));
+        showToast(
+          matchedAccount.status === 'suspended'
+            ? 'تم إيقاف حسابك — يرجى التواصل مع دعم الإدارة'
+            : 'حسابك غير مفعل حالياً'
+        );
+        return;
+      }
+
+      if (state.authSession.role === 'driver') {
+        const drvId = state.authSession.driverId || state.selectedDriverId;
+        const drv = state.drivers.find((d) => d.id === drvId);
+        if (drv && (drv.status === 'suspended' || drv.accountStatus === 'suspended_review')) {
+          const snapshot: RegisteredAccount = matchedAccount
+            ? { ...matchedAccount, status: 'suspended', updatedAt: getFormattedNow() }
+            : {
+                id: `ACC-${drv.id}`,
+                fullName: drv.name,
+                phone: drv.phone,
+                role: 'captain',
+                status: 'suspended',
+                passwordSalt: '',
+                passwordHash: '',
+                driverId: drv.id,
+                createdAt: getFormattedNow(),
+                updatedAt: getFormattedNow(),
+              };
+          setBlockedAccount(snapshot);
+          setState((prev) => ({
+            ...prev,
+            authSession: DEFAULT_AUTH_SESSION,
+          }));
+          showToast('تم إيقاف حساب الكابتن للمراجعة من الإدارة');
+        }
+      }
+    }
+  }, [
+    activeRole,
+    isAdminPortalRoute,
+    showToast,
+    state.accounts,
+    state.authSession.accountId,
+    state.authSession.driverId,
+    state.authSession.isAuthenticated,
+    state.authSession.role,
+    state.drivers,
+    state.selectedDriverId,
+  ]);
 
   // Track current active route & visibility for foreground Push suppression
   useEffect(() => {
@@ -684,8 +864,20 @@ export default function App() {
         ? prev.selectedDriverId
         : nextDrivers[0]?.id || prev.selectedDriverId;
 
+      const mergedAccountsMap = new Map<string, RegisteredAccount>();
+      for (const localAcc of prev.accounts) {
+        mergedAccountsMap.set(normalizePhoneInput(localAcc.phone) || localAcc.id, localAcc);
+      }
+      for (const remoteAcc of res.userAccounts) {
+        mergedAccountsMap.set(normalizePhoneInput(remoteAcc.phone) || remoteAcc.id, remoteAcc);
+      }
+      const nextAccounts = ensureOwnerAccountPresent(Array.from(mergedAccountsMap.values()));
+
       return {
         ...prev,
+        riders: res.riders.length > 0 ? res.riders : prev.riders,
+        staffList: res.staffList.length > 0 ? res.staffList : prev.staffList,
+        accounts: nextAccounts,
         drivers: nextDrivers,
         openRequests: res.openRequests,
         passengerActiveRequest: res.passengerActiveRequest,
@@ -1051,6 +1243,68 @@ export default function App() {
           }
         }
       )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'user_accounts' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') {
+            const oldId = String((payload.old as RowRecord)?.id || '');
+            if (!oldId || oldId === OWNER_ACCOUNT_ID) return;
+            setState((prev) => ({
+              ...prev,
+              accounts: ensureOwnerAccountPresent(
+                prev.accounts.filter((a) => a.id !== oldId)
+              ),
+            }));
+            return;
+          }
+          const incoming = mapRowToUserAccount(payload.new as RowRecord);
+          setState((prev) => ({
+            ...prev,
+            accounts: ensureOwnerAccountPresent(upsertById(prev.accounts, incoming, true)),
+          }));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'riders' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') {
+            const oldId = String((payload.old as RowRecord)?.id || '');
+            if (!oldId) return;
+            setState((prev) => ({
+              ...prev,
+              riders: prev.riders.filter((r) => r.id !== oldId),
+            }));
+            return;
+          }
+          const incoming = mapRowToRider(payload.new as RowRecord);
+          setState((prev) => ({
+            ...prev,
+            riders: upsertById(prev.riders, incoming, true),
+          }));
+        }
+      )
+      .on(
+        'postgres_changes',
+        { event: '*', schema: 'public', table: 'staff' },
+        (payload) => {
+          if (payload.eventType === 'DELETE') {
+            const oldId = String((payload.old as RowRecord)?.id || '');
+            if (!oldId) return;
+            setState((prev) => ({
+              ...prev,
+              staffList: prev.staffList.filter((s) => s.id !== oldId),
+            }));
+            return;
+          }
+          const incoming = mapRowToStaff(payload.new as RowRecord);
+          setState((prev) => ({
+            ...prev,
+            staffList: upsertById(prev.staffList, incoming, true),
+          }));
+        }
+      )
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
           setRealtimeStatus('connected');
@@ -1065,6 +1319,9 @@ export default function App() {
   }, [hydrateFromSupabase, emitNotification, showToast]);
 
   const handleResetDemo = () => {
+    if (!state.authSession.isAuthenticated || state.authSession.role !== 'admin') {
+      return;
+    }
     if (dispatcherRef.current) {
       gateRef.current = new RegistrationApprovalGate({
         dispatcher: dispatcherRef.current,
@@ -1083,7 +1340,10 @@ export default function App() {
       passengerActiveRequest: null,
       passengerOffers: [],
       selectedDriverId: INITIAL_DRIVERS[0].id,
+      riders: state.riders,
+      staffList: state.staffList,
       staffMembers: state.staffMembers,
+      accounts: state.accounts,
       authSession: state.authSession,
       registrationRequests: [],
       registrationAuditLog: [],
@@ -1094,59 +1354,131 @@ export default function App() {
     setLastReceipt(null);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(fresh));
     void seedEmptySupabaseTables(schemaHintsRef.current);
-    showToast('تمت إعادة ضبط بيانات Twsila في كفر الشيخ بنجاح');
+    showToast('تمت إعادة ضبط بيانات Twsilh في كفر الشيخ بنجاح');
   };
 
-  // MANDATORY MANUAL REGISTRATION GATE & AUTHENTICATION HANDLERS
-  const handleSubmitRegistration = (payload: {
-    requested_role: RegistrationRole;
+  // PUBLIC CREDENTIAL REGISTRATION & STRICT MANUAL APPROVAL GATE
+  const handleSubmitPublicRegistration = async (payload: {
+    requested_role: 'rider' | 'captain';
     full_name: string;
-    phone_or_email: string;
+    phone: string;
+    password: string;
     avatar_url?: string;
     submitted_documents_or_details: RegistrationApprovalRequest['submitted_documents_or_details'];
-    customIp?: string;
-  }) => {
+  }): Promise<{ ok: boolean; error?: string }> => {
+    // Hard RBAC guard: public registration NEVER accepts admin/owner
+    if (payload.requested_role !== 'rider' && payload.requested_role !== 'captain') {
+      return {
+        ok: false,
+        error: 'التسجيل العام متاح فقط لحساب الراكب أو الكابتن.',
+      };
+    }
+
     const gate = gateRef.current;
-    if (!gate) return;
+    if (!gate) {
+      return { ok: false, error: 'تعذر تهيئة بوابة التسجيل، حاول مرة أخرى.' };
+    }
+
+    const normalizedPhone = normalizePhoneInput(payload.phone);
+    const remoteExisting = await fetchUserAccountByPhoneFromSupabase(normalizedPhone);
+    const duplicateAccount =
+      remoteExisting ||
+      state.accounts.find((a) => normalizePhoneInput(a.phone) === normalizedPhone);
+    if (duplicateAccount) {
+      return {
+        ok: false,
+        error: 'رقم الموبايل مسجل بالفعل — يرجى تسجيل الدخول برقمك وكلمة المرور.',
+      };
+    }
+
+    const duplicatePending = state.registrationRequests.find(
+      (r) =>
+        normalizePhoneInput(r.phone_or_email) === normalizedPhone &&
+        r.status === 'pending_approval'
+    );
+    if (duplicatePending) {
+      return {
+        ok: false,
+        error: 'يوجد طلب تسجيل قيد المراجعة بالفعل لهذا الرقم.',
+      };
+    }
+
+    let saltedHash: { salt: string; hash: string };
+    try {
+      saltedHash = await hashSecret(payload.password);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'تعذر تشفير كلمة المرور بأمان.',
+      };
+    }
 
     const deviceInfo =
       typeof navigator !== 'undefined' && navigator.userAgent
         ? navigator.userAgent.slice(0, 120)
         : 'Twsila Web Browser';
-    const ipAddress = payload.customIp || getSessionClientIp();
+    const ipAddress = getSessionClientIp();
 
     const res = gate.submitRegistration({
       requested_role: payload.requested_role,
-      full_name: payload.full_name,
-      phone_or_email: payload.phone_or_email,
+      full_name: payload.full_name.trim(),
+      phone_or_email: normalizedPhone,
       avatar_url: payload.avatar_url || payload.submitted_documents_or_details.avatarUrl,
       submitted_documents_or_details: payload.submitted_documents_or_details,
       device_info: deviceInfo,
       ip_address: ipAddress,
     });
 
+    const newAccount: RegisteredAccount = {
+      id: `ACC-${Date.now()}-${Math.floor(Math.random() * 999)}`,
+      fullName: payload.full_name.trim(),
+      phone: normalizedPhone,
+      centerName: payload.submitted_documents_or_details.centerName,
+      role: payload.requested_role,
+      status: 'pending_approval',
+      passwordSalt: saltedHash.salt,
+      passwordHash: saltedHash.hash,
+      approvalRequestId: res.request.approval_request_id,
+      createdAt: getFormattedNow(),
+      updatedAt: getFormattedNow(),
+    };
+
+    void syncUpsertUserAccount(newAccount);
     void syncUpsertRegistrationRequest(res.request);
+    syncSheetRegistrationRequest(res.request);
+    syncSheetUserOrCaptain({
+      userId: newAccount.id,
+      createdAt: newAccount.createdAt,
+      name: newAccount.fullName,
+      phone: newAccount.phone,
+      role: payload.requested_role === 'captain' ? 'كابتن' : 'راكب',
+      accountStatus: 'بانتظار الموافقة',
+      penaltyPoints: 0,
+    });
+    syncSheetAuditOrFinance({
+      eventType: 'طلب تسجيل جديد',
+      actor: res.request.full_name,
+      details: `طلب انضمام (${res.request.requested_role}) — ${res.request.phone_or_email}`,
+    });
 
     const nextRequests = gate.getAllRequests();
     const nextAudit = [...gate.getAuditLog()];
 
-    // Strictly keep applicant blocked (isAuthenticated: false, pendingApprovalRequestId set)
+    // Strictly keep applicant blocked (isAuthenticated: false, status: pending_approval)
+    setBlockedAccount(newAccount);
     setState((prev) => ({
       ...prev,
+      accounts: [newAccount, ...prev.accounts],
       registrationRequests: nextRequests,
       registrationAuditLog: nextAudit,
       authSession: {
-        ...prev.authSession,
-        isAuthenticated: false,
+        ...DEFAULT_AUTH_SESSION,
         pendingApprovalRequestId: res.request.approval_request_id,
       },
     }));
 
-    showToast(
-      res.suspiciousSecurityTriggered
-        ? 'تم تسجيل الطلب مع إطلاق تنبيه أمني P0 للمالك!'
-        : `تم استلام طلب التسجيل (#${res.request.approval_request_id}) — الحساب بانتظار موافقة المالك`
-    );
+    showToast('تم إرسال طلب التسجيل بنجاح — حسابك قيد المراجعة من الإدارة');
+    return { ok: true };
   };
 
   const handleApproveRegistration = (approvalRequestId: string) => {
@@ -1191,8 +1523,10 @@ export default function App() {
           isOnline: true,
           avatarUrl: approvedReq.avatar_url || details.avatarUrl,
           licenseImageDataUrl: details.licenseImageDataUrl,
+          licenseDocUrl: details.licenseImageDataUrl,
           licenseFileName: details.licenseFileName,
           docStatus: 'verified',
+          isVerified: true,
         };
         if (bonusAmount > 0) {
           newlyCreatedWelcomeTx = {
@@ -1221,23 +1555,55 @@ export default function App() {
       };
     }
 
-    setState((prev) => ({
-      ...prev,
-      registrationRequests: nextRequests,
-      registrationAuditLog: nextAudit,
-      drivers: newlyCreatedDriver ? [newlyCreatedDriver, ...prev.drivers] : prev.drivers,
-      transactions: newlyCreatedWelcomeTx
-        ? [newlyCreatedWelcomeTx, ...prev.transactions]
-        : prev.transactions,
-      staffMembers: newlyCreatedStaff
-        ? [newlyCreatedStaff, ...prev.staffMembers.slice(0, 19)]
-        : prev.staffMembers,
-    }));
+    const normalizedReqPhone = normalizePhoneInput(approvedReq.phone_or_email);
+    const syncedUpdatedAccounts: RegisteredAccount[] = [];
+
+    setState((prev) => {
+      const nextAccounts = prev.accounts.map((acc) => {
+        const matchesReq =
+          acc.approvalRequestId === approvalRequestId ||
+          normalizePhoneInput(acc.phone) === normalizedReqPhone;
+        if (!matchesReq) return acc;
+        const updated: RegisteredAccount = {
+          ...acc,
+          status: 'approved',
+          driverId: newlyCreatedDriver?.id || acc.driverId,
+          updatedAt: getFormattedNow(),
+        };
+        syncedUpdatedAccounts.push(updated);
+        return updated;
+      });
+      return {
+        ...prev,
+        registrationRequests: nextRequests,
+        registrationAuditLog: nextAudit,
+        drivers: newlyCreatedDriver ? [newlyCreatedDriver, ...prev.drivers] : prev.drivers,
+        accounts: nextAccounts,
+        transactions: newlyCreatedWelcomeTx
+          ? [newlyCreatedWelcomeTx, ...prev.transactions]
+          : prev.transactions,
+        staffMembers: newlyCreatedStaff
+          ? [newlyCreatedStaff, ...prev.staffMembers.slice(0, 19)]
+          : prev.staffMembers,
+      };
+    });
+
+    syncedUpdatedAccounts.forEach((u) => {
+      void syncUpsertUserAccount(u);
+    });
 
     if (newlyCreatedDriver) {
       void syncUpsertDriver(newlyCreatedDriver, schemaHintsRef.current.driversCamel);
+      syncSheetDriverRecord(newlyCreatedDriver, 'مفعل');
       if (newlyCreatedWelcomeTx) {
         void syncUpsertTransaction(newlyCreatedWelcomeTx, schemaHintsRef.current.txCamel);
+        syncSheetAuditOrFinance({
+          eventId: newlyCreatedWelcomeTx.id,
+          eventType: 'رصيد ترحيبي للكابتن',
+          actor: ownerId,
+          details: `إضافة رصيد ترحيبي للكابتن ${newlyCreatedDriver.name}`,
+          amountEgp: newlyCreatedWelcomeTx.amount,
+        });
       }
       void dispatchGsheetWithMonitoring(state.settings.gsheetWebhookUrl, 'driver_registered', {
         id: newlyCreatedDriver.id,
@@ -1250,9 +1616,25 @@ export default function App() {
         docStatus: 'verified',
         approvedBy: ownerId,
       });
+    } else if (newlyCreatedStaff) {
+      syncSheetUserOrCaptain({
+        userId: newlyCreatedStaff.id,
+        createdAt: newlyCreatedStaff.createdAt,
+        name: newlyCreatedStaff.name,
+        phone: newlyCreatedStaff.codeOrEmail,
+        role: 'أدمن',
+        accountStatus: 'مفعل',
+        penaltyPoints: 0,
+      });
     }
 
     void syncUpsertRegistrationRequest(approvedReq);
+    syncSheetRegistrationRequest(approvedReq);
+    syncSheetAuditOrFinance({
+      eventType: 'اعتماد حساب يدوي',
+      actor: ownerId,
+      details: `تم اعتماد حساب ${approvedReq.full_name} (${approvedReq.requested_role})`,
+    });
     showToast(`تم اعتماد حساب ${approvedReq.full_name} وتفعيله بنجاح`);
   };
 
@@ -1268,86 +1650,408 @@ export default function App() {
 
     if (res.request) {
       void syncUpsertRegistrationRequest(res.request);
+      syncSheetRegistrationRequest(res.request);
+      syncSheetAuditOrFinance({
+        eventType: 'رفض طلب تسجيل',
+        actor: ownerId,
+        details: `رفض طلب ${res.request.full_name}: ${reason}`,
+      });
     }
     const nextRequests = gate.getAllRequests();
     const nextAudit = [...gate.getAuditLog()];
+    const rejectedPhone = res.request
+      ? normalizePhoneInput(res.request.phone_or_email)
+      : '';
+    const rejectedAccs: RegisteredAccount[] = [];
     setState((prev) => ({
       ...prev,
       registrationRequests: nextRequests,
       registrationAuditLog: nextAudit,
+      accounts: prev.accounts.map((acc) => {
+        if (
+          acc.approvalRequestId === approvalRequestId ||
+          (rejectedPhone && normalizePhoneInput(acc.phone) === rejectedPhone)
+        ) {
+          const updated: RegisteredAccount = {
+            ...acc,
+            status: 'rejected',
+            rejectionReason: reason,
+            updatedAt: getFormattedNow(),
+          };
+          rejectedAccs.push(updated);
+          return updated;
+        }
+        return acc;
+      }),
     }));
+    rejectedAccs.forEach((u) => {
+      void syncUpsertUserAccount(u);
+    });
     showToast('تم رفض طلب التسجيل وتسجيل السبب في سجل المراجعة غير القابل للتعديل');
   };
 
-  const handleEnterApprovedAccount = (approvalRequestId: string) => {
-    const gate = gateRef.current;
-    if (!gate) return;
-    const access = gate.assertActiveAccess(approvalRequestId);
-    if (!access.allowed || !access.request) {
-      showToast('الحساب غير مفعل بعد — يتطلب موافقة المالك اليدوية أولاً.');
+  const handleToggleAccountStatus = (
+    accountId: string,
+    nextStatus: 'approved' | 'suspended'
+  ) => {
+    const targetAcc = state.accounts.find((a) => a.id === accountId);
+    if (!targetAcc) return;
+    if (targetAcc.role === 'owner') {
+      showToast('لا يمكن إيقاف حساب مالك المنصة');
       return;
     }
+    const normalizedAccPhone = normalizePhoneInput(targetAcc.phone);
+    const updatedAcc: RegisteredAccount = {
+      ...targetAcc,
+      status: nextStatus,
+      updatedAt: getFormattedNow(),
+    };
 
-    const req = access.request;
-    if (req.requested_role === 'rider') {
-      const profile = {
-        name: req.full_name,
-        phone: req.phone_or_email,
-        loggedInAt: getFormattedNow(),
-      };
-      setState((prev) => ({
-        ...prev,
-        authSession: {
-          isAuthenticated: true,
-          role: 'passenger',
-          passenger: profile,
-          pendingApprovalRequestId: undefined,
-        },
-      }));
-      setActiveRole('passenger');
-      showToast(`تم تفعيل دخولك كراكب معتمد — أهلاً بك يا ${req.full_name}`);
-    } else if (req.requested_role === 'captain') {
-      const matched =
-        state.drivers.find((d) => d.phone === req.phone_or_email) || state.drivers[0];
-      setState((prev) => ({
-        ...prev,
-        selectedDriverId: matched?.id || prev.selectedDriverId,
-        authSession: {
-          isAuthenticated: true,
-          role: 'driver',
-          driverId: matched?.id,
-          pendingApprovalRequestId: undefined,
-        },
-      }));
-      setActiveRole('driver');
-      showToast(`أهلاً كابتن ${req.full_name} — حسابك معتمد وجاهز للعمل`);
-    } else {
-      const staffMatch = state.staffMembers.find(
-        (s) => s.codeOrEmail === req.phone_or_email
-      ) || {
-        id: `STF-${req.applicant_id}`,
-        name: req.full_name,
-        codeOrEmail: req.phone_or_email,
-        permission:
-          req.submitted_documents_or_details.requestedPermission || 'review_drivers',
-        createdAt: getFormattedNow(),
-        isOwner: false,
-      };
-      setState((prev) => ({
-        ...prev,
-        authSession: {
-          isAuthenticated: true,
-          role: 'admin',
-          staff: staffMatch,
-          pendingApprovalRequestId: undefined,
-        },
-      }));
-      setActiveRole('admin');
-      showToast(`مرحباً ${req.full_name} — تم تفعيل صلاحياتك الإدارية`);
+    setState((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) => (a.id === accountId ? updatedAcc : a)),
+      drivers:
+        targetAcc.role === 'captain'
+          ? prev.drivers.map((d) =>
+              d.id === targetAcc.driverId ||
+              normalizePhoneInput(d.phone) === normalizedAccPhone
+                ? {
+                    ...d,
+                    status: nextStatus === 'approved' ? 'active' : 'suspended',
+                    accountStatus: nextStatus === 'approved' ? 'active' : 'suspended_review',
+                  }
+                : d
+            )
+          : prev.drivers,
+    }));
+
+    void syncUpsertUserAccount(updatedAcc);
+    syncSheetUserOrCaptain({
+      userId: targetAcc.id,
+      name: targetAcc.fullName,
+      phone: targetAcc.phone,
+      role:
+        targetAcc.role === 'admin'
+          ? 'أدمن'
+          : targetAcc.role === 'captain'
+          ? 'كابتن'
+          : 'راكب',
+      accountStatus: nextStatus === 'approved' ? 'مفعل' : 'موقوف',
+      penaltyPoints: 0,
+    });
+    showToast(
+      nextStatus === 'approved'
+        ? `تم تفعيل حساب ${targetAcc.fullName}`
+        : `تم إيقاف حساب ${targetAcc.fullName}`
+    );
+  };
+
+  // OWNER-ONLY ADMIN STAFF ONBOARDING, PROMOTION & REMOVAL
+  const handleCreateAdminStaff = async (payload: {
+    fullName: string;
+    phone: string;
+    password: string;
+    permission: StaffPermission;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (
+      !state.authSession.isAuthenticated ||
+      state.authSession.role !== 'admin' ||
+      !state.authSession.staff?.isOwner
+    ) {
+      return { ok: false, error: 'هذا الإجراء متاح لمالك المنصة (أحمد عبدالحميد) فقط.' };
     }
+
+    const cleanName = payload.fullName.trim();
+    const normalizedPhone = normalizePhoneInput(payload.phone);
+    if (cleanName.length < 3) {
+      return { ok: false, error: 'يرجى إدخال اسم الموظف بشكل واضح (3 أحرف على الأقل).' };
+    }
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم.' };
+    }
+    if (payload.password.length < 6) {
+      return { ok: false, error: 'يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.' };
+    }
+
+    const remoteExisting = await fetchUserAccountByPhoneFromSupabase(normalizedPhone);
+    const localExisting = state.accounts.find(
+      (a) => normalizePhoneInput(a.phone) === normalizedPhone
+    );
+    if (remoteExisting || localExisting) {
+      return {
+        ok: false,
+        error: 'رقم الهاتف مسجل مسبقاً — يمكنك ترقية الحساب الحالي من قائمة المستخدمين.',
+      };
+    }
+
+    let saltedHash: { salt: string; hash: string };
+    try {
+      saltedHash = await hashSecret(payload.password);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'تعذر تشفير كلمة المرور بأمان.',
+      };
+    }
+
+    const nowStr = getFormattedNow();
+    const newAdminAcc: RegisteredAccount = {
+      id: `ADM-${Date.now()}`,
+      role: 'admin',
+      status: 'approved',
+      fullName: cleanName,
+      phone: normalizedPhone,
+      centerName: 'إدارة المنصة',
+      permission: payload.permission,
+      passwordSalt: saltedHash.salt,
+      passwordHash: saltedHash.hash,
+      createdAt: nowStr,
+      updatedAt: nowStr,
+    };
+
+    const newStaffProfile: StaffProfile = {
+      id: newAdminAcc.id,
+      name: cleanName,
+      codeOrEmail: normalizedPhone,
+      permission: payload.permission,
+      createdAt: nowStr,
+      isOwner: false,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      accounts: ensureOwnerAccountPresent([newAdminAcc, ...prev.accounts]),
+      staffMembers: [newStaffProfile, ...prev.staffMembers],
+    }));
+
+    await syncUpsertUserAccount(newAdminAcc);
+    syncSheetUserOrCaptain({
+      userId: newAdminAcc.id,
+      createdAt: newAdminAcc.createdAt,
+      name: newAdminAcc.fullName,
+      phone: newAdminAcc.phone,
+      role: 'أدمن',
+      accountStatus: 'مفعل',
+      penaltyPoints: 0,
+    });
+    syncSheetAuditOrFinance({
+      eventType: 'إضافة موظف إدارة جديد',
+      actor: state.authSession.staff.name,
+      details: `إضافة المشرف ${cleanName} (${normalizedPhone}) بصلاحية ${payload.permission}`,
+    });
+    showToast(`تمت إضافة المشرف ${cleanName} وتفعيله بنجاح`);
+    return { ok: true };
+  };
+
+  const handlePromoteUserToAdmin = async (
+    accountId: string,
+    permission: StaffPermission
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (
+      !state.authSession.isAuthenticated ||
+      state.authSession.role !== 'admin' ||
+      !state.authSession.staff?.isOwner
+    ) {
+      showToast('هذا الإجراء متاح لمالك المنصة فقط');
+      return { ok: false, error: 'هذا الإجراء متاح لمالك المنصة فقط.' };
+    }
+
+    const target = state.accounts.find((a) => a.id === accountId);
+    if (!target) {
+      return { ok: false, error: 'الحساب غير موجود.' };
+    }
+    if (target.role === 'owner') {
+      return { ok: false, error: 'هذا الحساب هو المالك الرئيسي للمنصة بالفعل.' };
+    }
+
+    const updatedAcc: RegisteredAccount = {
+      ...target,
+      role: 'admin',
+      status: 'approved',
+      permission,
+      updatedAt: getFormattedNow(),
+    };
+
+    const promotedStaff: StaffProfile = {
+      id: updatedAcc.id,
+      name: updatedAcc.fullName,
+      codeOrEmail: updatedAcc.phone,
+      permission,
+      createdAt: updatedAcc.createdAt,
+      isOwner: false,
+    };
+
+    setState((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) => (a.id === accountId ? updatedAcc : a)),
+      staffMembers: upsertById(prev.staffMembers, promotedStaff, true),
+    }));
+
+    await syncUpsertUserAccount(updatedAcc);
+    syncSheetUserOrCaptain({
+      userId: updatedAcc.id,
+      name: updatedAcc.fullName,
+      phone: updatedAcc.phone,
+      role: 'أدمن',
+      accountStatus: 'مفعل',
+      penaltyPoints: 0,
+    });
+    syncSheetAuditOrFinance({
+      eventType: 'ترقية مستخدم إلى مشرف',
+      actor: state.authSession.staff.name,
+      details: `ترقية ${updatedAcc.fullName} (${updatedAcc.phone}) إلى مشرف بصلاحية ${permission}`,
+    });
+    showToast(`تمت ترقية ${updatedAcc.fullName} إلى مشرف (Admin) بنجاح`);
+    return { ok: true };
+  };
+
+  const handleUpdateAdminPermission = async (
+    accountId: string,
+    permission: StaffPermission
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (
+      !state.authSession.isAuthenticated ||
+      state.authSession.role !== 'admin' ||
+      !state.authSession.staff?.isOwner
+    ) {
+      showToast('تعديل صلاحيات الإدارة متاح للمالك فقط');
+      return { ok: false, error: 'هذا الإجراء متاح لمالك المنصة فقط.' };
+    }
+    const target = state.accounts.find((a) => a.id === accountId);
+    if (!target || target.role !== 'admin') {
+      return { ok: false, error: 'يمكن تعديل صلاحيات حسابات المشرفين فقط.' };
+    }
+    const updatedAcc: RegisteredAccount = {
+      ...target,
+      permission,
+      updatedAt: getFormattedNow(),
+    };
+    setState((prev) => ({
+      ...prev,
+      accounts: prev.accounts.map((a) => (a.id === accountId ? updatedAcc : a)),
+      staffMembers: prev.staffMembers.map((s) =>
+        s.id === accountId ? { ...s, permission } : s
+      ),
+    }));
+    await syncUpsertUserAccount(updatedAcc);
+    showToast(`تم تحديث صلاحيات ${target.fullName}`);
+    return { ok: true };
+  };
+
+  const handleRemoveAdminStaff = async (
+    accountId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (
+      !state.authSession.isAuthenticated ||
+      state.authSession.role !== 'admin' ||
+      !state.authSession.staff?.isOwner
+    ) {
+      showToast('حذف موظف الإدارة متاح للمالك فقط');
+      return { ok: false, error: 'هذا الإجراء متاح لمالك المنصة فقط.' };
+    }
+    const target = state.accounts.find((a) => a.id === accountId);
+    if (!target) return { ok: false, error: 'الحساب غير موجود.' };
+    if (target.role === 'owner' || target.id === OWNER_ACCOUNT_ID) {
+      showToast('لا يمكن إزالة حساب مالك المنصة');
+      return { ok: false, error: 'لا يمكن إزالة حساب مالك المنصة.' };
+    }
+
+    setState((prev) => ({
+      ...prev,
+      accounts: ensureOwnerAccountPresent(
+        prev.accounts.filter((a) => a.id !== accountId)
+      ),
+      staffMembers: prev.staffMembers.filter((s) => s.id !== accountId),
+    }));
+
+    await syncDeleteUserAccount(accountId);
+    syncSheetAuditOrFinance({
+      eventType: 'حذف موظف إدارة',
+      actor: state.authSession.staff.name,
+      details: `إزالة المشرف ${target.fullName} (${target.phone}) من فريق الإدارة`,
+    });
+    showToast(`تمت إزالة ${target.fullName} من فريق الإدارة`);
+    return { ok: true };
+  };
+
+  const handleChangeAdminPassword = async (payload: {
+    currentPassword: string;
+    newPassword: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (!state.authSession.isAuthenticated || state.authSession.role !== 'admin') {
+      return { ok: false, error: 'غير مصرح بتنفيذ هذا الإجراء.' };
+    }
+    if (payload.newPassword.length < 6) {
+      return { ok: false, error: 'يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.' };
+    }
+    if (payload.newPassword === payload.currentPassword) {
+      return { ok: false, error: 'كلمة المرور الجديدة يجب أن تختلف عن الحالية.' };
+    }
+
+    const staff = state.authSession.staff;
+    const normalizedStaffPhone = normalizePhoneInput(staff?.codeOrEmail || '');
+    const accountsWithOwner = ensureOwnerAccountPresent(state.accounts);
+    const targetAcc = accountsWithOwner.find(
+      (a) =>
+        (state.authSession.accountId && a.id === state.authSession.accountId) ||
+        (normalizedStaffPhone && normalizePhoneInput(a.phone) === normalizedStaffPhone) ||
+        (staff?.isOwner && a.role === 'owner')
+    );
+
+    if (!targetAcc) {
+      return { ok: false, error: 'تعذر العثور على بيانات الحساب الإداري الحالي.' };
+    }
+
+    const validCurrent = await verifySecret(
+      payload.currentPassword,
+      targetAcc.passwordSalt,
+      targetAcc.passwordHash
+    );
+    if (!validCurrent) {
+      return { ok: false, error: 'كلمة المرور الحالية غير صحيحة.' };
+    }
+
+    let saltedHash: { salt: string; hash: string };
+    try {
+      saltedHash = await hashSecret(payload.newPassword);
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'تعذر تشفير كلمة المرور الجديدة.',
+      };
+    }
+
+    const updatedAcc: RegisteredAccount = {
+      ...targetAcc,
+      passwordSalt: saltedHash.salt,
+      passwordHash: saltedHash.hash,
+      updatedAt: getFormattedNow(),
+    };
+
+    if (updatedAcc.role === 'owner') {
+      syncStoredOwnerCredentialFromAccount(updatedAcc);
+    }
+
+    setState((prev) => ({
+      ...prev,
+      accounts: ensureOwnerAccountPresent(
+        prev.accounts.map((a) => (a.id === updatedAcc.id ? updatedAcc : a))
+      ),
+    }));
+
+    await syncUpsertUserAccount(updatedAcc);
+    syncSheetAuditOrFinance({
+      eventType: 'تغيير كلمة مرور الإدارة',
+      actor: updatedAcc.fullName,
+      details: `تم تحديث كلمة مرور الحساب الإداري (${updatedAcc.phone})`,
+    });
+    showToast('تم تحديث كلمة المرور بنجاح');
+    return { ok: true };
   };
 
   const handleClearPendingView = () => {
+    setBlockedAccount(null);
+    setPendingCaptainId(null);
     setState((prev) => ({
       ...prev,
       authSession: {
@@ -1357,17 +2061,520 @@ export default function App() {
     }));
   };
 
-  const handlePassengerLogin = (payload: { name: string; phone: string }) => {
+  // Auto-unlock waiting captain live via Supabase Realtime once is_verified flips true
+  useEffect(() => {
+    if (state.authSession.isAuthenticated || !pendingCaptainId) return;
+    const drv = state.drivers.find((d) => d.id === pendingCaptainId);
+    if (!drv) return;
+    const isVerified = drv.isVerified ?? drv.docStatus === 'verified';
+    if (isVerified && drv.status !== 'suspended') {
+      setPendingCaptainId(null);
+      setBlockedAccount(null);
+      setState((prev) => ({
+        ...prev,
+        selectedDriverId: drv.id,
+        authSession: {
+          isAuthenticated: true,
+          role: 'driver',
+          accountId: drv.id,
+          accountStatus: 'approved',
+          driverId: drv.id,
+          pendingApprovalRequestId: undefined,
+        },
+      }));
+      setActiveRole('driver');
+      showToast(`تم توثيق حسابك يا كابتن ${drv.name}! تم فتح لوحة الكابتن تلقائياً`);
+    }
+  }, [pendingCaptainId, state.drivers, state.authSession.isAuthenticated, showToast]);
+
+  const handleRiderQuickAuth = async (payload: {
+    name: string;
+    phone: string;
+    centerName?: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanName = payload.name.trim();
+    const normalizedPhone = normalizePhoneInput(payload.phone);
+    if (cleanName.length < 2 || !isValidEgyptPhone(normalizedPhone)) {
+      return { ok: false, error: 'يرجى إدخال الاسم ورقم موبايل مصري صحيح.' };
+    }
+
+    const remoteRider = await fetchRiderByPhoneFromSupabase(normalizedPhone);
+    const localRider = state.riders.find(
+      (r) => normalizePhoneInput(r.phone) === normalizedPhone
+    );
+    const existing = remoteRider || localRider;
+    const nowIso = new Date().toISOString();
+
+    const riderRecord: RiderRecord = {
+      id: existing?.id || `RDR-${Date.now()}`,
+      name: cleanName,
+      phone: normalizedPhone,
+      centerName: payload.centerName || existing?.centerName || 'مدينة كفر الشيخ (العاصمة)',
+      rating: existing?.rating ?? 5.0,
+      createdAt: existing?.createdAt || nowIso,
+      updatedAt: nowIso,
+    };
+
     const profile = {
-      name: payload.name,
-      phone: payload.phone,
+      name: riderRecord.name,
+      phone: riderRecord.phone,
+      loggedInAt: getFormattedNow(),
+    };
+
+    setBlockedAccount(null);
+    setPendingCaptainId(null);
+    setState((prev) => ({
+      ...prev,
+      riders: upsertById(prev.riders, riderRecord, true),
+      authSession: {
+        isAuthenticated: true,
+        role: 'passenger',
+        accountId: riderRecord.id,
+        accountStatus: 'approved',
+        passenger: profile,
+        pendingApprovalRequestId: undefined,
+      },
+    }));
+    setActiveRole('passenger');
+
+    void syncUpsertRider(riderRecord);
+    void sendToGoogleSheets(state.settings.gsheetWebhookUrl, 'passenger_login', {
+      name: riderRecord.name,
+      phone: riderRecord.phone,
+    });
+    showToast(`أهلاً بك يا ${riderRecord.name} في Twsilh`);
+    return { ok: true };
+  };
+
+  const handleCaptainQuickRegister = async (payload: {
+    name: string;
+    phone: string;
+    centerName: string;
+    vehicleType: VehicleType;
+    carModel: string;
+    plateNumber: string;
+    carColor: string;
+    avatarUrl: string;
+    licenseDocUrl: string;
+    licenseFileName: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanName = payload.name.trim();
+    const normalizedPhone = normalizePhoneInput(payload.phone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
+    }
+
+    const remoteDrv = await fetchDriverByPhoneFromSupabase(normalizedPhone);
+    const localDrv = state.drivers.find(
+      (d) => normalizePhoneInput(d.phone) === normalizedPhone
+    );
+    const existing = remoteDrv || localDrv;
+    if (existing) {
+      setState((prev) => ({
+        ...prev,
+        drivers: upsertById(prev.drivers, existing, true),
+      }));
+      const isVerified = existing.isVerified ?? existing.docStatus === 'verified';
+      if (isVerified && existing.status !== 'suspended') {
+        setState((prev) => ({
+          ...prev,
+          selectedDriverId: existing.id,
+          authSession: {
+            isAuthenticated: true,
+            role: 'driver',
+            accountId: existing.id,
+            accountStatus: 'approved',
+            driverId: existing.id,
+          },
+        }));
+        setActiveRole('driver');
+        showToast(`حسابك مفعل بالفعل يا كابتن ${existing.name}!`);
+        return { ok: true };
+      }
+      setPendingCaptainId(existing.id);
+      return { ok: true };
+    }
+
+    const centerId = resolveCenterIdFromName(payload.centerName) || 'kfs_city';
+    const center = getCenterById(centerId);
+    const welcomeBonus = Math.max(0, state.settings.welcomeBonus ?? 20);
+    const driverId = `DRV-${Date.now()}`;
+
+    const newDriver: Driver = {
+      id: driverId,
+      name: cleanName,
+      phone: normalizedPhone,
+      centerName: payload.centerName,
+      currentCenterId: centerId,
+      vehicleType: payload.vehicleType,
+      carModel: payload.carModel,
+      plateNumber: payload.plateNumber,
+      carColor: payload.carColor || 'أسود / أصفر',
+      rating: 5.0,
+      ratingCount: 1,
+      completedTrips: 0,
+      walletBalance: welcomeBonus,
+      status: 'active',
+      accountStatus: 'active',
+      isOnline: false,
+      currentLat: center.lat,
+      currentLng: center.lng,
+      searchRadiusKm: state.settings.captainMatchRadiusKm ?? 10,
+      avatarUrl: payload.avatarUrl,
+      licenseDocUrl: payload.licenseDocUrl,
+      licenseImageDataUrl: payload.licenseDocUrl,
+      licenseFileName: payload.licenseFileName,
+      docStatus: 'pending_review',
+      isVerified: false,
+      penaltyPoints: 0,
+      reliabilityScore: 100,
+      complaintsCount: 0,
+      needsAdminReview: false,
+    };
+
+    const welcomeTx: WalletTransaction | null =
+      welcomeBonus > 0
+        ? {
+            id: `TX-${9006 + state.transactions.length}`,
+            dateTime: getFormattedNow(),
+            driverId: newDriver.id,
+            driverName: newDriver.name,
+            type: 'welcome_bonus',
+            label: 'رصيد ترحيبي للكابتن الجديد',
+            amount: welcomeBonus,
+            balanceAfter: welcomeBonus,
+            methodOrRef: newDriver.id,
+            note: `رصيد ترحيبي (${welcomeBonus} ج.م) عند تسجيل كابتن جديد`,
+          }
+        : null;
+
+    setState((prev) => ({
+      ...prev,
+      drivers: [newDriver, ...prev.drivers],
+      transactions: welcomeTx ? [welcomeTx, ...prev.transactions] : prev.transactions,
+    }));
+    setPendingCaptainId(newDriver.id);
+
+    void syncUpsertDriver(newDriver, schemaHintsRef.current.driversCamel);
+    if (welcomeTx) {
+      void syncUpsertTransaction(welcomeTx, schemaHintsRef.current.txCamel);
+    }
+    syncSheetDriverRecord(newDriver, 'بانتظار الموافقة');
+    emitNotification('admin.registration.new_request', {
+      targetUserId: 'admin',
+      targetRole: 'admin',
+      serviceType: 'account',
+      stateVersion: Date.now(),
+      dedupeKey: `captain_reg:${newDriver.id}`,
+      metadata: {
+        applicant_name: newDriver.name,
+        requested_role_label: 'كابتن',
+        contact: newDriver.phone,
+        vehicle_summary: `${newDriver.carModel} (${newDriver.plateNumber})`,
+      },
+    });
+    showToast(`تم تسجيل طلبك يا كابتن ${newDriver.name} — بانتظار توثيق المستند من الإدارة`);
+    return { ok: true };
+  };
+
+  const handleCaptainPhoneLogin = async (
+    phone: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const normalizedPhone = normalizePhoneInput(phone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
+    }
+
+    const remoteDrv = await fetchDriverByPhoneFromSupabase(normalizedPhone);
+    const localDrv = state.drivers.find(
+      (d) => normalizePhoneInput(d.phone) === normalizedPhone
+    );
+    const drv = remoteDrv || localDrv;
+    if (!drv) {
+      return {
+        ok: false,
+        error: 'رقم الموبايل غير مسجل ككابتن بعد — اختر "كابتن جديد" للتسجيل.',
+      };
+    }
+
+    setState((prev) => ({
+      ...prev,
+      drivers: upsertById(prev.drivers, drv, true),
+    }));
+
+    const isVerified = drv.isVerified ?? drv.docStatus === 'verified';
+    if (!isVerified || drv.status === 'suspended') {
+      setPendingCaptainId(drv.id);
+      return { ok: true };
+    }
+
+    setPendingCaptainId(null);
+    setBlockedAccount(null);
+    setState((prev) => ({
+      ...prev,
+      selectedDriverId: drv.id,
+      authSession: {
+        isAuthenticated: true,
+        role: 'driver',
+        accountId: drv.id,
+        accountStatus: 'approved',
+        driverId: drv.id,
+        pendingApprovalRequestId: undefined,
+      },
+    }));
+    setActiveRole('driver');
+    showToast(`أهلاً كابتن ${drv.name}`);
+    return { ok: true };
+  };
+
+  const handleStaffCodeLogin = async (payload: {
+    staffCode: string;
+    name: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const cleanCode = payload.staffCode.trim();
+    const cleanName = payload.name.trim().replace(/\s+/g, ' ');
+    if (!cleanCode || !cleanName) {
+      return { ok: false, error: 'يرجى إدخال كود الموظف واسم الموظف.' };
+    }
+
+    const remoteStaff = await authenticateStaffFromSupabase(cleanCode, cleanName);
+    const localStaff = state.staffList.find(
+      (s) =>
+        s.isActive &&
+        s.staffCode.trim() === cleanCode &&
+        s.name.trim().replace(/\s+/g, ' ').toLowerCase() === cleanName.toLowerCase()
+    );
+    const matched = remoteStaff || localStaff;
+    if (!matched) {
+      return {
+        ok: false,
+        error: 'كود الموظف أو الاسم غير مطابق للسجلات المفعّلة في جدول الموظفين.',
+      };
+    }
+
+    const staffProfile: StaffProfile = {
+      id: matched.id,
+      name: matched.name,
+      codeOrEmail: matched.staffCode,
+      permission: matched.permission,
+      createdAt: matched.createdAt,
+      isOwner: matched.permission === 'full_admin',
+    };
+
+    setBlockedAccount(null);
+    setPendingCaptainId(null);
+    setState((prev) => ({
+      ...prev,
+      staffList: upsertById(prev.staffList, matched, true),
+      authSession: {
+        isAuthenticated: true,
+        role: 'admin',
+        accountId: matched.id,
+        accountStatus: 'approved',
+        staff: staffProfile,
+        pendingApprovalRequestId: undefined,
+      },
+    }));
+    setActiveRole('admin');
+    showToast(`مرحباً ${matched.name} — تم فتح لوحة الإدارة`);
+    return { ok: true };
+  };
+
+  const handleCreateStaffRecord = async (payload: {
+    staffCode: string;
+    name: string;
+    permission: StaffPermission;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    if (!state.authSession.isAuthenticated || state.authSession.role !== 'admin') {
+      return { ok: false, error: 'غير مصرح بهذا الإجراء.' };
+    }
+    const cleanCode = payload.staffCode.trim();
+    const cleanName = payload.name.trim();
+    if (cleanCode.length < 2 || cleanName.length < 2) {
+      return { ok: false, error: 'يرجى إدخال كود موظف واسم صحيحين.' };
+    }
+    if (state.staffList.some((s) => s.staffCode.trim() === cleanCode)) {
+      return { ok: false, error: 'كود الموظف مستخدم بالفعل.' };
+    }
+
+    const newStaff: StaffRecord = {
+      id: `STF-${Date.now()}`,
+      staffCode: cleanCode,
+      name: cleanName,
+      permission: payload.permission,
+      isActive: true,
+      createdAt: new Date().toISOString(),
+    };
+
+    setState((prev) => ({
+      ...prev,
+      staffList: [newStaff, ...prev.staffList],
+    }));
+    const syncRes = await syncUpsertStaff(newStaff);
+    if (!syncRes.ok && supabase) {
+      return { ok: false, error: syncRes.error || 'تعذر حفظ كود الموظف في Supabase.' };
+    }
+    showToast(`تمت إضافة كود الموظف (${cleanName}) بنجاح`);
+    return { ok: true };
+  };
+
+  const handleDeleteStaffRecord = async (
+    staffId: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    if (!state.authSession.isAuthenticated || state.authSession.role !== 'admin') {
+      return { ok: false, error: 'غير مصرح بهذا الإجراء.' };
+    }
+    setState((prev) => ({
+      ...prev,
+      staffList: prev.staffList.filter((s) => s.id !== staffId),
+    }));
+    await syncDeleteStaff(staffId);
+    showToast('تم حذف كود الموظف من القائمة');
+    return { ok: true };
+  };
+
+  const handleLoginWithCredentials = async (payload: {
+    phone: string;
+    password: string;
+  }): Promise<{ ok: boolean; error?: string }> => {
+    const normalizedPhone = normalizePhoneInput(payload.phone);
+
+    // 1. Check Supabase user_accounts first for authoritative role & status, then local accounts
+    const remoteAccount = await fetchUserAccountByPhoneFromSupabase(normalizedPhone);
+    const localPool = ensureOwnerAccountPresent(state.accounts);
+    const localAccount = localPool.find(
+      (a) => normalizePhoneInput(a.phone) === normalizedPhone
+    );
+    const acc = remoteAccount || localAccount;
+
+    if (!acc) {
+      return {
+        ok: false,
+        error: 'رقم الموبايل غير مسجل أو كلمة المرور غير صحيحة.',
+      };
+    }
+
+    const validPwd = await verifySecret(
+      payload.password,
+      acc.passwordSalt,
+      acc.passwordHash
+    );
+    if (!validPwd) {
+      return {
+        ok: false,
+        error: 'رقم الموبايل غير مسجل أو كلمة المرور غير صحيحة.',
+      };
+    }
+
+    const linkedDriver =
+      acc.role === 'captain'
+        ? state.drivers.find(
+            (d) =>
+              d.id === acc.driverId ||
+              normalizePhoneInput(d.phone) === normalizedPhone
+          )
+        : undefined;
+
+    const effectiveStatus =
+      acc.role === 'owner'
+        ? 'approved'
+        : linkedDriver &&
+          (linkedDriver.status === 'suspended' ||
+            linkedDriver.accountStatus === 'suspended_review')
+        ? 'suspended'
+        : acc.status;
+
+    if (effectiveStatus !== 'approved') {
+      const blockedSnapshot: RegisteredAccount = {
+        ...acc,
+        status: effectiveStatus,
+      };
+      setBlockedAccount(blockedSnapshot);
+      setState((prev) => ({
+        ...prev,
+        accounts: ensureOwnerAccountPresent(upsertById(prev.accounts, acc, true)),
+        authSession: {
+          ...DEFAULT_AUTH_SESSION,
+          pendingApprovalRequestId:
+            effectiveStatus === 'pending_approval' ? acc.approvalRequestId : undefined,
+        },
+      }));
+      return { ok: true };
+    }
+
+    setBlockedAccount(null);
+
+    // Automatic Role-Based Routing on Login
+    if (acc.role === 'owner' || acc.role === 'admin') {
+      const staffProfile: StaffProfile = {
+        id: acc.id,
+        name: acc.fullName,
+        codeOrEmail: acc.phone,
+        permission: acc.role === 'owner' ? 'full_admin' : acc.permission || 'full_admin',
+        createdAt: acc.createdAt,
+        isOwner: acc.role === 'owner',
+      };
+      setState((prev) => ({
+        ...prev,
+        accounts: ensureOwnerAccountPresent(upsertById(prev.accounts, acc, true)),
+        authSession: {
+          isAuthenticated: true,
+          role: 'admin',
+          accountId: acc.id,
+          accountStatus: 'approved',
+          staff: staffProfile,
+          pendingApprovalRequestId: undefined,
+        },
+      }));
+      navigateToPublicRootSpa();
+      setIsAdminPortalRoute(false);
+      setActiveRole('admin');
+      showToast(
+        acc.role === 'owner'
+          ? `أهلاً بك يا ${acc.fullName} — تم فتح لوحة تحكم المالك`
+          : `أهلاً ${acc.fullName} — تم فتح لوحة الإدارة`
+      );
+      return { ok: true };
+    }
+
+    if (acc.role === 'captain') {
+      if (!linkedDriver) {
+        return {
+          ok: false,
+          error: 'بيانات مركبة الكابتن غير مكتملة بعد، يرجى التواصل مع الإدارة.',
+        };
+      }
+      setState((prev) => ({
+        ...prev,
+        accounts: ensureOwnerAccountPresent(upsertById(prev.accounts, acc, true)),
+        selectedDriverId: linkedDriver.id,
+        authSession: {
+          isAuthenticated: true,
+          role: 'driver',
+          accountId: acc.id,
+          accountStatus: 'approved',
+          driverId: linkedDriver.id,
+          pendingApprovalRequestId: undefined,
+        },
+      }));
+      setActiveRole('driver');
+      showToast(`أهلاً كابتن ${linkedDriver.name}`);
+      return { ok: true };
+    }
+
+    const profile = {
+      name: acc.fullName,
+      phone: acc.phone,
       loggedInAt: getFormattedNow(),
     };
     setState((prev) => ({
       ...prev,
+      accounts: ensureOwnerAccountPresent(upsertById(prev.accounts, acc, true)),
       authSession: {
         isAuthenticated: true,
         role: 'passenger',
+        accountId: acc.id,
+        accountStatus: 'approved',
         passenger: profile,
         pendingApprovalRequestId: undefined,
       },
@@ -1377,47 +2584,42 @@ export default function App() {
       name: profile.name,
       phone: profile.phone,
     });
-    showToast(`أهلاً بك يا ${profile.name} في Twsila`);
+    showToast(`أهلاً بك يا ${profile.name} في Twsilh`);
+    return { ok: true };
   };
 
-  const handleExistingDriverLogin = (driverId: string) => {
-    const drv = state.drivers.find((d) => d.id === driverId);
-    setState((prev) => ({
-      ...prev,
-      selectedDriverId: driverId,
-      authSession: {
-        isAuthenticated: true,
-        role: 'driver',
-        driverId,
-        pendingApprovalRequestId: undefined,
-      },
-    }));
-    setActiveRole('driver');
-    if (drv) {
-      showToast(`تم تسجيل الدخول بحساب كابتن ${drv.name}`);
-    }
-  };
-
-  const handleOwnerLogin = () => {
+  const handleAdminPortalAuthenticated = (owner: {
+    ownerId: string;
+    ownerName: string;
+    emailOrPhone: string;
+    isOwner?: boolean;
+    permission?: StaffPermission;
+  }) => {
+    const isOwner = owner.isOwner ?? true;
     const ownerProfile: StaffProfile = {
-      id: 'OWNER-AHMED',
-      name: 'أحمد عبدالحميد (المالك)',
-      codeOrEmail: '01022628521',
-      permission: 'full_admin',
+      id: owner.ownerId,
+      name: owner.ownerName,
+      codeOrEmail: owner.emailOrPhone,
+      permission: isOwner ? 'full_admin' : owner.permission || 'full_admin',
       createdAt: getFormattedNow(),
-      isOwner: true,
+      isOwner,
     };
+    setBlockedAccount(null);
     setState((prev) => ({
       ...prev,
       authSession: {
         isAuthenticated: true,
         role: 'admin',
+        accountId: owner.ownerId,
+        accountStatus: 'approved',
         staff: ownerProfile,
         pendingApprovalRequestId: undefined,
       },
     }));
+    navigateToPublicRootSpa();
+    setIsAdminPortalRoute(false);
     setActiveRole('admin');
-    showToast('مرحباً أحمد عبدالحميد — تم فتح بوابة المالك');
+    showToast(`مرحباً ${owner.ownerName} — تم فتح لوحة الإدارة`);
   };
 
   const handleSimulateSecurityAttempt = () => {
@@ -1459,13 +2661,16 @@ export default function App() {
   };
 
   const handleSignOut = () => {
+    setBlockedAccount(null);
+    setPendingCaptainId(null);
     setState((prev) => ({
       ...prev,
-      authSession: {
-        ...prev.authSession,
-        isAuthenticated: false,
-      },
+      authSession: DEFAULT_AUTH_SESSION,
     }));
+    setActiveRole('passenger');
+    if (supabase) {
+      void supabase.auth.signOut().catch(() => {});
+    }
   };
 
   // Build simulated driver offers tailored to Kafr El-Sheikh vehicles (Toktok / Motorcycle / Car)
@@ -1743,6 +2948,13 @@ export default function App() {
     }));
     void syncUpsertRide(newReq, undefined, schemaHintsRef.current.ridesCamel);
     void syncUpsertOffers(simOffers, schemaHintsRef.current.offersCamel);
+    syncSheetOrder({ request: newReq });
+    simOffers.forEach((off) =>
+      syncSheetBid({
+        offer: off,
+        captainPhone: state.drivers.find((d) => d.id === off.driverId)?.phone,
+      })
+    );
     void dispatchGsheetWithMonitoring(
       state.settings.gsheetWebhookUrl,
       isDelivery ? 'delivery_requested' : 'ride_requested',
@@ -1875,11 +3087,13 @@ export default function App() {
     const current = state.passengerActiveRequest;
     if (current && current.status === 'bidding') {
       const nextVer = (current.stateVersion ?? 1) + 1;
+      const nextFareReq = { ...current, offeredFare: sanitized, stateVersion: nextVer };
       void syncUpsertRide(
-        { ...current, offeredFare: sanitized, stateVersion: nextVer },
+        nextFareReq,
         undefined,
         schemaHintsRef.current.ridesCamel
       );
+      syncSheetOrder({ request: nextFareReq });
       emitNotification('ride.bid.counter_updated', {
         targetUserId: state.authSession.passenger?.phone || 'passenger',
         targetRole: 'sender_rider',
@@ -1912,11 +3126,13 @@ export default function App() {
     const current = state.passengerActiveRequest;
     if (current) {
       const nextVer = (current.stateVersion ?? 1) + 1;
+      const cancelledReq: RideRequest = { ...current, status: 'cancelled', stateVersion: nextVer };
       void syncUpsertRide(
-        { ...current, status: 'cancelled', stateVersion: nextVer },
+        cancelledReq,
         undefined,
         schemaHintsRef.current.ridesCamel
       );
+      syncSheetOrder({ request: cancelledReq, cancelReason: 'إلغاء من الراكب' });
       emitNotification('ride.request.cancelled', {
         targetUserId: state.authSession.passenger?.phone || 'passenger',
         targetRole: 'sender_rider',
@@ -1999,6 +3215,12 @@ export default function App() {
       };
       void syncUpsertRide(updatedReq, undefined, schemaHintsRef.current.ridesCamel);
       void syncUpsertOffers(updatedOffers, schemaHintsRef.current.offersCamel);
+      syncSheetOrder({ request: updatedReq, captain: assignedDriver });
+      syncSheetBid({
+        offer: { ...offer, status: 'accepted', proposedFare: safeProposedFare },
+        captainPhone: assignedDriver?.phone,
+        statusOverride: 'مقبول',
+      });
 
       emitNotification(
         isDelivery ? 'delivery.courier.assigned' : 'ride.captain.assigned',
@@ -2091,6 +3313,11 @@ export default function App() {
         [{ ...target, status: 'rejected' }],
         schemaHintsRef.current.offersCamel
       );
+      syncSheetBid({
+        offer: { ...target, status: 'rejected' },
+        captainPhone: state.drivers.find((d) => d.id === target.driverId)?.phone,
+        statusOverride: 'مرفوض',
+      });
     }
     setState((prev) => ({
       ...prev,
@@ -2331,9 +3558,15 @@ export default function App() {
           completedTripRecord,
           schemaHintsRef.current.ridesCamel
         );
+        syncSheetOrder({
+          request: finishedTrip,
+          captain: updatedDriverRecord || state.drivers.find((d) => d.id === finishedTrip.assignedDriverId),
+          completedAt: new Date().toISOString(),
+        });
       }
       if (updatedDriverRecord) {
         void syncUpsertDriver(updatedDriverRecord, schemaHintsRef.current.driversCamel);
+        syncSheetDriverRecord(updatedDriverRecord);
         if (isDriverWalletBlocked(updatedDriverRecord.walletBalance, state.settings.minWalletLimit)) {
           emitNotification('captain.wallet.low_blocked', {
             targetUserId: updatedDriverRecord.id,
@@ -2375,8 +3608,22 @@ export default function App() {
       }
       if (newTxRecord) {
         void syncUpsertTransaction(newTxRecord, schemaHintsRef.current.txCamel);
+        syncSheetAuditOrFinance({
+          eventId: newTxRecord.id,
+          eventType: isDelivery ? 'عمولة توصيل طرد' : 'عمولة رحلة مكتملة',
+          actor: newTxRecord.driverName,
+          details: newTxRecord.note || newTxRecord.label,
+          amountEgp: Math.abs(newTxRecord.amount),
+        });
       }
       if (completedTripRecord) {
+        syncSheetAuditOrFinance({
+          eventId: completedTripRecord.id,
+          eventType: isDelivery ? 'اكتمال توصيل طرد' : 'اكتمال رحلة',
+          actor: completedTripRecord.driverName,
+          details: `${completedTripRecord.pickupLabel} -> ${completedTripRecord.dropoffLabel} (${completedTripRecord.passengerName})`,
+          amountEgp: completedTripRecord.finalFare,
+        });
         void dispatchGsheetWithMonitoring(
           state.settings.gsheetWebhookUrl,
           nextStatus === 'returned'
@@ -2486,6 +3733,10 @@ export default function App() {
       stateVersion: nextVer,
     };
     void syncUpsertRide(updatedRide, undefined, schemaHintsRef.current.ridesCamel);
+    syncSheetOrder({
+      request: updatedRide,
+      captain: state.drivers.find((d) => d.id === updatedRide.assignedDriverId),
+    });
 
     setState((prev) => {
       const prevTarget =
@@ -2675,6 +3926,11 @@ export default function App() {
       openRequests: prev.openRequests.map((r) => (r.id === requestId ? updated : r)),
     }));
     void syncUpsertRide(updated, undefined, schemaHintsRef.current.ridesCamel);
+    syncSheetOrder({
+      request: updated,
+      captain: state.drivers.find((d) => d.id === updated.assignedDriverId),
+      cancelReason: reason,
+    });
 
     emitNotification('delivery.failed_or_returning', {
       targetUserId: target.passengerPhone || 'passenger',
@@ -2721,7 +3977,13 @@ export default function App() {
       pickup: pickupSummary,
       dropoff: dropoffSummary,
     });
-    showToast('تم إطلاق تنبيه الطوارئ العاجل P0 لإدارة Twsila!');
+    syncSheetAuditOrFinance({
+      eventId: incidentId,
+      eventType: 'طوارئ SOS عاجلة',
+      actor: request.passengerName,
+      details: `طلب #${request.id} · كابتن ${request.assignedOffer?.driverName || 'غير معيّن'} · ${pickupSummary} -> ${dropoffSummary}`,
+    });
+    showToast('تم إطلاق تنبيه الطوارئ العاجل P0 لإدارة Twsilh!');
   };
 
   const handleUpdateDefaultPhonePrivacy = (hidePhone: boolean) => {
@@ -2754,6 +4016,10 @@ export default function App() {
     };
 
     void syncUpsertRide(updated, undefined, schemaHintsRef.current.ridesCamel);
+    syncSheetOrder({
+      request: updated,
+      captain: state.drivers.find((d) => d.id === updated.assignedDriverId),
+    });
     setState((prev) => ({
       ...prev,
       passengerActiveRequest:
@@ -2847,6 +4113,14 @@ export default function App() {
       [requestId]: [...(prev[requestId] || []), orderMsg],
     }));
     void syncInsertOrderMessage(orderMsg, schemaHintsRef.current.orderMessagesCamel);
+    syncSheetOrderChatMessage({
+      messageId: msgId,
+      orderId: requestId,
+      senderRole: sender === 'passenger' ? 'راكب' : 'كابتن',
+      senderName,
+      text: trimmed,
+      timestamp: nowIso,
+    });
 
     if (currentTarget) {
       const legacyMsg = {
@@ -2980,6 +4254,7 @@ export default function App() {
 
       void syncUpsertSupportThread(updatedThread);
       void syncInsertSupportMessage(msg);
+      syncSheetSupportMessage({ thread: updatedThread, message: msg });
 
       emitNotification('admin.support.new_message', {
         targetUserId: 'admin',
@@ -3040,7 +4315,7 @@ export default function App() {
 
       const adminId = state.authSession.staff?.id || 'ADMIN-TWSILA';
       const adminDisplayName =
-        payload.senderName || state.authSession.staff?.name || 'إدارة Twsila';
+        payload.senderName || state.authSession.staff?.name || 'إدارة Twsilh';
 
       const msg: SupportMessage = {
         id: msgId,
@@ -3065,6 +4340,7 @@ export default function App() {
 
       if (targetThread) {
         void syncUpsertSupportThread(targetThread);
+        syncSheetSupportMessage({ thread: targetThread, message: msg });
       }
       void syncInsertSupportMessage(msg);
 
@@ -3145,6 +4421,19 @@ export default function App() {
           prev.map((t) => (t.id === threadId ? updated : t))
         );
         void syncUpsertSupportThread(updated);
+        syncSheetSupportMessage({
+          thread: updated,
+          message: {
+            id: `SUP-RES-${updated.id}`,
+            threadId: updated.id,
+            senderId: state.authSession.staff?.id || 'ADMIN-TWSILA',
+            senderRole: 'admin',
+            senderName: state.authSession.staff?.name || 'إدارة Twsilh',
+            messageText: 'تم إغلاق التذكرة وتحديدها كمحلولة ✓',
+            isRead: true,
+            createdAt: new Date().toISOString(),
+          },
+        });
       }
       showToast('تم إغلاق محادثة الدعم وتحديدها كمحلولة ✓');
     },
@@ -3383,8 +4672,16 @@ export default function App() {
       setActiveRole('driver');
     }
     void syncUpsertDriver(newDriver, schemaHintsRef.current.driversCamel);
+    syncSheetDriverRecord(newDriver);
     if (welcomeTx) {
       void syncUpsertTransaction(welcomeTx, schemaHintsRef.current.txCamel);
+      syncSheetAuditOrFinance({
+        eventId: welcomeTx.id,
+        eventType: 'رصيد ترحيبي للكابتن',
+        actor: 'النظام',
+        details: `مكافأة تسجيل كابتن ${newDriver.name}`,
+        amountEgp: welcomeTx.amount,
+      });
     }
     if (newDriver.docStatus === 'pending_review') {
       emitNotification('admin.user.pending_review', {
@@ -3466,6 +4763,11 @@ export default function App() {
         ],
       }));
       void syncUpsertOffers([offer], schemaHintsRef.current.offersCamel);
+      syncSheetBid({
+        offer,
+        captainPhone: driver.phone,
+        statusOverride: 'معلق',
+      });
       emitNotification('ride.bid.received', {
         targetUserId: req.passengerPhone || 'passenger',
         targetRole: 'sender_rider',
@@ -3513,6 +4815,12 @@ export default function App() {
       }));
       void syncUpsertRide(updatedReq, undefined, schemaHintsRef.current.ridesCamel);
       void syncUpsertOffers([acceptedOffer], schemaHintsRef.current.offersCamel);
+      syncSheetOrder({ request: updatedReq, captain: driver });
+      syncSheetBid({
+        offer: acceptedOffer,
+        captainPhone: driver.phone,
+        statusOverride: 'مقبول',
+      });
       emitNotification('captain.bid.accepted', {
         targetUserId: driver.id,
         targetRole: 'captain',
@@ -3557,6 +4865,11 @@ export default function App() {
         ],
       }));
       void syncUpsertOffers([offer], schemaHintsRef.current.offersCamel);
+      syncSheetBid({
+        offer,
+        captainPhone: driver.phone,
+        statusOverride: 'معلق',
+      });
       emitNotification('ride.bid.received', {
         targetUserId: req.passengerPhone || 'passenger',
         targetRole: 'sender_rider',
@@ -3604,6 +4917,12 @@ export default function App() {
       }));
       void syncUpsertRide(updatedReq, undefined, schemaHintsRef.current.ridesCamel);
       void syncUpsertOffers([acceptedOffer], schemaHintsRef.current.offersCamel);
+      syncSheetOrder({ request: updatedReq, captain: driver });
+      syncSheetBid({
+        offer: acceptedOffer,
+        captainPhone: driver.phone,
+        statusOverride: 'مقبول',
+      });
       emitNotification('captain.bid.accepted', {
         targetUserId: driver.id,
         targetRole: 'captain',
@@ -3670,13 +4989,28 @@ export default function App() {
         createdAt: new Date().toISOString(),
       };
 
+      const targetDriverPhone = normalizePhoneInput(targetDriver.phone);
       setState((prev) => ({
         ...prev,
         drivers: prev.drivers.map((d) => (d.id === captainId ? updatedDriver : d)),
         penaltyLogs: [logEntry, ...prev.penaltyLogs],
+        accounts: shouldSuspend
+          ? prev.accounts.map((acc) =>
+              acc.driverId === captainId ||
+              normalizePhoneInput(acc.phone) === targetDriverPhone
+                ? { ...acc, status: 'suspended' }
+                : acc
+            )
+          : prev.accounts,
       }));
       void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
       void syncInsertPenaltyLog(logEntry);
+      syncSheetDriverRecord(updatedDriver);
+      syncSheetPenaltyLog({
+        log: logEntry,
+        movementType: 'خصم',
+        balanceAfter: nextPenaltyPoints,
+      });
 
       const reasonLabel =
         reasonType === 'captain_cancelled_no_reason'
@@ -3787,6 +5121,11 @@ export default function App() {
     }));
     void syncUpsertRide(reopened, undefined, schemaHintsRef.current.ridesCamel);
     void syncUpsertOffers(updatedOffers, schemaHintsRef.current.offersCamel);
+    syncSheetOrder({
+      request: reopened,
+      captain: driver,
+      cancelReason: notes.trim() || (reasonCategory === 'no_valid_reason' ? 'إلغاء كابتن بدون سبب' : 'عذر طارئ من الكابتن'),
+    });
 
     emitNotification('ride.captain.cancelled_reopened', {
       targetUserId: target.passengerPhone || 'passenger',
@@ -3829,7 +5168,7 @@ export default function App() {
     details: string;
   }) => {
     const complaintId = `CMP-${Date.now()}-${Math.floor(Math.random() * 999)}`;
-    const riderName = state.authSession.passenger?.name || 'راكب Twsila';
+    const riderName = state.authSession.passenger?.name || 'راكب Twsilh';
     const newComplaint: RiderComplaint = {
       id: complaintId,
       orderId: payload.orderId,
@@ -3857,17 +5196,36 @@ export default function App() {
       };
     }
 
+    const updatedDriverPhone = updatedDriver
+      ? normalizePhoneInput(updatedDriver.phone)
+      : '';
     setState((prev) => ({
       ...prev,
       riderComplaints: [newComplaint, ...prev.riderComplaints],
       drivers: updatedDriver
         ? prev.drivers.map((d) => (d.id === updatedDriver!.id ? updatedDriver! : d))
         : prev.drivers,
+      accounts:
+        updatedDriver && updatedDriver.status === 'suspended'
+          ? prev.accounts.map((acc) =>
+              acc.driverId === updatedDriver!.id ||
+              normalizePhoneInput(acc.phone) === updatedDriverPhone
+                ? { ...acc, status: 'suspended' }
+                : acc
+            )
+          : prev.accounts,
     }));
 
     void syncUpsertRiderComplaint(newComplaint);
+    syncSheetAuditOrFinance({
+      eventId: newComplaint.id,
+      eventType: 'شكوى راكب جديدة',
+      actor: riderName,
+      details: `شكوى (${payload.category}) ضد كابتن ${payload.captainName} على طلب #${payload.orderId}`,
+    });
     if (updatedDriver) {
       void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
+      syncSheetDriverRecord(updatedDriver);
     }
 
     emitNotification('admin.quality.repeated_issues', {
@@ -3883,7 +5241,7 @@ export default function App() {
         issue_detail: `شكوى راكب (${payload.category}) على الطلب #${payload.orderId}`,
       },
     });
-    showToast('تم إرسال شكواك لإدارة Twsila للمراجعة واتخاذ الإجراء اللازم');
+    showToast('تم إرسال شكواك لإدارة Twsilh للمراجعة واتخاذ الإجراء اللازم');
   };
 
   const handleConfirmComplaintPenalty = (complaintId: string, customPoints?: number) => {
@@ -3960,11 +5318,32 @@ export default function App() {
       accountStatus: 'active',
       status: 'active',
     };
+    const targetPhone = normalizePhoneInput(target.phone);
     setState((prev) => ({
       ...prev,
       drivers: prev.drivers.map((d) => (d.id === captainId ? updated : d)),
+      accounts: prev.accounts.map((acc) =>
+        acc.driverId === captainId || normalizePhoneInput(acc.phone) === targetPhone
+          ? { ...acc, status: 'approved' }
+          : acc
+      ),
     }));
     void syncUpsertDriver(updated, schemaHintsRef.current.driversCamel);
+    syncSheetDriverRecord(updated, 'مفعل');
+    syncSheetPenaltyLog({
+      log: {
+        id: `PEN-RST-${Date.now()}`,
+        captainId: updated.id,
+        captainName: updated.name,
+        reasonType: 'admin_manual_adjustment',
+        pointsDeducted: target.penaltyPoints ?? 0,
+        notes: 'تصفير نقاط الخصم وإعادة تفعيل حساب الكابتن',
+        createdBy: state.authSession.staff?.name || 'الأدمن',
+        createdAt: new Date().toISOString(),
+      },
+      movementType: 'استرداد',
+      balanceAfter: 0,
+    });
     showToast(`تم تصفير نقاط الخصم وإعادة تفعيل حساب كابتن ${target.name}`);
   };
 
@@ -4104,6 +5483,10 @@ export default function App() {
           }));
           void syncUpsertRide(reopenedReq, undefined, schemaHintsRef.current.ridesCamel);
           void syncUpsertOffers(updatedOffers, schemaHintsRef.current.offersCamel);
+          syncSheetOrder({
+            request: reopenedReq,
+            cancelReason: 'عدم تحرك الكابتن خلال 3 دقائق',
+          });
 
           emitNotification('ride.captain.reassigned_no_movement', {
             targetUserId: req.passengerPhone || 'passenger',
@@ -4138,6 +5521,12 @@ export default function App() {
       schemaHintsRef.current.settingsRowId,
       schemaHintsRef.current.settingsCamel
     );
+    setGoogleSheetsWebhookOverride(next.gsheetWebhookUrl);
+    syncSheetAuditOrFinance({
+      eventType: 'تحديث إعدادات المنصة',
+      actor: state.authSession.staff?.name || 'الإدارة',
+      details: `نموذج الربح: ${next.revenueModel} · العمولة: ${next.commissionRate}% · نطاق الكابتن: ${next.captainMatchRadiusKm ?? 10} كم`,
+    });
   };
 
   const handleTopUpDriver = (
@@ -4177,6 +5566,14 @@ export default function App() {
     }));
     void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
     void syncUpsertTransaction(newTx, schemaHintsRef.current.txCamel);
+    syncSheetDriverRecord(updatedDriver);
+    syncSheetAuditOrFinance({
+      eventId: newTx.id,
+      eventType: `شحن محفظة كابتن (${method})`,
+      actor: state.authSession.staff?.name || 'الإدارة',
+      details: `شحن رصيد كابتن ${target.name} — الرصيد بعد الشحن: ${newBalance} ج.م`,
+      amountEgp: numericAmount,
+    });
     void dispatchGsheetWithMonitoring(state.settings.gsheetWebhookUrl, 'wallet_topup', {
       driverId: target.id,
       driverName: target.name,
@@ -4202,58 +5599,57 @@ export default function App() {
   const handleSettleDriverCod = (driverId: string) => {
     const target = state.drivers.find((d) => d.id === driverId);
     if (!target || (target.codCashHeld ?? 0) <= 0) return;
+    const settledAmount = target.codCashHeld ?? 0;
     const updatedDriver: Driver = { ...target, codCashHeld: 0 };
     setState((prev) => ({
       ...prev,
       drivers: prev.drivers.map((d) => (d.id === driverId ? updatedDriver : d)),
     }));
     void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
+    syncSheetDriverRecord(updatedDriver);
+    syncSheetAuditOrFinance({
+      eventType: 'تسوية عهدة كاش COD',
+      actor: state.authSession.staff?.name || 'الإدارة',
+      details: `تصفير عهدة COD لكابتن ${target.name}`,
+      amountEgp: settledAmount,
+    });
     showToast(`تم تصفير عهدة تحصيل COD لكابتن ${target.name}`);
-  };
-
-  const handleReplenishRequests = () => {
-    const stamp = Date.now();
-    const freshSeeded: RideRequest[] = INITIAL_OPEN_REQUESTS.map((r, idx) => ({
-      ...r,
-      id: `${r.serviceType === 'delivery' ? 'PKG' : 'REQ'}-${Math.floor(510 + (stamp % 300) + idx)}`,
-      stateVersion: 1,
-      status: 'bidding',
-      createdAt: 'الآن',
-      chatMessages: [],
-    }));
-    setState((prev) => ({
-      ...prev,
-      openRequests: [
-        ...prev.openRequests.filter(
-          (r) => r.status !== 'completed' && r.status !== 'delivered' && r.status !== 'returned'
-        ),
-        ...freshSeeded,
-      ],
-    }));
-    void Promise.all(
-      freshSeeded.map((r) =>
-        syncUpsertRide(r, undefined, schemaHintsRef.current.ridesCamel)
-      )
-    );
-    showToast('تم جلب طلبات مشاوير وطرود جديدة في كفر الشيخ');
   };
 
   const handleToggleDriverStatus = (driverId: string) => {
     const target = state.drivers.find((d) => d.id === driverId);
     if (target) {
+      const nextDriverStatus = target.status === 'active' ? 'suspended' : 'active';
       const updatedDriver: Driver = {
         ...target,
-        status: target.status === 'active' ? 'suspended' : 'active',
+        status: nextDriverStatus,
+        accountStatus: nextDriverStatus === 'active' ? 'active' : 'suspended_review',
       };
       void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
+      syncSheetDriverRecord(updatedDriver);
     }
+    const targetPhone = target ? normalizePhoneInput(target.phone) : '';
     setState((prev) => ({
       ...prev,
       drivers: prev.drivers.map((d) =>
         d.id === driverId
-          ? { ...d, status: d.status === 'active' ? 'suspended' : 'active' }
+          ? {
+              ...d,
+              status: d.status === 'active' ? 'suspended' : 'active',
+              accountStatus: d.status === 'active' ? 'suspended_review' : 'active',
+            }
           : d
       ),
+      accounts: prev.accounts.map((acc) => {
+        const matches =
+          acc.driverId === driverId ||
+          (targetPhone && normalizePhoneInput(acc.phone) === targetPhone);
+        if (!matches) return acc;
+        return {
+          ...acc,
+          status: target?.status === 'active' ? 'suspended' : 'approved',
+        };
+      }),
     }));
   };
 
@@ -4263,13 +5659,26 @@ export default function App() {
     const updatedDriver: Driver = {
       ...target,
       docStatus,
+      isVerified: docStatus === 'verified',
       status: docStatus === 'rejected' ? 'suspended' : 'active',
+      accountStatus: docStatus === 'rejected' ? 'suspended_review' : 'active',
     };
+    const targetPhone = normalizePhoneInput(target.phone);
     setState((prev) => ({
       ...prev,
       drivers: prev.drivers.map((d) => (d.id === driverId ? updatedDriver : d)),
+      accounts: prev.accounts.map((acc) => {
+        const matches =
+          acc.driverId === driverId || normalizePhoneInput(acc.phone) === targetPhone;
+        if (!matches) return acc;
+        return {
+          ...acc,
+          status: docStatus === 'rejected' ? 'suspended' : 'approved',
+        };
+      }),
     }));
     void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
+    syncSheetDriverRecord(updatedDriver, docStatus === 'rejected' ? 'موقوف' : 'مفعل');
     void dispatchGsheetWithMonitoring(state.settings.gsheetWebhookUrl, 'driver_doc_reviewed', {
       driverId: target.id,
       driverName: target.name,
@@ -4328,6 +5737,14 @@ export default function App() {
     }));
     void syncUpsertDriver(updatedDriver, schemaHintsRef.current.driversCamel);
     void syncUpsertTransaction(newTx, schemaHintsRef.current.txCamel);
+    syncSheetDriverRecord(updatedDriver);
+    syncSheetAuditOrFinance({
+      eventId: newTx.id,
+      eventType: `تحصيل اشتراك ${cadenceLabel}`,
+      actor: state.authSession.staff?.name || 'الإدارة',
+      details: `تحصيل اشتراك ${cadenceLabel} من كابتن ${target.name}`,
+      amountEgp: fee,
+    });
     showToast('تم تحصيل رسوم الاشتراك الثابت وتسجيلها في الإيرادات');
   };
 
@@ -4427,14 +5844,28 @@ export default function App() {
     resolveGsheetWebhookUrl(state.settings.gsheetWebhookUrl)
   );
 
+  const roleNotifications = useMemo(
+    () =>
+      notifications.filter((n) => {
+        if (activeRole === 'passenger') {
+          return n.targetRole === 'sender_rider' || n.targetRole === 'recipient';
+        }
+        if (activeRole === 'driver') {
+          return n.targetRole === 'captain';
+        }
+        return true;
+      }),
+    [notifications, activeRole]
+  );
+
   const unreadNotificationsCount = useMemo(
-    () => notifications.filter((n) => !n.read).length,
-    [notifications]
+    () => roleNotifications.filter((n) => !n.read).length,
+    [roleNotifications]
   );
 
   const criticalBannerNotif = useMemo(
-    () => notifications.find((n) => n.priority === 'P0' && !n.acked) || null,
-    [notifications]
+    () => roleNotifications.find((n) => n.priority === 'P0' && !n.acked) || null,
+    [roleNotifications]
   );
 
   const hasCriticalUnread = Boolean(criticalBannerNotif);
@@ -4446,18 +5877,6 @@ export default function App() {
         n.id === item.id ? { ...n, read: true, acked: true } : n
       )
     );
-    if (item.deepLink.startsWith('twsila://driver') || item.deepLink.startsWith('twsila://captain')) {
-      setActiveRole('driver');
-    } else if (item.deepLink.startsWith('twsila://admin')) {
-      setActiveRole('admin');
-    } else if (item.deepLink.startsWith('twsila://support')) {
-      setActiveRole(item.targetRole === 'captain' ? 'driver' : 'passenger');
-    } else if (
-      item.deepLink.startsWith('twsila://order') ||
-      item.deepLink.startsWith('twsila://delivery')
-    ) {
-      setActiveRole('passenger');
-    }
     setShowNotifCenter(false);
   };
 
@@ -4527,9 +5946,60 @@ export default function App() {
     );
   }, [state.authSession.pendingApprovalRequestId, state.registrationRequests]);
 
-  const pendingOwnerQueueCount = useMemo(
-    () => state.registrationRequests.filter((r) => r.status === 'pending_approval').length,
-    [state.registrationRequests]
+  // Strict Data Isolation Views per Authenticated User
+  const passengerPhoneNorm = normalizePhoneInput(
+    state.authSession.passenger?.phone || ''
+  );
+  const passengerName = state.authSession.passenger?.name || '';
+
+  const isolatedPassengerActiveRequest = useMemo(() => {
+    const req = state.passengerActiveRequest;
+    if (!req) return null;
+    if (
+      req.passengerPhone &&
+      passengerPhoneNorm &&
+      normalizePhoneInput(req.passengerPhone) !== passengerPhoneNorm
+    ) {
+      return null;
+    }
+    return req;
+  }, [state.passengerActiveRequest, passengerPhoneNorm]);
+
+  const isolatedPassengerCompletedTrips = useMemo(
+    () =>
+      state.completedTrips.filter(
+        (t) => !passengerName || t.passengerName === passengerName
+      ),
+    [state.completedTrips, passengerName]
+  );
+
+  const isolatedPassengerSupportThreads = useMemo(
+    () =>
+      supportThreads.filter(
+        (t) =>
+          t.userRole === 'rider' &&
+          (!passengerPhoneNorm ||
+            normalizePhoneInput(t.userPhone) === passengerPhoneNorm ||
+            t.userId === passengerPhoneNorm)
+      ),
+    [supportThreads, passengerPhoneNorm]
+  );
+
+  const isolatedDriverTransactions = useMemo(
+    () => state.transactions.filter((tx) => tx.driverId === selectedDriver.id),
+    [state.transactions, selectedDriver.id]
+  );
+
+  const driverPhoneNorm = normalizePhoneInput(selectedDriver.phone || '');
+  const isolatedCaptainSupportThreads = useMemo(
+    () =>
+      supportThreads.filter(
+        (t) =>
+          t.userRole === 'captain' &&
+          (t.userId === selectedDriver.id ||
+            (driverPhoneNorm && normalizePhoneInput(t.userPhone) === driverPhoneNorm))
+      ),
+    [supportThreads, selectedDriver.id, driverPhoneNorm]
   );
 
   const currentUserLabel =
@@ -4540,6 +6010,35 @@ export default function App() {
       : state.authSession.staff?.name;
 
   if (!state.authSession.isAuthenticated) {
+    if (isAdminPortalRoute) {
+      return (
+        <>
+          {toastMsg && (
+            <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-950 text-lime-400 text-xs font-bold shadow-xl border border-slate-700 whitespace-nowrap">
+              {toastMsg}
+            </div>
+          )}
+          <AdminPortalAuth
+            settings={state.settings}
+            accounts={state.accounts}
+            onAuthenticatedOwner={handleAdminPortalAuthenticated}
+          />
+        </>
+      );
+    }
+
+    const blockedPhoneNorm = blockedSupportUser
+      ? normalizePhoneInput(blockedSupportUser.userPhone)
+      : '';
+    const blockedSupportThreads = blockedSupportUser
+      ? supportThreads.filter(
+          (t) =>
+            t.userRole === blockedSupportUser.userRole &&
+            (t.userId === blockedSupportUser.userId ||
+              normalizePhoneInput(t.userPhone) === blockedPhoneNorm)
+        )
+      : [];
+
     return (
       <>
         {toastMsg && (
@@ -4548,18 +6047,38 @@ export default function App() {
           </div>
         )}
         <AuthOnboarding
-          drivers={state.drivers}
           settings={state.settings}
-          hasGsheetsConnected={hasGsheetsConnected}
+          realtimeStatus={realtimeStatus}
+          pendingCaptain={
+            pendingCaptainId
+              ? state.drivers.find((d) => d.id === pendingCaptainId) || null
+              : null
+          }
           pendingApprovalRequest={pendingApprovalRequest}
-          pendingOwnerQueueCount={pendingOwnerQueueCount}
-          onSubmitRegistration={handleSubmitRegistration}
-          onEnterApprovedAccount={handleEnterApprovedAccount}
+          blockedAccount={blockedAccount}
+          onRiderQuickAuth={handleRiderQuickAuth}
+          onCaptainRegister={handleCaptainQuickRegister}
+          onCaptainPhoneLogin={handleCaptainPhoneLogin}
+          onStaffCodeLogin={handleStaffCodeLogin}
+          onLoginWithCredentials={handleLoginWithCredentials}
           onClearPendingView={handleClearPendingView}
-          onPassengerLogin={handlePassengerLogin}
-          onExistingDriverLogin={handleExistingDriverLogin}
-          onOwnerLogin={handleOwnerLogin}
+          onOpenSupportForBlockedUser={(user) => setBlockedSupportUser(user)}
         />
+        {blockedSupportUser && (
+          <SupportChatModal
+            isOpen={Boolean(blockedSupportUser)}
+            onClose={() => setBlockedSupportUser(null)}
+            userRole={blockedSupportUser.userRole}
+            userId={blockedSupportUser.userId}
+            userName={blockedSupportUser.userName}
+            userPhone={blockedSupportUser.userPhone}
+            threads={blockedSupportThreads}
+            messagesByThreadId={supportMessagesByThreadId}
+            onSendMessage={handleSendSupportMessage}
+            onMarkThreadRead={(threadId) => handleMarkSupportThreadRead(threadId, 'user')}
+            onUpdateThreadTopic={handleUpdateSupportThreadTopic}
+          />
+        )}
       </>
     );
   }
@@ -4567,20 +6086,9 @@ export default function App() {
   return (
     <div dir="rtl" className="min-h-screen bg-slate-100 text-slate-950 flex flex-col">
       <TopRoleBar
-        activeRole={activeRole}
-        onSelectRole={(role) => {
-          setActiveRole(role);
-          setState((prev) => ({
-            ...prev,
-            authSession: { ...prev.authSession, role },
-          }));
-        }}
-        onResetDemo={handleResetDemo}
+        activeRole={state.authSession.role}
+        onResetDemo={state.authSession.role === 'admin' ? handleResetDemo : undefined}
         onSignOut={handleSignOut}
-        hasLivePassengerRequest={Boolean(
-          state.passengerActiveRequest && state.passengerActiveRequest.status === 'bidding'
-        )}
-        liveOffersCount={pendingPassengerOffers.length}
         realtimeStatus={realtimeStatus}
         hasGsheetsConnected={hasGsheetsConnected}
         brandLogoUrl={state.settings.brandLogoUrl}
@@ -4621,9 +6129,9 @@ export default function App() {
       <NotificationCenter
         isOpen={showNotifCenter}
         onClose={() => setShowNotifCenter(false)}
-        activeRole={activeRole}
-        notifications={notifications}
-        fallbackLogs={fallbackLogs}
+        activeRole={state.authSession.role}
+        notifications={roleNotifications}
+        fallbackLogs={state.authSession.role === 'admin' ? fallbackLogs : []}
         soundEnabled={soundEnabled}
         onToggleSound={() => setSoundEnabled((v) => !v)}
         pushPermission={pushPermission}
@@ -4633,28 +6141,38 @@ export default function App() {
         }}
         onAckAndNavigate={handleAckAndNavigate}
         onMarkAllRead={() => {
-          notifications.forEach((n) => dispatcherRef.current?.confirmAck(n.eventId));
+          roleNotifications.forEach((n) => dispatcherRef.current?.confirmAck(n.eventId));
           setNotifications((prev) =>
-            prev.map((n) => ({ ...n, read: true, acked: true }))
+            prev.map((n) =>
+              roleNotifications.some((rn) => rn.id === n.id)
+                ? { ...n, read: true, acked: true }
+                : n
+            )
           );
         }}
         onClearNotifications={() => {
-          setNotifications([]);
-          setFallbackLogs([]);
+          if (state.authSession.role === 'admin') {
+            setNotifications([]);
+            setFallbackLogs([]);
+          } else {
+            const visibleIds = new Set(roleNotifications.map((n) => n.id));
+            setNotifications((prev) => prev.filter((n) => !visibleIds.has(n.id)));
+          }
         }}
       />
 
       <main className="flex-1">
-        {activeRole === 'passenger' && (
+        {state.authSession.role === 'passenger' && (
           <PassengerMode
-            activeRequest={state.passengerActiveRequest}
-            offers={pendingPassengerOffers}
+            activeRequest={isolatedPassengerActiveRequest}
+            offers={isolatedPassengerActiveRequest ? pendingPassengerOffers : []}
             drivers={state.drivers}
+            completedTrips={isolatedPassengerCompletedTrips}
             settings={state.settings}
             passengerProfile={state.authSession.passenger}
             orderMessages={
-              state.passengerActiveRequest
-                ? orderMessagesByOrderId[state.passengerActiveRequest.id] || []
+              isolatedPassengerActiveRequest
+                ? orderMessagesByOrderId[isolatedPassengerActiveRequest.id] || []
                 : []
             }
             onCreateRequest={handleCreatePassengerRequest}
@@ -4663,22 +6181,21 @@ export default function App() {
             onAcceptOffer={handleAcceptOffer}
             onDeclineOffer={handleDeclineOffer}
             onAdvanceTripStatus={(nextStatus) =>
-              state.passengerActiveRequest &&
-              handleUpdateTripStatus(state.passengerActiveRequest.id, nextStatus)
+              isolatedPassengerActiveRequest &&
+              handleUpdateTripStatus(isolatedPassengerActiveRequest.id, nextStatus)
             }
             onTogglePhonePrivacy={(reqId) => handleToggleRidePhonePrivacy(reqId)}
             onUpdateDefaultPhonePrivacy={handleUpdateDefaultPhonePrivacy}
             onSendChat={(text, sender, quickTag) =>
-              state.passengerActiveRequest &&
-              handleSendChat(state.passengerActiveRequest.id, text, sender, quickTag)
+              isolatedPassengerActiveRequest &&
+              handleSendChat(isolatedPassengerActiveRequest.id, text, sender, quickTag)
             }
             onMarkChatRead={(reqId) => handleMarkTripChatRead(reqId, 'rider')}
             onSubmitRating={handleSubmitRating}
             onSkipRating={handleSkipRating}
-            onSwitchToDriver={() => setActiveRole('driver')}
             onTriggerSOS={handleTriggerSOS}
             onSubmitComplaint={handleSubmitRiderComplaint}
-            supportThreads={supportThreads}
+            supportThreads={isolatedPassengerSupportThreads}
             supportMessagesByThreadId={supportMessagesByThreadId}
             onSendSupportMessage={handleSendSupportMessage}
             onMarkSupportThreadRead={(threadId) =>
@@ -4688,18 +6205,12 @@ export default function App() {
           />
         )}
 
-        {activeRole === 'driver' && (
+        {state.authSession.role === 'driver' && selectedDriver && (
           <DriverMode
-            drivers={state.drivers}
-            selectedDriverId={state.selectedDriverId}
-            onSelectDriverId={(id) => {
-              setLastReceipt(null);
-              setState((prev) => ({ ...prev, selectedDriverId: id }));
-            }}
+            driver={selectedDriver}
             onToggleOnline={handleToggleDriverOnline}
             onUpdateDriverLocation={handleUpdateDriverLocation}
             onUpdateDriverRadius={handleUpdateDriverRadius}
-            onRegisterDriver={(payload) => handleRegisterDriver(payload, false)}
             openRequests={driverFeedRequests}
             activeDriverTrip={activeDriverTrip}
             orderMessages={
@@ -4708,7 +6219,7 @@ export default function App() {
                 : []
             }
             settings={state.settings}
-            transactions={state.transactions}
+            transactions={isolatedDriverTransactions}
             lastReceipt={lastReceipt}
             onClearReceipt={() => setLastReceipt(null)}
             onAcceptAtPassengerPrice={handleDriverAcceptAtPassengerPrice}
@@ -4720,11 +6231,8 @@ export default function App() {
             onFailDeliveryAndReturn={handleFailDeliveryAndReturn}
             onSendChat={handleSendChat}
             onMarkChatRead={(reqId) => handleMarkTripChatRead(reqId, 'captain')}
-            onSwitchToAdmin={() => setActiveRole('admin')}
-            onSwitchToPassenger={() => setActiveRole('passenger')}
-            onReplenishRequests={handleReplenishRequests}
             submittedOfferRequestIds={submittedOfferRequestIds}
-            supportThreads={supportThreads}
+            supportThreads={isolatedCaptainSupportThreads}
             supportMessagesByThreadId={supportMessagesByThreadId}
             onSendSupportMessage={handleSendSupportMessage}
             onMarkSupportThreadRead={(threadId) =>
@@ -4734,7 +6242,7 @@ export default function App() {
           />
         )}
 
-        {activeRole === 'admin' && (
+        {state.authSession.role === 'admin' && (
           <AdminDashboard
             drivers={state.drivers}
             completedTrips={state.completedTrips}
@@ -4747,6 +6255,16 @@ export default function App() {
             registrationAuditLog={state.registrationAuditLog}
             penaltyLogs={state.penaltyLogs}
             riderComplaints={state.riderComplaints}
+            accounts={state.accounts}
+            staffList={state.staffList}
+            onCreateStaffRecord={handleCreateStaffRecord}
+            onDeleteStaffRecord={handleDeleteStaffRecord}
+            onToggleAccountStatus={handleToggleAccountStatus}
+            onCreateAdminStaff={handleCreateAdminStaff}
+            onPromoteUserToAdmin={handlePromoteUserToAdmin}
+            onUpdateAdminPermission={handleUpdateAdminPermission}
+            onRemoveAdminStaff={handleRemoveAdminStaff}
+            onChangeAdminPassword={handleChangeAdminPassword}
             onApproveRegistration={handleApproveRegistration}
             onRejectRegistration={handleRejectRegistration}
             onSimulateSecurityAttempt={handleSimulateSecurityAttempt}

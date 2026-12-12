@@ -1,12 +1,15 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
+  ArrowLeft,
   ArrowUpDown,
   Banknote,
   Briefcase,
   CheckCircle2,
+  ClipboardList,
   Clock,
   Crosshair,
+  Edit3,
   Eye,
   EyeOff,
   Headphones,
@@ -27,12 +30,14 @@ import {
   ShieldCheck,
   Snowflake,
   Star,
+  User,
   Wallet,
   X,
 } from 'lucide-react';
 import { getCenterById, getVehicleOption } from '../data/kfsLocations';
 import {
   KfsPlaceSuggestion,
+  buildImmediateLocalPlace,
   calculateKfsPlacesDistance,
   calculateTieredInDriveFare,
   fetchOsrmRoute,
@@ -44,6 +49,7 @@ import {
 } from '../data/kfsPlaces';
 import {
   CashChangePreference,
+  CompletedTrip,
   Driver,
   DriverOffer,
   FeePayer,
@@ -72,6 +78,7 @@ interface PassengerModeProps {
   activeRequest: RideRequest | null;
   offers: DriverOffer[];
   drivers: Driver[];
+  completedTrips?: CompletedTrip[];
   settings: PlatformSettings;
   passengerProfile?: PassengerProfile;
   orderMessages?: OrderMessage[];
@@ -118,7 +125,6 @@ interface PassengerModeProps {
   onMarkChatRead?: (requestId: string) => void;
   onSubmitRating: (stars: number, comment: string) => void;
   onSkipRating: () => void;
-  onSwitchToDriver: () => void;
   onTriggerSOS: (request: RideRequest) => void;
   onSubmitComplaint?: (payload: {
     orderId: string;
@@ -149,7 +155,14 @@ interface PassengerModeProps {
   ) => void;
 }
 
-const VEHICLE_SELECTOR_CARDS: {
+const CAR_SELECTOR_CARD = {
+  id: 'car' as VehicleType,
+  label: 'طلب سيارة',
+  tagline: 'مريحة للمشاوير والأسرة',
+  startingHint: 'من 25 ج.م',
+};
+
+const COMPACT_VEHICLE_CARDS: {
   id: VehicleType;
   label: string;
   tagline: string;
@@ -157,21 +170,15 @@ const VEHICLE_SELECTOR_CARDS: {
 }[] = [
   {
     id: 'motorcycle',
-    label: 'موتوسيكل',
+    label: 'طلب موتوسيكل',
     tagline: 'أسرع وأوفر',
     startingHint: 'من 10 ج.م',
   },
   {
     id: 'toktok',
-    label: 'توكتوك',
-    tagline: 'للمشاوير الداخلية السريعة',
+    label: 'طلب توكتوك',
+    tagline: 'للمشاوير الداخلية والقرى',
     startingHint: 'من 15 ج.م',
-  },
-  {
-    id: 'car',
-    label: 'سيارة',
-    tagline: 'مريحة للمسافات والطلبات',
-    startingHint: 'من 25 ج.م',
   },
 ];
 
@@ -195,6 +202,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   activeRequest,
   offers,
   drivers,
+  completedTrips = [],
   passengerProfile,
   orderMessages = [],
   onCreateRequest,
@@ -209,7 +217,6 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   onMarkChatRead,
   onSubmitRating,
   onSkipRating,
-  onSwitchToDriver,
   onTriggerSOS,
   onSubmitComplaint,
   supportThreads = [],
@@ -220,20 +227,24 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
 }) => {
   // Core 1-screen Booking State
   const [showSupportChat, setShowSupportChat] = useState(false);
+  const [riderTab, setRiderTab] = useState<'trip' | 'orders'>('trip');
+  const [showDestinationSheet, setShowDestinationSheet] = useState(false);
   const [serviceType, setServiceType] = useState<ServiceType>('ride');
-  const [vehicleType, setVehicleType] = useState<VehicleType>('motorcycle');
+  const [vehicleType, setVehicleType] = useState<VehicleType>('car');
   const [hidePhoneNumber, setHidePhoneNumber] = useState<boolean>(
     passengerProfile?.defaultHidePhoneNumber ?? true
   );
   const [swapSpinCount, setSwapSpinCount] = useState(0);
 
   const [pickupPlace, setPickupPlace] = useState<KfsPlaceSuggestion | null>(null);
+  const [pickupCoords, setPickupCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [dropoffPlace, setDropoffPlace] = useState<KfsPlaceSuggestion | null>(null);
   const [pickupQuery, setPickupQuery] = useState<string>('');
   const [dropoffQuery, setDropoffQuery] = useState<string>('');
   const [activeField, setActiveField] = useState<'pickup' | 'dropoff' | null>(null);
 
   const [isLocatingGps, setIsLocatingGps] = useState(false);
+  const [gpsFocusNonce, setGpsFocusNonce] = useState(0);
   const [liveGpsCoords, setLiveGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [liveSearchResults, setLiveSearchResults] = useState<KfsPlaceSuggestion[]>([]);
   const [isSearchingPhoton, setIsSearchingPhoton] = useState(false);
@@ -281,6 +292,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const pickupInputRef = useRef<HTMLInputElement | null>(null);
   const dropoffInputRef = useRef<HTMLInputElement | null>(null);
+  const gpsRequestSeqRef = useRef(0);
 
   const unreadCaptainMessagesCount = useMemo(
     () =>
@@ -338,7 +350,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       () => {
         // Silent ignore when permission not granted yet
       },
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
     );
     return () => {
       navigator.geolocation.clearWatch(watchId);
@@ -462,8 +474,10 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   );
 
   const handleSelectSuggestion = (place: KfsPlaceSuggestion) => {
+    gpsRequestSeqRef.current += 1;
     if (activeField === 'pickup') {
       setPickupPlace(place);
+      setPickupCoords({ lat: place.lat, lng: place.lng });
       setPickupQuery(place.name);
       if (!effectiveDropoffPlace) {
         setActiveField('dropoff');
@@ -482,12 +496,14 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   };
 
   const handleConfirmCustomTypedText = () => {
+    gpsRequestSeqRef.current += 1;
     if (activeField === 'pickup') {
       const resolved = resolveCustomTypedLocation(pickupQuery, {
         anchor: dropoffPlace,
       });
       if (!resolved) return;
       setPickupPlace(resolved);
+      setPickupCoords({ lat: resolved.lat, lng: resolved.lng });
       setPickupQuery(resolved.name);
       if (!effectiveDropoffPlace) {
         setActiveField('dropoff');
@@ -512,48 +528,81 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
 
   const handleUseCurrentLocation = () => {
     setLocationNotice(null);
+    setFareError(null);
     setIsLocatingGps(true);
+    const reqSeq = ++gpsRequestSeqRef.current;
 
-    const handleGpsUnavailable = (customMessage?: string) => {
+    const handleGpsError = (err?: GeolocationPositionError | null, customMessage?: string) => {
+      if (gpsRequestSeqRef.current !== reqSeq) return;
       setIsLocatingGps(false);
       setMapSelectionTarget('pickup');
-      setActiveField('pickup');
-      setLocationNotice(
-        customMessage ||
-          'تعذر تحديد GPS تلقائياً — اختر مركزك وقريتك من خريطة كفر الشيخ أو اكتب منطقتك يدوياً (مثل: الحامول - حامول العرب)'
-      );
-      setTimeout(() => pickupInputRef.current?.focus(), 30);
+      if (customMessage) {
+        setLocationNotice(customMessage);
+        return;
+      }
+      if (err?.code === 1) {
+        setLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
+      } else if (err?.code === 2 || err?.code === 3) {
+        setLocationNotice(
+          'يرجى تفعيل الـ GPS والسماح بالوصول للموقع (تعذر التقاط إشارة GPS دقيقة حالياً).'
+        );
+      } else {
+        setLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
+      }
     };
 
     if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      handleGpsUnavailable();
+      handleGpsError(null, 'يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
       return;
     }
 
     navigator.geolocation.getCurrentPosition(
       async (pos) => {
+        if (gpsRequestSeqRef.current !== reqSeq) return;
         const { latitude, longitude } = pos.coords;
-        setLiveGpsCoords({ lat: latitude, lng: longitude });
-        if (!isWithinKafrElSheikh(latitude, longitude)) {
-          handleGpsUnavailable(
-            'موقعك الحالي خارج نطاق كفر الشيخ — اختر مركزك وقريتك من خريطة كفر الشيخ أو اكتب منطقتك يدوياً'
-          );
+        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
+          handleGpsError(null);
           return;
         }
-        const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
-        setPickupPlace(resolved);
-        setPickupQuery(resolved.name);
+
+        // Immediately sync real GPS coordinates, pickupCoords, pin marker, and map zoom-17
+        const immediatePlace = buildImmediateLocalPlace(latitude, longitude, 'gps');
+        setLiveGpsCoords({ lat: latitude, lng: longitude });
+        setPickupCoords({ lat: latitude, lng: longitude });
+        setPickupPlace(immediatePlace);
+        setPickupQuery(immediatePlace.name);
+        setMapSelectionTarget('pickup');
         setCustomFare(null);
-        setIsLocatingGps(false);
-        setLocationNotice(null);
-        if (!effectiveDropoffPlace) {
-          setMapSelectionTarget('dropoff');
-          setActiveField('dropoff');
-          setTimeout(() => dropoffInputRef.current?.focus(), 20);
+        setGpsFocusNonce((n) => n + 1);
+
+        if (!isWithinKafrElSheikh(latitude, longitude)) {
+          setLocationNotice(
+            'تم تحديد موقعك الفعلي على الخريطة بدقة (تنبيه: موقعك الحالي خارج حدود محافظة كفر الشيخ).'
+          );
+        } else {
+          setLocationNotice(null);
+        }
+
+        // Reverse-geocode exact coordinates in Arabic (Nominatim/Photon) + Kafr El Sheikh dataset match
+        try {
+          const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
+          if (gpsRequestSeqRef.current !== reqSeq) return;
+          const exactPlace: KfsPlaceSuggestion = {
+            ...resolved,
+            lat: latitude,
+            lng: longitude,
+          };
+          setPickupPlace(exactPlace);
+          setPickupCoords({ lat: latitude, lng: longitude });
+          setPickupQuery(exactPlace.name);
+        } finally {
+          if (gpsRequestSeqRef.current === reqSeq) {
+            setIsLocatingGps(false);
+          }
         }
       },
-      () => {
-        handleGpsUnavailable();
+      (err) => {
+        handleGpsError(err);
       },
       { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
     );
@@ -564,8 +613,10 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     target: 'pickup' | 'dropoff' | 'captain'
   ) => {
     if (target === 'captain') return;
+    gpsRequestSeqRef.current += 1;
     if (target === 'pickup') {
       setPickupPlace(place);
+      setPickupCoords({ lat: place.lat, lng: place.lng });
       setPickupQuery(place.name);
     } else {
       setDropoffPlace(place);
@@ -578,10 +629,12 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   };
 
   const handleSwapLocations = () => {
+    gpsRequestSeqRef.current += 1;
     setSwapSpinCount((c) => c + 1);
     const prevPickup = pickupPlace;
     const prevPickupQuery = pickupQuery;
     setPickupPlace(dropoffPlace);
+    setPickupCoords(dropoffPlace ? { lat: dropoffPlace.lat, lng: dropoffPlace.lng } : null);
     setPickupQuery(dropoffQuery);
     setDropoffPlace(prevPickup);
     setDropoffQuery(prevPickupQuery);
@@ -607,13 +660,14 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     const finalDropoff = effectiveDropoffPlace;
 
     if (!finalPickup || !finalDropoff || !routeEstimate || recommendedFare === null) {
+      setShowDestinationSheet(true);
       setLocationNotice('اكتب أو اختر نقطتي الانطلاق (من) والوجهة (إلى) أولاً.');
       if (!finalPickup) {
         setActiveField('pickup');
-        pickupInputRef.current?.focus();
+        setTimeout(() => pickupInputRef.current?.focus(), 60);
       } else {
         setActiveField('dropoff');
-        dropoffInputRef.current?.focus();
+        setTimeout(() => dropoffInputRef.current?.focus(), 60);
       }
       return;
     }
@@ -717,7 +771,16 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
 
   // Map points fallback during active bidding/trip or live custom typing
   const mapPickup = useMemo<KfsPlaceSuggestion | null>(() => {
-    if (effectivePickupPlace) return effectivePickupPlace;
+    if (effectivePickupPlace) {
+      if (pickupPlace && pickupCoords) {
+        return {
+          ...effectivePickupPlace,
+          lat: pickupCoords.lat,
+          lng: pickupCoords.lng,
+        };
+      }
+      return effectivePickupPlace;
+    }
     if (!activeRequest) return null;
     const c = getCenterById(activeRequest.pickupCenterId);
     return {
@@ -732,7 +795,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       keywords: [],
       source: 'local',
     };
-  }, [effectivePickupPlace, activeRequest]);
+  }, [effectivePickupPlace, pickupPlace, pickupCoords, activeRequest]);
 
   const mapDropoff = useMemo<KfsPlaceSuggestion | null>(() => {
     if (effectiveDropoffPlace) return effectiveDropoffPlace;
@@ -831,6 +894,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
             onPinMoveSelect={handleMapPinMoveSelect}
             onQuickGps={handleUseCurrentLocation}
             isLocatingGps={isLocatingGps}
+            gpsFocusNonce={gpsFocusNonce}
           />
         </div>
 
@@ -845,25 +909,29 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
           </div>
 
           {/* Crisp Sheet Header */}
-          <div className="px-4 sm:px-5 pt-2 lg:pt-5 pb-3 border-b border-slate-100 flex items-center justify-between gap-2">
+          <div className="px-4 sm:px-5 pt-2 lg:pt-5 pb-3 border-b border-slate-100 flex items-center justify-between gap-2 bg-white">
             <div className="min-w-0">
-              <h1 className="text-lg font-black text-[#0B0F19] tracking-tight truncate">
-                {isBidding
+              <h1 className="text-lg font-black text-[#0F172A] tracking-tight truncate">
+                {riderTab === 'orders'
+                  ? 'طلباتي وسجل الرحلات'
+                  : isBidding
                   ? 'عروض الكباتن القريبة'
                   : isActiveTrip
                   ? isDeliveryActive
                     ? `متابعة الطرد #${activeRequest?.id}`
                     : `رحلتك الحالية #${activeRequest?.id}`
                   : passengerProfile?.name
-                  ? `رايح فين يا ${passengerProfile.name.split(' ')[0]}؟`
-                  : 'رايح فين في كفر الشيخ؟'}
+                  ? `أهلاً بك يا ${passengerProfile.name.split(' ')[0]}`
+                  : 'توصيلة كفر الشيخ'}
               </h1>
               <p className="text-xs font-medium text-slate-500 mt-0.5 truncate">
-                {isBidding
+                {riderTab === 'orders'
+                  ? 'ملفك الشخصي وسجل مشاويرك وطرودك السابقة'
+                  : isBidding
                   ? `${offers.length} عروض متاحة الآن · اختر السعر والكابتن الأنسب`
                   : isActiveTrip
                   ? 'تتبع مباشر لحالة الطلب والتواصل مع الكابتن'
-                  : 'حدد السعر اللي يناسبك واتفق مع الكابتن فوراً'}
+                  : 'اختر مركبتك وحدد السعر اللي يناسبك في كفر الشيخ'}
               </p>
             </div>
 
@@ -884,376 +952,688 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                 )}
               </button>
 
-              {!activeRequest ? (
-                /* Clean Segmented Mode Switcher: Ride vs Parcel with morphing branded icons */
-                <div className="flex items-center p-1 bg-slate-100 rounded-xl shrink-0">
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setServiceType('ride');
-                      setParcelError(null);
-                    }}
-                    className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                      serviceType === 'ride'
-                        ? 'bg-[#0F172A] text-[#A6E22E] shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    <Navigation
-                      className={`w-3.5 h-3.5 transition-transform duration-300 ${
-                        serviceType === 'ride' ? 'scale-110 rotate-0' : 'scale-90 -rotate-12'
-                      }`}
-                    />
-                    <span>مشوار</span>
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setServiceType('delivery')}
-                    className={`min-h-[38px] px-3 py-1.5 rounded-lg text-xs font-extrabold transition-all flex items-center gap-1.5 cursor-pointer whitespace-nowrap ${
-                      serviceType === 'delivery'
-                        ? 'bg-[#0F172A] text-[#A6E22E] shadow-xs'
-                        : 'text-slate-600 hover:text-slate-900'
-                    }`}
-                  >
-                    {/* 3D Parcel box with #A6E22E Twsila tape seal */}
-                    <svg
-                      viewBox="0 0 24 24"
-                      fill="none"
-                      className={`w-4 h-4 transition-transform duration-300 ${
-                        serviceType === 'delivery' ? 'scale-110 rotate-0' : 'scale-90 rotate-6'
-                      }`}
-                      aria-hidden="true"
-                    >
-                      <path
-                        d="M12 2.5L20 7V17L12 21.5L4 17V7L12 2.5Z"
-                        fill={serviceType === 'delivery' ? '#1E293B' : '#CBD5E1'}
-                        stroke="currentColor"
-                        strokeWidth="1.6"
-                        strokeLinejoin="round"
-                      />
-                      <path
-                        d="M16 4.75L8 9.25V13L10.5 11.7V9.8L18.5 5.3"
-                        fill="#A6E22E"
-                      />
-                      <path d="M12 11.5V21.5M4 7L12 11.5L20 7" stroke="currentColor" strokeWidth="1.4" />
-                    </svg>
-                    <span>طرد</span>
-                  </button>
-                </div>
-              ) : isActiveTrip ? (
+              {isActiveTrip && riderTab === 'trip' && (
                 <button
                   type="button"
                   onClick={() => {
                     setSosSent(false);
                     setShowSOSModal(true);
                   }}
-                  className="twsila-sos-pulse min-h-[44px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
+                  className="twsila-sos-pulse min-h-[40px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors"
                 >
                   <ShieldAlert className="w-4 h-4" />
                   <span>طوارئ SOS</span>
                 </button>
-              ) : null}
+              )}
             </div>
           </div>
 
           {/* Sheet Body */}
-          <div className="p-4 sm:p-5 space-y-4 flex-1 overflow-y-auto">
+          <div className="p-4 sm:p-5 space-y-4 flex-1 overflow-y-auto bg-white">
             {/* =================================================================
-                SCREEN 1: STREAMLINED 1-SCREEN BOOKING FLOW
+                RIDER TAB 2: "طلباتي" (Orders History & Profile Summary)
+               ================================================================= */}
+            {riderTab === 'orders' ? (
+              <div className="space-y-4">
+                <div className="rounded-[24px] bg-[#F4F6F5] border border-[#E5EAE7] p-4 flex items-center justify-between gap-3">
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-11 h-11 rounded-2xl bg-[#0F172A] text-[#A6E22E] flex items-center justify-center shrink-0">
+                      <User className="w-5 h-5" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm font-black text-[#0F172A] truncate">
+                        {passengerProfile?.name || 'راكب توصيلة'}
+                      </div>
+                      <div className="text-xs font-mono-num text-slate-600 truncate" dir="ltr">
+                        {passengerProfile?.phone || 'بدون رقم مسجل'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => {
+                      const next = !hidePhoneNumber;
+                      setHidePhoneNumber(next);
+                      onUpdateDefaultPhonePrivacy?.(next);
+                    }}
+                    className={`min-h-[38px] px-3 rounded-xl text-[11px] font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
+                      hidePhoneNumber
+                        ? 'bg-[#0F172A] text-[#A6E22E]'
+                        : 'bg-white border border-slate-200 text-[#0F172A]'
+                    }`}
+                  >
+                    {hidePhoneNumber ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+                    <span>{hidePhoneNumber ? 'رقمي مخفي' : 'رقمي ظاهر'}</span>
+                  </button>
+                </div>
+
+                {activeRequest && (
+                  <button
+                    type="button"
+                    onClick={() => setRiderTab('trip')}
+                    className="w-full text-right rounded-[22px] bg-[#A6E22E]/20 border-2 border-[#A6E22E] p-3.5 flex items-center justify-between gap-3 cursor-pointer"
+                  >
+                    <div className="min-w-0 space-y-0.5">
+                      <div className="text-[11px] font-black text-[#4D7805]">
+                        رحلة جارية الآن · #{activeRequest.id}
+                      </div>
+                      <div className="text-sm font-black text-[#0F172A] truncate">
+                        {activeRequest.pickupDistrict} ← {activeRequest.dropoffDistrict}
+                      </div>
+                    </div>
+                    <span className="px-3 py-1.5 rounded-xl bg-[#0F172A] text-[#A6E22E] text-xs font-black shrink-0">
+                      متابعة
+                    </span>
+                  </button>
+                )}
+
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between px-1">
+                    <h2 className="text-xs font-black text-[#0F172A]">
+                      سجل طلباتي ({completedTrips.length})
+                    </h2>
+                    <button
+                      type="button"
+                      onClick={() => setRiderTab('trip')}
+                      className="text-xs font-black text-[#4D7805] hover:underline cursor-pointer"
+                    >
+                      + رحلة جديدة
+                    </button>
+                  </div>
+
+                  {completedTrips.length === 0 ? (
+                    <div className="rounded-[24px] bg-[#F4F6F5] border border-[#E5EAE7] p-6 text-center space-y-2">
+                      <ClipboardList className="w-8 h-8 text-slate-400 mx-auto" />
+                      <div className="text-sm font-black text-[#0F172A]">
+                        لا توجد رحلات مكتملة بعد
+                      </div>
+                      <p className="text-xs text-slate-500">
+                        ستظهر هنا إيصالات مشاويرك وطرودك بعد اكتمالها.
+                      </p>
+                    </div>
+                  ) : (
+                    completedTrips.slice(0, 12).map((trip) => (
+                      <div
+                        key={trip.id}
+                        className="rounded-[22px] bg-[#F4F6F5] border border-[#E5EAE7] p-3.5 flex items-center justify-between gap-3"
+                      >
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-12 h-11 rounded-2xl bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                            <VehicleIcon type={trip.vehicleType} className="w-10 h-8" />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="text-xs font-black text-[#0F172A] truncate">
+                              {trip.pickupLabel} ← {trip.dropoffLabel}
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
+                              <span>كابتن {trip.driverName}</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-num">{trip.distanceKm} كم</span>
+                              <span aria-hidden="true">·</span>
+                              <span className="font-mono-num">{trip.dateTime}</span>
+                            </div>
+                          </div>
+                        </div>
+                        <div className="text-left shrink-0">
+                          <div className="text-sm font-black text-[#0F172A] font-mono-num">
+                            {trip.finalFare} ج.م
+                          </div>
+                          <div className="text-[10px] font-bold text-[#4D7805]">
+                            {trip.serviceType === 'delivery' ? 'طرد' : 'مشوار'}
+                          </div>
+                        </div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </div>
+            ) : (
+              <>
+            {/* =================================================================
+                SCREEN 1: AIRY LIGHT-MODE RIDER BOOKING CARD
                ================================================================= */}
             {!activeRequest && (
-              <form onSubmit={handleSubmitRide} className="space-y-4">
-                {/* 1. Horizontal Vehicle Type Selector with 3D-Isometric Micro-Animated Icons */}
-                <div className="grid grid-cols-3 gap-2">
-                  {VEHICLE_SELECTOR_CARDS.map((card) => {
-                    const selected = vehicleType === card.id;
-                    const estForCard = vehiclePricesPreview?.[card.id];
+              <form onSubmit={handleSubmitRide} className="space-y-3.5">
+                {/* 1. Top Pickup Banner ("نقطة انطلاق الرحلة") */}
+                <div className="rounded-[24px] bg-[#F4F6F5] border border-[#E5EAE7] p-3.5 flex items-center justify-between gap-2.5">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDestinationSheet(true);
+                      setActiveField('pickup');
+                      setMapSelectionTarget('pickup');
+                      setTimeout(() => pickupInputRef.current?.focus(), 60);
+                    }}
+                    className="flex items-center gap-2.5 min-w-0 flex-1 text-right cursor-pointer group"
+                  >
+                    <span className="w-10 h-10 rounded-2xl bg-white border border-slate-200 flex items-center justify-center shrink-0 shadow-xs">
+                      <span className="w-3.5 h-3.5 rounded-full bg-[#A6E22E] border-2 border-[#0F172A]" />
+                    </span>
+                    <div className="min-w-0 flex-1">
+                      <div className="text-[11px] font-extrabold text-slate-500 flex items-center gap-1">
+                        <span>نقطة انطلاق الرحلة</span>
+                        <Edit3 className="w-3 h-3 text-slate-400 group-hover:text-[#0F172A] transition-colors" />
+                      </div>
+                      <div className="text-sm font-black text-[#0F172A] truncate mt-0.5">
+                        {isLocatingGps && !effectivePickupPlace
+                          ? 'جاري تحديد موقعك بدقة...'
+                          : effectivePickupPlace
+                          ? effectivePickupPlace.name
+                          : 'اضغط لتحديد نقطة انطلاق الرحلة أو استخدم GPS'}
+                      </div>
+                    </div>
+                  </button>
+
+                  <button
+                    type="button"
+                    onClick={handleUseCurrentLocation}
+                    disabled={isLocatingGps}
+                    title="تحديد موقعي الحالي (GPS)"
+                    className="min-h-[42px] px-3 rounded-2xl bg-white hover:bg-[#A6E22E]/25 disabled:opacity-90 border border-slate-200 text-[#0F172A] text-[11px] font-black flex items-center gap-1.5 shrink-0 cursor-pointer transition-colors shadow-xs whitespace-nowrap"
+                  >
+                    <span className="relative flex items-center justify-center">
+                      {liveGpsCoords && !isLocatingGps && (
+                        <span className="twsila-gps-pulse-ring absolute inset-0 rounded-full bg-[#A6E22E]" />
+                      )}
+                      {isLocatingGps ? (
+                        <Loader2 className="w-4 h-4 text-[#0F172A] animate-spin relative" />
+                      ) : (
+                        <Crosshair className="w-4 h-4 text-[#0F172A] relative" />
+                      )}
+                    </span>
+                    <span>
+                      {isLocatingGps ? 'جاري تحديد موقعك بدقة...' : 'تحديد موقعي الحالي'}
+                    </span>
+                  </button>
+                </div>
+
+                {locationNotice && (
+                  <div className="rounded-2xl bg-amber-50 border border-amber-200 px-3.5 py-2.5 text-xs font-bold text-amber-900 leading-relaxed">
+                    {locationNotice}
+                  </div>
+                )}
+
+                {/* 2. Prominent Prompt Header Bar ("ما وجهتك وكم التكلفة؟") */}
+                <button
+                  type="button"
+                  onClick={() => {
+                    const nextOpen = !showDestinationSheet;
+                    setShowDestinationSheet(nextOpen);
+                    if (nextOpen && !effectiveDropoffPlace) {
+                      setActiveField('dropoff');
+                      setMapSelectionTarget('dropoff');
+                      setTimeout(() => dropoffInputRef.current?.focus(), 60);
+                    }
+                  }}
+                  className={`w-full rounded-[24px] px-4 py-3 border transition-all flex items-center justify-between gap-3 cursor-pointer text-right ${
+                    showDestinationSheet
+                      ? 'bg-white border-2 border-[#0F172A] shadow-sm'
+                      : 'bg-[#F4F6F5] hover:bg-[#ECEFED] border-[#E5EAE7]'
+                  }`}
+                >
+                  <div className="flex items-center gap-3 min-w-0">
+                    <div className="w-12 h-10 rounded-2xl bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                      <VehicleIcon type="car" className="w-11 h-9" />
+                    </div>
+                    <div className="min-w-0">
+                      <div className="text-sm sm:text-base font-black text-[#0F172A] truncate">
+                        {bothLocationsSelected && effectiveDropoffPlace
+                          ? `إلى: ${effectiveDropoffPlace.name}`
+                          : 'ما وجهتك وكم التكلفة؟'}
+                      </div>
+                      <div className="text-[11px] font-bold text-slate-500 truncate mt-0.5">
+                        {bothLocationsSelected && routeEstimate
+                          ? `${routeEstimate.distanceKm} كم · ${routeEstimate.estimatedMinutes} دقيقة · السعر المقترح ${Math.round(
+                              effectiveFare
+                            )} ج.م`
+                          : 'اضغط لتحديد الوجهة في كفر الشيخ واقتراح السعر'}
+                      </div>
+                    </div>
+                  </div>
+
+                  <span
+                    className={`w-10 h-10 rounded-full flex items-center justify-center shrink-0 transition-colors ${
+                      showDestinationSheet
+                        ? 'bg-[#A6E22E] text-[#0F172A]'
+                        : 'bg-white border border-slate-200 text-[#0F172A]'
+                    }`}
+                  >
+                    <ArrowLeft
+                      className={`w-4 h-4 transition-transform duration-200 ${
+                        showDestinationSheet ? '-rotate-90' : ''
+                      }`}
+                    />
+                  </span>
+                </button>
+
+                {/* Expandable Destination & Fare Sheet */}
+                {(showDestinationSheet || activeField !== null) && (
+                  <div
+                    ref={searchContainerRef}
+                    className="rounded-[24px] bg-[#F4F6F5] border border-[#E5EAE7] p-3 space-y-2.5"
+                  >
+                    <div className="space-y-2 relative">
+                      {/* Input 1: Pickup ("من") */}
+                      <div className="flex items-center gap-2 bg-white rounded-2xl border border-slate-200 focus-within:border-[#0F172A] px-3 min-h-[48px] transition-colors">
+                        <span className="w-3 h-3 rounded-full bg-[#A6E22E] border-2 border-[#0F172A] shrink-0" />
+                        <div className="flex-1 min-w-0">
+                          <label htmlFor="pickup-search" className="sr-only">
+                            من (نقطة الانطلاق)
+                          </label>
+                          <input
+                            ref={pickupInputRef}
+                            id="pickup-search"
+                            type="text"
+                            value={pickupQuery}
+                            onFocus={() => {
+                              setActiveField('pickup');
+                              setMapSelectionTarget('pickup');
+                            }}
+                            onChange={(e) => {
+                              gpsRequestSeqRef.current += 1;
+                              setPickupQuery(e.target.value);
+                              setPickupPlace(null);
+                              setPickupCoords(null);
+                              setActiveField('pickup');
+                              setMapSelectionTarget('pickup');
+                              setCustomFare(null);
+                              setLocationNotice(null);
+                            }}
+                            placeholder="من (اكتب قريتك/شارعك مثل: الحامول - حامول العرب)..."
+                            className="w-full h-11 bg-transparent text-sm font-bold text-[#0F172A] placeholder:text-slate-400 placeholder:font-medium focus:outline-none"
+                          />
+                        </div>
+                        {pickupQuery && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              gpsRequestSeqRef.current += 1;
+                              setPickupQuery('');
+                              setPickupPlace(null);
+                              setPickupCoords(null);
+                              setActiveField('pickup');
+                              setCustomFare(null);
+                            }}
+                            aria-label="مسح نقطة الانطلاق"
+                            className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveField(null);
+                            setMapSelectionTarget('pickup');
+                          }}
+                          title="حدد نقطة الانطلاق من خريطة كفر الشيخ"
+                          className={`min-h-[36px] px-2.5 rounded-xl text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors whitespace-nowrap ${
+                            mapSelectionTarget === 'pickup'
+                              ? 'bg-[#0F172A] text-[#A6E22E]'
+                              : 'bg-slate-100 hover:bg-slate-200 text-[#0F172A]'
+                          }`}
+                        >
+                          <MapPin className="w-3.5 h-3.5" />
+                          <span>الخريطة</span>
+                        </button>
+                      </div>
+
+                      {/* Quick Swap Button */}
+                      <div className="flex items-center justify-end pl-1 -my-1 relative z-10">
+                        <button
+                          type="button"
+                          onClick={handleSwapLocations}
+                          aria-label="تبديل نقطة الانطلاق والوجهة"
+                          title="تبديل"
+                          className="min-h-[36px] px-2.5 rounded-xl bg-white border border-slate-200 hover:border-[#A6E22E] shadow-xs text-[11px] font-bold text-[#0F172A] flex items-center gap-1.5 cursor-pointer transition-colors"
+                        >
+                          <ArrowUpDown
+                            className="w-3.5 h-3.5 transition-transform duration-300 ease-out"
+                            style={{ transform: `rotate(${swapSpinCount * 180}deg)` }}
+                          />
+                          <span>تبديل</span>
+                        </button>
+                      </div>
+
+                      {/* Input 2: Dropoff ("إلى") */}
+                      <div className="flex items-center gap-2 bg-white rounded-2xl border border-slate-200 focus-within:border-[#0F172A] px-3 min-h-[48px] transition-colors">
+                        <MapPin className="w-4 h-4 text-[#0F172A] shrink-0" />
+                        <div className="flex-1 min-w-0">
+                          <label htmlFor="dropoff-search" className="sr-only">
+                            إلى (الوجهة)
+                          </label>
+                          <input
+                            ref={dropoffInputRef}
+                            id="dropoff-search"
+                            type="text"
+                            value={dropoffQuery}
+                            onFocus={() => {
+                              setActiveField('dropoff');
+                              setMapSelectionTarget('dropoff');
+                            }}
+                            onChange={(e) => {
+                              setDropoffQuery(e.target.value);
+                              setDropoffPlace(null);
+                              setActiveField('dropoff');
+                              setMapSelectionTarget('dropoff');
+                              setCustomFare(null);
+                            }}
+                            placeholder="إلى (اكتب وجهتك أو القرية في كفر الشيخ)..."
+                            className="w-full h-11 bg-transparent text-sm font-bold text-[#0F172A] placeholder:text-slate-400 placeholder:font-medium focus:outline-none"
+                          />
+                        </div>
+                        {dropoffQuery && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setDropoffQuery('');
+                              setDropoffPlace(null);
+                              setActiveField('dropoff');
+                              setCustomFare(null);
+                            }}
+                            aria-label="مسح الوجهة"
+                            className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
+                          >
+                            <X className="w-4 h-4" />
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveField(null);
+                            setMapSelectionTarget('dropoff');
+                          }}
+                          title="حدد الوجهة من خريطة كفر الشيخ"
+                          className={`min-h-[36px] px-2.5 rounded-xl text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors whitespace-nowrap ${
+                            mapSelectionTarget === 'dropoff'
+                              ? 'bg-[#0F172A] text-[#A6E22E]'
+                              : 'bg-slate-100 hover:bg-slate-200 text-[#0F172A]'
+                          }`}
+                        >
+                          <MapPin className="w-3.5 h-3.5" />
+                          <span>الخريطة</span>
+                        </button>
+                      </div>
+                    </div>
+
+                    {/* Autocomplete Dropdown (Bounded to Kafr El Sheikh + Free-Text Custom Address) */}
+                    {activeField && (
+                      <div className="rounded-2xl border border-slate-200 bg-white shadow-xl overflow-hidden divide-y divide-slate-100 max-h-60 overflow-y-auto z-30">
+                        <div className="px-3.5 py-2 bg-slate-50 flex items-center justify-between text-[11px] font-bold text-slate-600">
+                          <span className="flex items-center gap-1.5">
+                            <Search className="w-3.5 h-3.5 text-slate-500" />
+                            <span>
+                              {activeQuery.trim()
+                                ? `نتائج البحث في كفر الشيخ لـ "${activeQuery.trim()}"`
+                                : activeField === 'pickup'
+                                ? 'أماكن ومعالم شائعة للانطلاق'
+                                : 'وجهات ومعالم مشهورة في كفر الشيخ'}
+                            </span>
+                          </span>
+                          <span className="text-[10px] font-bold text-slate-500 flex items-center gap-1">
+                            {isSearchingPhoton && <Loader2 className="w-3 h-3 animate-spin" />}
+                            <span>خريطة كفر الشيخ</span>
+                          </span>
+                        </div>
+
+                        {activeQuery.trim().length >= 2 && (
+                          <button
+                            type="button"
+                            onClick={handleConfirmCustomTypedText}
+                            className="w-full px-3.5 py-2.5 bg-[#A6E22E]/15 hover:bg-[#A6E22E]/30 text-right flex items-center gap-3 transition-colors cursor-pointer"
+                          >
+                            <span className="w-8 h-8 rounded-xl bg-[#0F172A] text-[#A6E22E] flex items-center justify-center shrink-0">
+                              <CheckCircle2 className="w-4 h-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-sm font-black text-[#0F172A] truncate">
+                                اعتماد العنوان: «{activeQuery.trim()}»
+                              </div>
+                              <div className="text-xs text-slate-600 truncate mt-0.5">
+                                استخدام هذا العنوان يدوياً مباشرة
+                              </div>
+                            </div>
+                          </button>
+                        )}
+
+                        {activeSuggestions.map((item) => (
+                          <button
+                            key={item.id}
+                            type="button"
+                            onClick={() => handleSelectSuggestion(item)}
+                            className="w-full px-3.5 py-3 min-h-[50px] text-right hover:bg-[#A6E22E]/15 active:bg-[#A6E22E]/25 flex items-center gap-3 transition-colors cursor-pointer"
+                          >
+                            <span className="w-8 h-8 rounded-xl bg-slate-100 text-[#0F172A] flex items-center justify-center shrink-0">
+                              <MapPin className="w-4 h-4" />
+                            </span>
+                            <div className="min-w-0 flex-1">
+                              <div className="text-sm font-extrabold text-[#0F172A] truncate">
+                                {item.name}
+                              </div>
+                              <div className="text-xs text-slate-500 truncate mt-0.5">
+                                {item.subtitle}
+                              </div>
+                            </div>
+                          </button>
+                        ))}
+                      </div>
+                    )}
+
+                    {/* Automatic Fare Calculation & Editable EGP Box */}
+                    {bothLocationsSelected && routeEstimate && recommendedFare !== null && (
+                      <div className="bg-white rounded-2xl border border-slate-200 p-3.5 space-y-2.5">
+                        <div className="flex items-center justify-between gap-2 pb-2 border-b border-slate-100 text-xs">
+                          <div className="flex items-center gap-2 font-bold text-slate-700 font-mono-num">
+                            <span className="flex items-center gap-1 text-[#0F172A]">
+                              <Route className="w-3.5 h-3.5 text-[#5D8A0A]" />
+                              {routeEstimate.distanceKm} كم
+                            </span>
+                            <span aria-hidden="true">·</span>
+                            <span className="flex items-center gap-1">
+                              <Clock className="w-3.5 h-3.5 text-slate-500" />
+                              {routeEstimate.estimatedMinutes} دقيقة
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setCustomFare(recommendedFare);
+                              setFareError(null);
+                            }}
+                            className="text-xs font-extrabold text-[#4D7805] hover:underline cursor-pointer"
+                          >
+                            المقترح: {recommendedFare} ج.م
+                          </button>
+                        </div>
+
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => adjustFare(-5)}
+                            aria-label="تخفيض 5 ج.م"
+                            className="min-w-[54px] h-11 rounded-xl border border-slate-200 bg-[#F4F6F5] hover:bg-slate-200 active:scale-95 flex items-center justify-center gap-0.5 font-black text-[#0F172A] cursor-pointer transition-transform"
+                          >
+                            <Minus className="w-4 h-4" />
+                            <span className="text-sm font-mono-num">5</span>
+                          </button>
+
+                          <div className="relative flex-1">
+                            <input
+                              id="indrive-fare-input"
+                              type="number"
+                              min={10}
+                              step={5}
+                              value={effectiveFare}
+                              onChange={(e) => {
+                                const val = parseInt(e.target.value || '0', 10);
+                                setCustomFare(Number.isNaN(val) ? 0 : Math.max(0, val));
+                                setFareError(null);
+                              }}
+                              className="w-full h-11 text-center text-xl font-black font-mono-num text-[#0F172A] bg-[#F4F6F5] border border-slate-200 rounded-xl focus:outline-none focus:border-[#0F172A]"
+                            />
+                            <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-extrabold text-slate-500 pointer-events-none">
+                              ج.م
+                            </span>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={() => adjustFare(5)}
+                            aria-label="زيادة 5 ج.م"
+                            className="min-w-[54px] h-11 rounded-xl border border-[#A6E22E] bg-[#A6E22E]/25 hover:bg-[#A6E22E]/40 active:scale-95 flex items-center justify-center gap-0.5 font-black text-[#0F172A] cursor-pointer transition-transform"
+                          >
+                            <Plus className="w-4 h-4" />
+                            <span className="text-sm font-mono-num">5</span>
+                          </button>
+                        </div>
+
+                        {fareError && (
+                          <p className="text-xs font-bold text-rose-600 text-center">
+                            {fareError}
+                          </p>
+                        )}
+
+                        <input
+                          type="text"
+                          value={notes}
+                          onChange={(e) => setNotes(e.target.value)}
+                          placeholder="ملاحظة للكابتن (اختياري)..."
+                          className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-medium text-[#0F172A] placeholder:text-slate-400 focus:outline-none focus:border-[#0F172A]"
+                        />
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* 3. Three Clear Main Vehicle Cards (طلب سيارة + طلب موتوسيكل + طلب توكتوك) & Compact Parcel Toggle */}
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 px-1">
+                    <span className="text-xs font-black text-[#0F172A]">
+                      {serviceType === 'delivery'
+                        ? 'اختر مركبة توصيل الطرد'
+                        : 'اختر وسيلة المشوار'}
+                    </span>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = serviceType === 'ride' ? 'delivery' : 'ride';
+                        setServiceType(next);
+                        setParcelError(null);
+                      }}
+                      className={`min-h-[34px] px-3 rounded-full text-[11px] font-black flex items-center gap-1.5 cursor-pointer transition-all whitespace-nowrap ${
+                        serviceType === 'delivery'
+                          ? 'bg-[#0F172A] text-[#A6E22E] shadow-xs'
+                          : 'bg-[#F4F6F5] hover:bg-[#ECEFED] text-[#0F172A] border border-slate-200'
+                      }`}
+                    >
+                      <Package className="w-3.5 h-3.5" />
+                      <span>إرسال طرد</span>
+                    </button>
+                  </div>
+
+                  {/* Card 1 — Large Clean Card: طلب سيارة (Car) */}
+                  {(() => {
+                    const selected = vehicleType === CAR_SELECTOR_CARD.id;
+                    const estForCar = vehiclePricesPreview?.car;
                     return (
                       <button
-                        key={card.id}
                         type="button"
                         data-selected={selected ? 'true' : 'false'}
-                        onClick={() => handleVehicleSelect(card.id)}
-                        className={`twsila-vehicle-btn p-2.5 rounded-2xl text-right transition-all flex flex-col justify-between min-h-[112px] cursor-pointer ${
+                        onClick={() => handleVehicleSelect('car')}
+                        className={`twsila-vehicle-btn w-full rounded-[24px] p-4 transition-all flex items-center justify-between gap-3 text-right cursor-pointer min-h-[104px] ${
                           selected
-                            ? 'border-2 border-[#A6E22E] bg-[#A6E22E]/16 shadow-sm'
-                            : 'border border-slate-200 bg-white hover:border-slate-300'
+                            ? 'bg-[#A6E22E]/14 border-2 border-[#A6E22E] shadow-sm'
+                            : 'bg-[#F4F6F5] hover:bg-[#ECEFED] border border-[#E5EAE7]'
                         }`}
                       >
-                        <div className="flex items-center justify-between gap-1">
-                          <span
-                            className={`w-10 h-10 rounded-xl flex items-center justify-center shrink-0 transition-colors ${
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="text-base font-black text-[#0F172A]">
+                            {CAR_SELECTOR_CARD.label}
+                          </div>
+                          <div className="text-xs font-medium text-slate-600">
+                            {CAR_SELECTOR_CARD.tagline}
+                          </div>
+                          <div
+                            key={`car-${selected ? 'on' : 'off'}`}
+                            className={`inline-flex items-center px-2.5 py-1 rounded-xl text-xs font-black font-mono-num mt-1 ${
                               selected
-                                ? 'bg-[#0F172A] ring-2 ring-[#A6E22E]/60'
-                                : 'bg-slate-100'
+                                ? 'twsila-fare-pulse bg-[#A6E22E] text-[#0F172A]'
+                                : 'bg-white text-[#0F172A] border border-slate-200'
                             }`}
                           >
+                            {estForCar ? `${estForCar} ج.م` : CAR_SELECTOR_CARD.startingHint}
+                          </div>
+                        </div>
+
+                        <div className="w-28 h-20 rounded-2xl bg-white border border-slate-200/80 flex items-center justify-center shrink-0">
+                          <VehicleIcon
+                            type="car"
+                            interactive
+                            selected={selected}
+                            className="w-24 h-16"
+                          />
+                        </div>
+                      </button>
+                    );
+                  })()}
+
+                  {/* Cards 2 & 3 — Side-by-Side Clean Cards: طلب موتوسيكل + طلب توكتوك */}
+                  <div className="grid grid-cols-2 gap-3">
+                    {COMPACT_VEHICLE_CARDS.map((card) => {
+                      const selected = vehicleType === card.id;
+                      const estForCard = vehiclePricesPreview?.[card.id];
+                      return (
+                        <button
+                          key={card.id}
+                          type="button"
+                          data-selected={selected ? 'true' : 'false'}
+                          onClick={() => handleVehicleSelect(card.id)}
+                          className={`twsila-vehicle-btn rounded-[24px] p-3.5 text-right transition-all flex flex-col justify-between min-h-[146px] cursor-pointer ${
+                            selected
+                              ? 'bg-[#A6E22E]/14 border-2 border-[#A6E22E] shadow-sm'
+                              : 'bg-[#F4F6F5] hover:bg-[#ECEFED] border border-[#E5EAE7]'
+                          }`}
+                        >
+                          <div className="w-full h-16 rounded-2xl bg-white border border-slate-200/80 flex items-center justify-center mb-2">
                             <VehicleIcon
                               type={card.id}
                               interactive
                               selected={selected}
-                              className="w-8 h-8"
+                              className="w-16 h-14"
                             />
-                          </span>
-                          <span
-                            key={`${card.id}-${selected ? 'on' : 'off'}`}
-                            className={`text-[11px] font-black font-mono-num whitespace-nowrap px-1.5 py-0.5 rounded-md ${
-                              selected
-                                ? 'twsila-fare-pulse bg-[#A6E22E] text-[#0F172A]'
-                                : 'text-[#0F172A]'
-                            }`}
-                          >
-                            {estForCard ? `${estForCard} ج.م` : card.startingHint}
-                          </span>
-                        </div>
-                        <div className="mt-2">
-                          <div className="text-xs font-black text-[#0F172A] leading-tight">
-                            {card.label}
                           </div>
-                          <div className="text-[10px] font-medium text-slate-600 mt-0.5 leading-snug line-clamp-2">
-                            {card.tagline}
+
+                          <div className="space-y-1">
+                            <div className="text-sm font-black text-[#0F172A] leading-tight">
+                              {card.label}
+                            </div>
+                            <div className="text-[11px] font-medium text-slate-600 leading-snug line-clamp-1">
+                              {card.tagline}
+                            </div>
+                            <div
+                              key={`${card.id}-${selected ? 'on' : 'off'}`}
+                              className={`inline-flex items-center px-2 py-0.5 rounded-lg text-[11px] font-black font-mono-num ${
+                                selected
+                                  ? 'twsila-fare-pulse bg-[#A6E22E] text-[#0F172A]'
+                                  : 'bg-white text-[#0F172A] border border-slate-200'
+                              }`}
+                            >
+                              {estForCard ? `${estForCard} ج.م` : card.startingHint}
+                            </div>
                           </div>
-                        </div>
-                      </button>
-                    );
-                  })}
-                </div>
-
-                {/* 2. Two Simple Location Inputs ("من" and "إلى") with Kafr El Sheikh Autocomplete */}
-                <div ref={searchContainerRef} className="relative space-y-2.5">
-                  <div className="bg-slate-50/90 rounded-2xl border border-slate-200 p-2.5 space-y-2 relative">
-                    {/* Input 1: Pickup ("من") */}
-                    <div className="flex items-center gap-2 bg-white rounded-xl border border-slate-200 focus-within:border-[#0B0F19] px-3 min-h-[48px] transition-colors">
-                      <span className="w-3 h-3 rounded-full bg-[#A6E22E] border-2 border-[#0B0F19] shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <label htmlFor="pickup-search" className="sr-only">
-                          من (نقطة الانطلاق)
-                        </label>
-                        <input
-                          ref={pickupInputRef}
-                          id="pickup-search"
-                          type="text"
-                          value={pickupQuery}
-                          onFocus={() => {
-                            setActiveField('pickup');
-                            setMapSelectionTarget('pickup');
-                          }}
-                          onChange={(e) => {
-                            setPickupQuery(e.target.value);
-                            setPickupPlace(null);
-                            setActiveField('pickup');
-                            setMapSelectionTarget('pickup');
-                            setCustomFare(null);
-                            setLocationNotice(null);
-                          }}
-                          placeholder="من (اكتب قريتك/شارعك مثل: الحامول - حامول العرب)..."
-                          className="w-full h-11 bg-transparent text-sm font-bold text-[#0B0F19] placeholder:text-slate-400 placeholder:font-medium focus:outline-none"
-                        />
-                      </div>
-                      {pickupQuery && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setPickupQuery('');
-                            setPickupPlace(null);
-                            setActiveField('pickup');
-                            setCustomFare(null);
-                          }}
-                          aria-label="مسح نقطة الانطلاق"
-                          className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
                         </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveField(null);
-                          setMapSelectionTarget('pickup');
-                        }}
-                        title="حدد نقطة الانطلاق من خريطة كفر الشيخ"
-                        className={`min-h-[36px] px-2 rounded-lg text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors whitespace-nowrap ${
-                          mapSelectionTarget === 'pickup'
-                            ? 'bg-[#0B0F19] text-[#A6E22E]'
-                            : 'bg-slate-100 hover:bg-slate-200 text-[#0B0F19]'
-                        }`}
-                      >
-                        <MapPin className="w-3.5 h-3.5" />
-                        <span className="hidden sm:inline">على الخريطة</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={handleUseCurrentLocation}
-                        disabled={isLocatingGps}
-                        title="تحديد موقعي الحالي"
-                        className="min-h-[38px] px-2.5 rounded-lg bg-[#A6E22E]/25 hover:bg-[#A6E22E]/40 text-[#0F172A] text-[11px] font-black flex items-center gap-1 shrink-0 cursor-pointer transition-colors whitespace-nowrap"
-                      >
-                        <span className="relative flex items-center justify-center">
-                          {liveGpsCoords && !isLocatingGps && (
-                            <span className="twsila-gps-pulse-ring absolute inset-0 rounded-full bg-[#A6E22E]" />
-                          )}
-                          <Crosshair
-                            className={`w-3.5 h-3.5 relative ${
-                              isLocatingGps ? 'animate-spin' : ''
-                            }`}
-                          />
-                        </span>
-                        <span>موقعي الحالي</span>
-                      </button>
-                    </div>
-
-                    {/* Quick Swap Button with 180-deg spring rotation */}
-                    <div className="flex items-center justify-end pl-1 -my-1 relative z-10">
-                      <button
-                        type="button"
-                        onClick={handleSwapLocations}
-                        aria-label="تبديل نقطة الانطلاق والوجهة"
-                        title="تبديل"
-                        className="min-h-[38px] px-2.5 rounded-xl bg-white border border-slate-200 hover:border-[#A6E22E] shadow-xs text-[11px] font-bold text-[#0F172A] flex items-center gap-1.5 cursor-pointer transition-colors"
-                      >
-                        <ArrowUpDown
-                          className="w-3.5 h-3.5 transition-transform duration-300 ease-out"
-                          style={{ transform: `rotate(${swapSpinCount * 180}deg)` }}
-                        />
-                        <span>تبديل</span>
-                      </button>
-                    </div>
-
-                    {/* Input 2: Dropoff ("إلى") */}
-                    <div className="flex items-center gap-2 bg-white rounded-xl border border-slate-200 focus-within:border-[#0B0F19] px-3 min-h-[48px] transition-colors">
-                      <MapPin className="w-4 h-4 text-[#0B0F19] shrink-0" />
-                      <div className="flex-1 min-w-0">
-                        <label htmlFor="dropoff-search" className="sr-only">
-                          إلى (الوجهة)
-                        </label>
-                        <input
-                          ref={dropoffInputRef}
-                          id="dropoff-search"
-                          type="text"
-                          value={dropoffQuery}
-                          onFocus={() => {
-                            setActiveField('dropoff');
-                            setMapSelectionTarget('dropoff');
-                          }}
-                          onChange={(e) => {
-                            setDropoffQuery(e.target.value);
-                            setDropoffPlace(null);
-                            setActiveField('dropoff');
-                            setMapSelectionTarget('dropoff');
-                            setCustomFare(null);
-                          }}
-                          placeholder="إلى (اكتب وجهتك أو القرية في كفر الشيخ)..."
-                          className="w-full h-11 bg-transparent text-sm font-bold text-[#0B0F19] placeholder:text-slate-400 placeholder:font-medium focus:outline-none"
-                        />
-                      </div>
-                      {dropoffQuery && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setDropoffQuery('');
-                            setDropoffPlace(null);
-                            setActiveField('dropoff');
-                            setCustomFare(null);
-                          }}
-                          aria-label="مسح الوجهة"
-                          className="min-w-[36px] min-h-[36px] flex items-center justify-center text-slate-400 hover:text-slate-700 cursor-pointer"
-                        >
-                          <X className="w-4 h-4" />
-                        </button>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveField(null);
-                          setMapSelectionTarget('dropoff');
-                        }}
-                        title="حدد الوجهة من خريطة كفر الشيخ"
-                        className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-bold flex items-center gap-1 shrink-0 cursor-pointer transition-colors whitespace-nowrap ${
-                          mapSelectionTarget === 'dropoff'
-                            ? 'bg-[#0B0F19] text-[#A6E22E]'
-                            : 'bg-slate-100 hover:bg-slate-200 text-[#0B0F19]'
-                        }`}
-                      >
-                        <MapPin className="w-3.5 h-3.5" />
-                        <span>حدد على الخريطة</span>
-                      </button>
-                    </div>
+                      );
+                    })}
                   </div>
-
-                  {/* Autocomplete Dropdown (Bounded to Kafr El Sheikh + Free-Text Custom Address Always Allowed) */}
-                  {activeField && (
-                    <div className="rounded-2xl border border-slate-200 bg-white shadow-xl overflow-hidden divide-y divide-slate-100 max-h-64 overflow-y-auto z-30">
-                      <div className="px-3.5 py-2 bg-slate-50 flex items-center justify-between text-[11px] font-bold text-slate-600">
-                        <span className="flex items-center gap-1.5">
-                          <Search className="w-3.5 h-3.5 text-slate-500" />
-                          <span>
-                            {activeQuery.trim()
-                              ? `نتائج البحث داخل كفر الشيخ لـ "${activeQuery.trim()}"`
-                              : activeField === 'pickup'
-                              ? 'أماكن ومعالم شائعة للانطلاق في كفر الشيخ'
-                              : 'وجهات ومعالم مشهورة في كفر الشيخ'}
-                          </span>
-                        </span>
-                        <span className="text-[10px] font-bold text-slate-500 flex items-center gap-1">
-                          {isSearchingPhoton && <Loader2 className="w-3 h-3 animate-spin" />}
-                          <span>Photon + بيانات كفر الشيخ</span>
-                        </span>
-                      </div>
-
-                      {activeQuery.trim().length >= 2 && (
-                        <button
-                          type="button"
-                          onClick={handleConfirmCustomTypedText}
-                          className="w-full px-3.5 py-2.5 bg-[#A6E22E]/15 hover:bg-[#A6E22E]/30 text-right flex items-center gap-3 transition-colors cursor-pointer"
-                        >
-                          <span className="w-8 h-8 rounded-xl bg-[#0B0F19] text-[#A6E22E] flex items-center justify-center shrink-0">
-                            <CheckCircle2 className="w-4 h-4" />
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="text-sm font-black text-[#0B0F19] truncate">
-                              اعتماد العنوان المكتوب: «{activeQuery.trim()}»
-                            </div>
-                            <div className="text-xs text-slate-600 truncate mt-0.5">
-                              استخدام هذا العنوان يدوياً مباشرة (أو اضغط على الخريطة لتثبيت الدبوس)
-                            </div>
-                          </div>
-                        </button>
-                      )}
-
-                      {activeSuggestions.map((item) => (
-                        <button
-                          key={item.id}
-                          type="button"
-                          onClick={() => handleSelectSuggestion(item)}
-                          className="w-full px-3.5 py-3 min-h-[52px] text-right hover:bg-[#A6E22E]/15 active:bg-[#A6E22E]/25 flex items-center gap-3 transition-colors cursor-pointer"
-                        >
-                          <span className="w-8 h-8 rounded-xl bg-slate-100 text-[#0B0F19] flex items-center justify-center shrink-0">
-                            <MapPin className="w-4 h-4" />
-                          </span>
-                          <div className="min-w-0 flex-1">
-                            <div className="text-sm font-extrabold text-[#0B0F19] truncate">
-                              {item.name}
-                            </div>
-                            <div className="text-xs text-slate-500 truncate mt-0.5">
-                              {item.subtitle}
-                            </div>
-                          </div>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {locationNotice && (
-                    <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-xs font-bold text-amber-900 leading-relaxed">
-                      {locationNotice}
-                    </div>
-                  )}
                 </div>
 
-                {/* Optional Parcel Details (only when rider taps طرد) */}
+                {/* Optional Parcel Details (only when rider toggles إرسال طرد) */}
                 {serviceType === 'delivery' && (
-                  <div className="bg-slate-50 rounded-2xl border border-slate-200 p-3.5 space-y-2.5">
-                    <div className="flex items-center justify-between text-xs font-extrabold text-[#0B0F19]">
+                  <div className="bg-[#F4F6F5] rounded-[24px] border border-[#E5EAE7] p-3.5 space-y-2.5">
+                    <div className="flex items-center justify-between text-xs font-extrabold text-[#0F172A]">
                       <span className="flex items-center gap-1.5">
                         <Package className="w-4 h-4" />
                         <span>بيانات الطرد والمستلم</span>
@@ -1270,7 +1650,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                         setParcelError(null);
                       }}
                       placeholder="وصف الطرد (مستندات، طلب متجر، علبة...)"
-                      className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0B0F19] focus:outline-none focus:border-[#0B0F19]"
+                      className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
                     />
                     <div className="grid grid-cols-2 gap-2">
                       <input
@@ -1281,14 +1661,14 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                           setParcelError(null);
                         }}
                         placeholder="اسم المستلم"
-                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0B0F19] focus:outline-none focus:border-[#0B0F19]"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-semibold text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
                       />
                       <input
                         type="tel"
                         value={recipientPhone}
                         onChange={(e) => setRecipientPhone(e.target.value)}
                         placeholder="موبايل المستلم"
-                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono-num text-[#0B0F19] focus:outline-none focus:border-[#0B0F19]"
+                        className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono-num text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
                       />
                     </div>
                     <div className="grid grid-cols-2 gap-2 text-xs">
@@ -1297,7 +1677,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                         onClick={() => setFeePayer('sender')}
                         className={`h-9 rounded-xl font-bold border cursor-pointer ${
                           feePayer === 'sender'
-                            ? 'bg-[#0B0F19] text-white border-[#0B0F19]'
+                            ? 'bg-[#0F172A] text-white border-[#0F172A]'
                             : 'bg-white text-slate-700 border-slate-200'
                         }`}
                       >
@@ -1308,7 +1688,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                         onClick={() => setFeePayer('recipient')}
                         className={`h-9 rounded-xl font-bold border cursor-pointer ${
                           feePayer === 'recipient'
-                            ? 'bg-[#0B0F19] text-white border-[#0B0F19]'
+                            ? 'bg-[#0F172A] text-white border-[#0F172A]'
                             : 'bg-white text-slate-700 border-slate-200'
                         }`}
                       >
@@ -1316,12 +1696,12 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       </button>
                     </div>
                     <div className="flex items-center justify-between gap-2 pt-1">
-                      <label className="flex items-center gap-2 text-xs font-bold text-[#0B0F19] cursor-pointer">
+                      <label className="flex items-center gap-2 text-xs font-bold text-[#0F172A] cursor-pointer">
                         <input
                           type="checkbox"
                           checked={codEnabled}
                           onChange={(e) => setCodEnabled(e.target.checked)}
-                          className="w-4 h-4 accent-[#0B0F19]"
+                          className="w-4 h-4 accent-[#0F172A]"
                         />
                         <Banknote className="w-4 h-4 text-slate-700" />
                         <span>تحصيل مبلغ (COD)</span>
@@ -1334,7 +1714,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                           onChange={(e) =>
                             setCodAmount(Math.max(0, Number(e.target.value) || 0))
                           }
-                          className="w-28 h-9 px-2.5 rounded-xl border border-slate-300 bg-white text-xs font-black font-mono-num text-[#0B0F19]"
+                          className="w-28 h-9 px-2.5 rounded-xl border border-slate-300 bg-white text-xs font-black font-mono-num text-[#0F172A]"
                         />
                       )}
                     </div>
@@ -1344,277 +1724,114 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                   </div>
                 )}
 
-                {/* 3. Automatic Fare Calculation & inDrive-Style Offer Box */}
-                {bothLocationsSelected && routeEstimate && recommendedFare !== null ? (
-                  <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3 shadow-xs">
-                    {/* Distance, ETA & Fair Price Header */}
-                    <div className="flex items-center justify-between gap-2 pb-2.5 border-b border-slate-100 text-xs">
-                      <div className="flex items-center gap-2 font-bold text-slate-700 font-mono-num">
-                        <span className="flex items-center gap-1 text-[#0B0F19]">
-                          <Route className="w-3.5 h-3.5 text-[#5D8A0A]" />
-                          {routeEstimate.distanceKm} كم
-                        </span>
-                        <span aria-hidden="true">·</span>
-                        <span className="flex items-center gap-1">
-                          <Clock className="w-3.5 h-3.5 text-slate-500" />
-                          {routeEstimate.estimatedMinutes} دقيقة
-                        </span>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setCustomFare(recommendedFare);
-                          setFareError(null);
-                        }}
-                        className="text-xs font-extrabold text-[#4D7805] hover:underline cursor-pointer"
-                      >
-                        السعر المقترح: {recommendedFare} ج.م
-                      </button>
-                    </div>
-
-                    {/* Interactive -5 / Price / +5 Box */}
-                    <div className="flex items-center gap-2.5">
-                      <button
-                        type="button"
-                        onClick={() => adjustFare(-5)}
-                        aria-label="تخفيض 5 ج.م"
-                        className="min-w-[58px] h-12 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 active:scale-95 flex items-center justify-center gap-0.5 font-black text-[#0B0F19] cursor-pointer transition-transform"
-                      >
-                        <Minus className="w-4 h-4" />
-                        <span className="text-sm font-mono-num">5</span>
-                      </button>
-
-                      <div className="relative flex-1">
-                        <input
-                          id="indrive-fare-input"
-                          type="number"
-                          min={10}
-                          step={5}
-                          value={effectiveFare}
-                          onChange={(e) => {
-                            const val = parseInt(e.target.value || '0', 10);
-                            setCustomFare(Number.isNaN(val) ? 0 : Math.max(0, val));
-                            setFareError(null);
-                          }}
-                          className="w-full h-12 text-center text-2xl font-black font-mono-num text-[#0B0F19] bg-slate-50 border border-slate-200 rounded-xl focus:outline-none focus:border-[#0B0F19]"
-                        />
-                        <span className="absolute left-3 top-1/2 -translate-y-1/2 text-xs font-extrabold text-slate-500 pointer-events-none">
-                          ج.م
-                        </span>
-                      </div>
-
-                      <button
-                        type="button"
-                        onClick={() => adjustFare(5)}
-                        aria-label="زيادة 5 ج.م"
-                        className="min-w-[58px] h-12 rounded-xl border border-[#A6E22E] bg-[#A6E22E]/25 hover:bg-[#A6E22E]/40 active:scale-95 flex items-center justify-center gap-0.5 font-black text-[#0B0F19] cursor-pointer transition-transform"
-                      >
-                        <Plus className="w-4 h-4" />
-                        <span className="text-sm font-mono-num">5</span>
-                      </button>
-                    </div>
-
-                    <p className="text-xs font-semibold text-slate-600 text-center">
-                      السعر المقترح بناءً على المسافة — يمكنك تعديله قبل إرسال الطلب
-                    </p>
-
-                    {fareError && (
-                      <p className="text-xs font-bold text-rose-600 text-center">
-                        {fareError}
-                      </p>
-                    )}
-
-                    {/* Optional Compact Note */}
-                    <input
-                      type="text"
-                      value={notes}
-                      onChange={(e) => setNotes(e.target.value)}
-                      placeholder="ملاحظة للكابتن (اختياري، مثل: أمام البوابة أو الدفع كاش)..."
-                      className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50/70 text-xs font-medium text-[#0B0F19] placeholder:text-slate-400 focus:outline-none focus:border-[#0B0F19]"
-                    />
-                  </div>
-                ) : (
-                  <div className="rounded-2xl border border-dashed border-slate-300 bg-slate-50/70 p-4 text-center space-y-1">
-                    <div className="text-xs font-extrabold text-[#0B0F19]">
-                      اختر نقطة الانطلاق (من) والوجهة (إلى)
-                    </div>
-                    <p className="text-xs text-slate-500">
-                      سيظهر تلقائياً حساب المسافة والوقت والسعر المقترح للمركبة المختارة.
-                    </p>
-                  </div>
-                )}
-
                 {/* One-Tap Trip Preferences, Round-Trip & Payment Options */}
-                <div className="bg-slate-50/90 rounded-2xl border border-slate-200 p-3.5 space-y-3">
-                  <div className="space-y-1.5">
-                    <div className="text-[11px] font-black text-[#0F172A]">
-                      تفضيلات المشوار (ضغطة واحدة):
-                    </div>
-                    <div className="flex flex-wrap gap-1.5">
-                      {(
-                        [
-                          { id: 'ac', label: 'تكييف', Icon: Snowflake },
-                          { id: 'luggage', label: 'معايا شنط', Icon: Briefcase },
-                          { id: 'large_parcel', label: 'طرد كبير', Icon: Package },
-                          { id: 'round_trip', label: 'رايح جاي (ذهاب وعودة)', Icon: Repeat },
-                        ] as const
-                      ).map(({ id, label, Icon }) => {
-                        const active = tripPreferences.includes(id);
-                        return (
-                          <button
-                            key={id}
-                            type="button"
-                            onClick={() =>
-                              setTripPreferences((prev) =>
-                                prev.includes(id)
-                                  ? prev.filter((item) => item !== id)
-                                  : [...prev, id]
-                              )
-                            }
-                            className={`min-h-[34px] px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
-                              active
-                                ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514] shadow-xs font-black'
-                                : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
-                            }`}
-                          >
-                            <Icon className="w-3.5 h-3.5" />
-                            <span>{label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </div>
-
-                  <div className="pt-2 border-t border-slate-200 space-y-2">
-                    <div className="text-[11px] font-black text-[#0F172A]">
-                      طريقة الدفع:
-                    </div>
-                    <div className="grid grid-cols-2 gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setPaymentMethod('cash')}
-                        className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-                          paymentMethod === 'cash'
-                            ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514] shadow-xs'
-                            : 'bg-white text-slate-700 border-slate-200'
-                        }`}
-                      >
-                        <Banknote className="w-4 h-4" />
-                        <span>كاش</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setPaymentMethod('instapay_vodafone')}
-                        className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
-                          paymentMethod === 'instapay_vodafone'
-                            ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514] shadow-xs'
-                            : 'bg-white text-slate-700 border-slate-200'
-                        }`}
-                      >
-                        <Wallet className="w-4 h-4" />
-                        <span>إنستاباي / فودافون كاش</span>
-                      </button>
-                    </div>
-
-                    {paymentMethod === 'cash' && (
-                      <div className="flex flex-wrap gap-1.5 pt-0.5">
+                <div className="bg-[#F4F6F5] rounded-[24px] border border-[#E5EAE7] p-3.5 space-y-2.5">
+                  <div className="flex flex-wrap gap-1.5">
+                    {(
+                      [
+                        { id: 'ac', label: 'تكييف', Icon: Snowflake },
+                        { id: 'luggage', label: 'معايا شنط', Icon: Briefcase },
+                        { id: 'large_parcel', label: 'طرد كبير', Icon: Package },
+                        { id: 'round_trip', label: 'رايح جاي', Icon: Repeat },
+                      ] as const
+                    ).map(({ id, label, Icon }) => {
+                      const active = tripPreferences.includes(id);
+                      return (
                         <button
+                          key={id}
                           type="button"
-                          onClick={() => setCashChangePreference('exact_change')}
-                          className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
-                            cashChangePreference === 'exact_change'
+                          onClick={() =>
+                            setTripPreferences((prev) =>
+                              prev.includes(id)
+                                ? prev.filter((item) => item !== id)
+                                : [...prev, id]
+                            )
+                          }
+                          className={`min-h-[34px] px-2.5 py-1 rounded-xl border text-[11px] font-bold flex items-center gap-1.5 cursor-pointer transition-colors ${
+                            active
                               ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514] font-black'
-                              : 'bg-white text-slate-600 border-slate-200'
+                              : 'bg-white text-slate-700 border-slate-200 hover:border-slate-300'
                           }`}
                         >
-                          معايا فكة
+                          <Icon className="w-3.5 h-3.5" />
+                          <span>{label}</span>
                         </button>
-                        <button
-                          type="button"
-                          onClick={() => setCashChangePreference('needs_change')}
-                          className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
-                            cashChangePreference === 'needs_change'
-                              ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514] font-black'
-                              : 'bg-white text-slate-600 border-slate-200'
-                          }`}
-                        >
-                          محتاج فكة (100 / 200 ج.م)
-                        </button>
-                      </div>
-                    )}
+                      );
+                    })}
                   </div>
-                </div>
 
-                {/* Rider Phone Number Privacy Toggle ("إخفاء رقمي عن الكابتن") */}
-                <button
-                  type="button"
-                  role="switch"
-                  aria-checked={hidePhoneNumber}
-                  onClick={() => {
-                    const next = !hidePhoneNumber;
-                    setHidePhoneNumber(next);
-                    onUpdateDefaultPhonePrivacy?.(next);
-                  }}
-                  className={`w-full min-h-[54px] px-3.5 py-2.5 rounded-2xl border flex items-center justify-between gap-3 text-right transition-colors cursor-pointer ${
-                    hidePhoneNumber
-                      ? 'bg-[#0F172A] text-white border-[#A6E22E]'
-                      : 'bg-slate-50 text-[#0F172A] border-slate-200 hover:border-slate-300'
-                  }`}
-                >
-                  <div className="flex items-center gap-2.5 min-w-0">
-                    <span
-                      className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
-                        hidePhoneNumber
-                          ? 'bg-[#A6E22E] text-[#0F172A]'
-                          : 'bg-white border border-slate-200 text-slate-700'
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMethod('cash')}
+                      className={`min-h-[38px] px-2.5 rounded-xl border text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                        paymentMethod === 'cash'
+                          ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514]'
+                          : 'bg-white text-slate-700 border-slate-200'
                       }`}
                     >
-                      {hidePhoneNumber ? (
-                        <EyeOff className="w-4 h-4" />
-                      ) : (
-                        <Eye className="w-4 h-4" />
-                      )}
-                    </span>
-                    <div className="min-w-0">
-                      <div className="text-xs font-black truncate">
-                        {hidePhoneNumber
-                          ? 'إخفاء رقمي (التواصل عبر الشات فقط)'
-                          : 'إظهار رقمي للكابتن (اتصال + شات)'}
-                      </div>
-                      <div
-                        className={`text-[10px] font-medium truncate mt-0.5 ${
-                          hidePhoneNumber ? 'text-slate-300' : 'text-slate-500'
+                      <Banknote className="w-4 h-4" />
+                      <span>كاش</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setPaymentMethod('instapay_vodafone')}
+                      className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors ${
+                        paymentMethod === 'instapay_vodafone'
+                          ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514]'
+                          : 'bg-white text-slate-700 border-slate-200'
+                      }`}
+                    >
+                      <Wallet className="w-4 h-4" />
+                      <span>إنستاباي / فودافون كاش</span>
+                    </button>
+                  </div>
+
+                  {paymentMethod === 'cash' && (
+                    <div className="flex flex-wrap gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setCashChangePreference('exact_change')}
+                        className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                          cashChangePreference === 'exact_change'
+                            ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514] font-black'
+                            : 'bg-white text-slate-600 border-slate-200'
                         }`}
                       >
-                        {hidePhoneNumber
-                          ? 'رقم هاتفك محمي ولن يظهر للكابتن مطلقاً'
-                          : 'يتمكن الكابتن من الاتصال بك هاتفياً أو عبر الشات'}
-                      </div>
+                        معايا فكة
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setCashChangePreference('needs_change')}
+                        className={`min-h-[32px] px-2.5 rounded-lg border text-[11px] font-bold cursor-pointer transition-colors ${
+                          cashChangePreference === 'needs_change'
+                            ? 'bg-[#A6E22E] text-[#0F172A] border-[#7DB514] font-black'
+                            : 'bg-white text-slate-600 border-slate-200'
+                        }`}
+                      >
+                        محتاج فكة (100 / 200 ج.م)
+                      </button>
                     </div>
-                  </div>
-                  <span
-                    className={`w-11 h-6 rounded-full p-0.5 flex items-center transition-colors shrink-0 ${
-                      hidePhoneNumber ? 'bg-[#A6E22E] justify-start' : 'bg-slate-300 justify-end'
-                    }`}
-                  >
-                    <span className="w-5 h-5 rounded-full bg-[#0F172A] shadow-xs" />
-                  </span>
-                </button>
+                  )}
+                </div>
 
                 {/* Prominent Full-Width Primary CTA Button */}
                 <button
                   type="submit"
-                  className={`w-full h-14 rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 cursor-pointer ${
+                  className={`w-full h-14 rounded-[22px] font-black text-base transition-all flex items-center justify-center gap-2 cursor-pointer ${
                     bothLocationsSelected
                       ? 'bg-[#A6E22E] hover:bg-[#97d61d] active:scale-[0.99] text-[#0F172A] shadow-lg shadow-[#A6E22E]/30'
-                      : 'bg-slate-200 text-slate-600 hover:bg-slate-300'
+                      : 'bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E]'
                   }`}
                 >
                   <span>
                     {bothLocationsSelected
-                      ? `اطلب كابتن الآن (${effectiveFare} ج.م)`
-                      : 'حدد من وإلى لطلب كابتن'}
+                      ? serviceType === 'delivery'
+                        ? `إرسال طرد (${Math.round(effectiveFare)} ج.م)`
+                        : `اطلب ${getVehicleOption(vehicleType).shortName} الآن (${Math.round(
+                            effectiveFare
+                          )} ج.م)`
+                      : 'حدد وجهتك لبدء الطلب'}
                   </span>
                 </button>
               </form>
@@ -1772,13 +1989,6 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                     <h2 className="text-xs font-extrabold text-[#0B0F19]">
                       عروض الكباتن الواردة ({offers.length})
                     </h2>
-                    <button
-                      type="button"
-                      onClick={onSwitchToDriver}
-                      className="text-xs font-bold text-[#4D7805] hover:underline cursor-pointer"
-                    >
-                      محاكاة عرض من واجهة الكابتن ←
-                    </button>
                   </div>
 
                   {offers.length === 0 ? (
@@ -2130,12 +2340,13 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       activeTimelineSteps[currentStepIdx]?.label || 'الرحلة نشطة';
                     const fareDisplay =
                       activeRequest.finalFare ?? activeRequest.assignedOffer.proposedFare;
+                    const basePath = import.meta.env.BASE_URL || '/TWSILH/';
                     const tripLink =
                       typeof window !== 'undefined'
-                        ? `${window.location.origin}/?trip=${encodeURIComponent(activeRequest.id)}`
-                        : `https://twsila.app/trip/${encodeURIComponent(activeRequest.id)}`;
+                        ? `${window.location.origin}${basePath}?trip=${encodeURIComponent(activeRequest.id)}`
+                        : `https://01022628521.github.io/TWSILH/?trip=${encodeURIComponent(activeRequest.id)}`;
                     const waText = [
-                      `🚗 متابعة رحلتي على Twsila (${activeRequest.id})`,
+                      `🚗 متابعة رحلتي على Twsilh (${activeRequest.id})`,
                       `👤 الكابتن: ${activeRequest.assignedOffer.driverName}`,
                       `🚘 المركبة: ${activeRequest.assignedOffer.carModel} · لوحة: ${activeRequest.assignedOffer.plateNumber}`,
                       `📍 من: ${activeRequest.pickupDistrict}`,
@@ -2214,49 +2425,6 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                   }
                   onMarkRead={() => onMarkChatRead?.(activeRequest.id)}
                 />
-
-                {!isCompletedOrDelivered && activeRequest.status !== 'failed_delivery' && (
-                  <div className="bg-slate-50 rounded-2xl p-3 border border-slate-200 flex items-center gap-2 flex-wrap">
-                    <button
-                      type="button"
-                      onClick={onSwitchToDriver}
-                      className="flex-1 min-h-[40px] px-3 rounded-xl bg-[#0B0F19] text-[#A6E22E] text-xs font-black cursor-pointer whitespace-nowrap"
-                    >
-                      متابعة من واجهة الكابتن
-                    </button>
-                    {!isDeliveryActive && activeRequest.status === 'driver_assigned' && (
-                      <button
-                        type="button"
-                        onClick={() => onAdvanceTripStatus('arrived')}
-                        className="min-h-[40px] px-3 rounded-xl bg-white border border-slate-300 text-xs font-bold text-[#0B0F19] cursor-pointer"
-                      >
-                        وصل الكابتن
-                      </button>
-                    )}
-                    {!isDeliveryActive && activeRequest.status === 'arrived' && (
-                      <button
-                        type="button"
-                        onClick={() => onAdvanceTripStatus('in_progress')}
-                        className="min-h-[40px] px-3 rounded-xl bg-white border border-slate-300 text-xs font-bold text-[#0B0F19] cursor-pointer"
-                      >
-                        بدأت الرحلة
-                      </button>
-                    )}
-                    {!isDeliveryActive && activeRequest.status === 'in_progress' && (
-                      <button
-                        type="button"
-                        disabled={completingTripId === activeRequest.id}
-                        onClick={() => {
-                          setCompletingTripId(activeRequest.id);
-                          onAdvanceTripStatus('completed');
-                        }}
-                        className="min-h-[40px] px-3 rounded-xl bg-[#A6E22E] text-[#0B0F19] text-xs font-black cursor-pointer"
-                      >
-                        {completingTripId === activeRequest.id ? 'جاري الإنهاء...' : 'إنهاء الرحلة'}
-                      </button>
-                    )}
-                  </div>
-                )}
 
                 {isCompletedOrDelivered && activeRequest.status !== 'returned' && (
                   <div className="bg-white rounded-2xl border-2 border-[#A6E22E] p-4 space-y-4">
@@ -2360,7 +2528,98 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                 )}
               </div>
             )}
+              </>
+            )}
           </div>
+
+          {/* Clean Rider Bottom Navigation Bar ("الرحلة" · "طلباتي" · "الخصوصية" · "الدعم") */}
+          <nav
+            aria-label="تنقل الراكب"
+            className="border-t border-slate-100 bg-white/95 backdrop-blur-md px-3 py-1.5 grid grid-cols-4 items-center gap-1 shrink-0"
+          >
+            <button
+              type="button"
+              onClick={() => setRiderTab('trip')}
+              className={`min-h-[48px] rounded-2xl flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                riderTab === 'trip'
+                  ? 'bg-[#A6E22E]/20 text-[#0F172A]'
+                  : 'text-slate-500 hover:text-[#0F172A]'
+              }`}
+            >
+              <Navigation
+                className={`w-[20px] h-[20px] ${
+                  riderTab === 'trip' ? 'text-[#0F172A]' : 'text-slate-400'
+                }`}
+              />
+              <span className="text-[11px] font-black tracking-tight whitespace-nowrap">
+                الرحلة
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setRiderTab('orders')}
+              className={`min-h-[48px] rounded-2xl flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                riderTab === 'orders'
+                  ? 'bg-[#A6E22E]/20 text-[#0F172A]'
+                  : 'text-slate-500 hover:text-[#0F172A]'
+              }`}
+            >
+              <ClipboardList
+                className={`w-[20px] h-[20px] ${
+                  riderTab === 'orders' ? 'text-[#0F172A]' : 'text-slate-400'
+                }`}
+              />
+              <span className="text-[11px] font-black tracking-tight whitespace-nowrap">
+                طلباتي
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                if (activeRequest && onTogglePhonePrivacy) {
+                  onTogglePhonePrivacy(activeRequest.id);
+                } else {
+                  const next = !hidePhoneNumber;
+                  setHidePhoneNumber(next);
+                  onUpdateDefaultPhonePrivacy?.(next);
+                }
+              }}
+              className={`min-h-[48px] rounded-2xl flex flex-col items-center justify-center gap-0.5 cursor-pointer transition-colors ${
+                (activeRequest ? activeRequest.hidePhoneNumber ?? true : hidePhoneNumber)
+                  ? 'text-[#0F172A]'
+                  : 'text-slate-500 hover:text-[#0F172A]'
+              }`}
+            >
+              {(activeRequest ? activeRequest.hidePhoneNumber ?? true : hidePhoneNumber) ? (
+                <EyeOff className="w-[20px] h-[20px] text-[#4D7805]" />
+              ) : (
+                <Eye className="w-[20px] h-[20px] text-slate-400" />
+              )}
+              <span className="text-[11px] font-black tracking-tight whitespace-nowrap">
+                {(activeRequest ? activeRequest.hidePhoneNumber ?? true : hidePhoneNumber)
+                  ? 'رقمي مخفي'
+                  : 'رقمي ظاهر'}
+              </span>
+            </button>
+
+            <button
+              type="button"
+              onClick={() => setShowSupportChat(true)}
+              className="relative min-h-[48px] rounded-2xl flex flex-col items-center justify-center gap-0.5 text-slate-600 hover:text-[#0F172A] cursor-pointer transition-colors"
+            >
+              <Headphones className="w-[20px] h-[20px] text-[#0F172A]" />
+              <span className="text-[11px] font-black tracking-tight whitespace-nowrap">
+                الدعم
+              </span>
+              {unreadSupportCount > 0 && (
+                <span className="absolute top-1 left-3 min-w-[16px] h-[16px] px-1 rounded-full bg-[#A6E22E] text-[#0F172A] text-[9px] font-black font-mono-num flex items-center justify-center">
+                  {unreadSupportCount}
+                </span>
+              )}
+            </button>
+          </nav>
         </section>
 
         {/* Desktop Interactive Live Street & Satellite Map Column */}
@@ -2389,6 +2648,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
             onPinMoveSelect={handleMapPinMoveSelect}
             onQuickGps={handleUseCurrentLocation}
             isLocatingGps={isLocatingGps}
+            gpsFocusNonce={gpsFocusNonce}
           />
         </div>
       </div>
@@ -2510,7 +2770,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                 rows={3}
                 value={complaintDetails}
                 onChange={(e) => setComplaintDetails(e.target.value)}
-                placeholder="اكتب ما حدث ليتم مراجعته فوراً من إدارة Twsila..."
+                placeholder="اكتب ما حدث ليتم مراجعته فوراً من إدارة Twsilh..."
                 className="w-full p-2.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#0F172A]"
               />
             </div>

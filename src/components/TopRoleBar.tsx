@@ -6,11 +6,8 @@ import { BrandLogo } from './BrandLogo';
 
 interface TopRoleBarProps {
   activeRole: AppRole;
-  onSelectRole: (role: AppRole) => void;
-  onResetDemo: () => void;
+  onResetDemo?: () => void;
   onSignOut: () => void;
-  hasLivePassengerRequest: boolean;
-  liveOffersCount: number;
   realtimeStatus: SupabaseRealtimeStatus;
   hasGsheetsConnected: boolean;
   brandLogoUrl?: string;
@@ -20,13 +17,19 @@ interface TopRoleBarProps {
   onOpenNotifications: () => void;
 }
 
+const ROLE_LOCK_BADGE: Record<
+  AppRole,
+  { label: string; Icon: React.ComponentType<{ className?: string }> }
+> = {
+  passenger: { label: 'حساب الراكب', Icon: User },
+  driver: { label: 'حساب الكابتن', Icon: Car },
+  admin: { label: 'بوابة الإدارة والمالك', Icon: LayoutDashboard },
+};
+
 export const TopRoleBar: React.FC<TopRoleBarProps> = ({
   activeRole,
-  onSelectRole,
   onResetDemo,
   onSignOut,
-  hasLivePassengerRequest,
-  liveOffersCount,
   realtimeStatus,
   hasGsheetsConnected,
   brandLogoUrl,
@@ -35,90 +38,55 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
   hasCriticalUnread,
   onOpenNotifications,
 }) => {
-  const connectionBadge = hasGsheetsConnected
-    ? {
-        label: 'متصل بـ Google Sheets',
-        dotClass: 'bg-lime-400',
-        pillClass: 'bg-lime-400/15 text-lime-300 border-lime-400/30',
-      }
-    : realtimeStatus === 'connected'
-    ? {
-        label: 'متصل بـ Supabase (Realtime)',
-        dotClass: 'bg-emerald-400',
-        pillClass: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30',
-      }
-    : {
-        label: 'حفظ محلي احتياطي',
-        dotClass: 'bg-amber-400',
-        pillClass: 'bg-slate-800 text-slate-300 border-slate-700',
-      };
+  const connectionBadge =
+    realtimeStatus === 'connected'
+      ? {
+          label: 'متصل بـ Supabase',
+          dotClass: 'bg-[#A6E22E]',
+          pillClass: 'bg-[#A6E22E]/15 text-[#A6E22E] border-[#A6E22E]/40',
+        }
+      : realtimeStatus === 'connecting'
+      ? {
+          label: 'جاري الربط بـ Supabase...',
+          dotClass: 'bg-sky-400 animate-pulse',
+          pillClass: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
+        }
+      : hasGsheetsConnected
+      ? {
+          label: 'متصل بـ Google Sheets',
+          dotClass: 'bg-lime-400',
+          pillClass: 'bg-lime-400/15 text-lime-300 border-lime-400/30',
+        }
+      : {
+          label: 'حفظ محلي احتياطي',
+          dotClass: 'bg-amber-400',
+          pillClass: 'bg-slate-800 text-slate-300 border-slate-700',
+        };
+
+  const roleBadge = ROLE_LOCK_BADGE[activeRole];
+  const RoleIcon = roleBadge.Icon;
 
   return (
     <header className="sticky top-0 z-40 bg-[#0B0F19] text-white border-b border-slate-800">
       <div className="max-w-7xl mx-auto px-3 sm:px-6 min-h-15 py-1.5 flex items-center justify-between gap-2 sm:gap-4">
         {/* Brand Wordmark & Live Sync Status */}
-        <div className="flex items-center gap-2.5 shrink-0">
+        <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
           <BrandLogo logoUrl={brandLogoUrl} size="sm" theme="dark" />
           <span
-            className={`hidden md:inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-bold whitespace-nowrap border ${connectionBadge.pillClass}`}
+            className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg text-[10px] sm:text-[11px] font-bold whitespace-nowrap border ${connectionBadge.pillClass}`}
           >
-            <span className={`w-2 h-2 rounded-full ${connectionBadge.dotClass}`} />
+            <span className={`w-2 h-2 rounded-full shrink-0 ${connectionBadge.dotClass}`} />
             <span>{connectionBadge.label}</span>
           </span>
         </div>
 
-        {/* 3 Switchable Roles */}
-        <nav
-          aria-label="تبديل وضع التشغيل"
-          className="flex items-center gap-1 p-1 bg-slate-900 border border-slate-800 rounded-xl overflow-x-auto no-scrollbar"
-        >
-          <button
-            type="button"
-            onClick={() => onSelectRole('passenger')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-extrabold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-              activeRole === 'passenger'
-                ? 'bg-lime-400 text-slate-950'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <User className="w-4 h-4 shrink-0" />
-            <span>الراكب</span>
-            {hasLivePassengerRequest && liveOffersCount > 0 && activeRole !== 'passenger' && (
-              <span className="px-1.5 py-0.2 text-[11px] font-mono-num rounded bg-amber-400 text-slate-950">
-                {liveOffersCount}
-              </span>
-            )}
-          </button>
+        {/* Locked Role Badge (No Public Role Switching) */}
+        <div className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-900 border border-slate-800 text-xs font-extrabold text-lime-400 whitespace-nowrap shrink-0">
+          <RoleIcon className="w-4 h-4 shrink-0" />
+          <span>{roleBadge.label}</span>
+        </div>
 
-          <button
-            type="button"
-            onClick={() => onSelectRole('driver')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-extrabold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-              activeRole === 'driver'
-                ? 'bg-lime-400 text-slate-950'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <Car className="w-4 h-4 shrink-0" />
-            <span>الكابتن</span>
-          </button>
-
-          <button
-            type="button"
-            onClick={() => onSelectRole('admin')}
-            className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs sm:text-sm font-extrabold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-              activeRole === 'admin'
-                ? 'bg-lime-400 text-slate-950'
-                : 'text-slate-300 hover:text-white hover:bg-slate-800'
-            }`}
-          >
-            <LayoutDashboard className="w-4 h-4 shrink-0" />
-            <span className="hidden sm:inline">الإدارة والموظفون</span>
-            <span className="sm:hidden">الإدارة</span>
-          </button>
-        </nav>
-
-        {/* Notifications Bell + User badge + Switch Account + Reset */}
+        {/* Notifications Bell + User badge + Sign Out (+ Admin-only Reset) */}
         <div className="flex items-center gap-1.5 shrink-0">
           {currentUserLabel && (
             <span className="hidden xl:inline-block text-[11px] font-bold text-slate-300 max-w-[140px] truncate px-2">
@@ -158,21 +126,23 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
           <button
             type="button"
             onClick={onSignOut}
-            title="تبديل الحساب أو العودة لشاشة الدخول"
+            title="تسجيل الخروج"
             className="flex items-center gap-1.5 px-2.5 py-1.5 rounded-lg text-xs font-bold text-lime-300 hover:text-slate-950 hover:bg-lime-400 border border-lime-400/30 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
           >
             <LogOut className="w-3.5 h-3.5" />
-            <span className="hidden sm:inline">تبديل الحساب</span>
+            <span className="hidden sm:inline">تسجيل الخروج</span>
           </button>
-          <button
-            type="button"
-            onClick={onResetDemo}
-            title="إعادة ضبط البيانات التجريبية"
-            className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-700/80 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
-          >
-            <RotateCcw className="w-3.5 h-3.5" />
-            <span className="hidden lg:inline">إعادة ضبط</span>
-          </button>
+          {activeRole === 'admin' && onResetDemo && (
+            <button
+              type="button"
+              onClick={onResetDemo}
+              title="إعادة ضبط بيانات التشغيل"
+              className="flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-medium text-slate-300 hover:text-white hover:bg-slate-800 border border-slate-700/80 whitespace-nowrap shrink-0 transition-colors cursor-pointer"
+            >
+              <RotateCcw className="w-3.5 h-3.5" />
+              <span className="hidden lg:inline">إعادة ضبط</span>
+            </button>
+          )}
         </div>
       </div>
     </header>
