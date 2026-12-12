@@ -5,8 +5,12 @@ import path from 'path';
 import {defineConfig} from 'vite';
 
 export default defineConfig(() => {
+  // Use './' so relative assets load cleanly on both custom/root hosts and subpath hosts.
+  // If deploying to GitHub Pages under a specific repo path, you can also set base: '/REPO_NAME/'.
+  const base = './';
+
   return {
-    base: '/',
+    base,
     plugins: [
       react(),
       tailwindcss(),
@@ -35,7 +39,12 @@ export default defineConfig(() => {
     resolve: {
       alias: {
         '@': path.resolve(__dirname, '.'),
+        '@src': path.resolve(__dirname, 'src'),
       },
+    },
+    build: {
+      outDir: 'dist',
+      sourcemap: false,
     },
     server: {
       host: '0.0.0.0',
