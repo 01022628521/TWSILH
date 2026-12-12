@@ -52,6 +52,71 @@ import { supabase } from './supabase';
 
 export type RowRecord = Record<string, unknown>;
 
+export interface SupabaseSyncEvent {
+  ok: boolean;
+  operation: string;
+  reason?: string;
+}
+
+type SupabaseSyncListener = (event: SupabaseSyncEvent) => void;
+const syncListeners = new Set<SupabaseSyncListener>();
+
+export function subscribeSupabaseSyncEvents(
+  listener: SupabaseSyncListener
+): () => void {
+  syncListeners.add(listener);
+  return () => {
+    syncListeners.delete(listener);
+  };
+}
+
+function isTransientSupabaseError(err: unknown): boolean {
+  if (!err) return false;
+  const msg =
+    typeof err === 'string'
+      ? err
+      : typeof (err as { message?: unknown })?.message === 'string'
+      ? String((err as { message?: string }).message)
+      : '';
+  const name =
+    typeof (err as { name?: unknown })?.name === 'string'
+      ? String((err as { name?: string }).name)
+      : '';
+  return (
+    name === 'AbortError' ||
+    /AbortError|signal is aborted|timed out/i.test(msg)
+  );
+}
+
+function formatSupabaseErrorReason(err: unknown): string {
+  if (!err) return 'خطأ غير معروف';
+  const rec = err as { code?: string; message?: string; status?: number };
+  const code = rec.code ? String(rec.code) : '';
+  const msg = rec.message ? String(rec.message) : String(err);
+  if (code === '42501' || /permission denied/i.test(msg)) {
+    return 'رفض صلاحيات الوصول (RLS 42501)';
+  }
+  if (rec.status === 401 || /invalid api key|jwt/i.test(msg)) {
+    return 'مفتاح Supabase غير صالح أو منتهي الصلاحية';
+  }
+  if (/failed to fetch|networkerror|load failed/i.test(msg)) {
+    return 'تعذر الاتصال بخادم Supabase (فشل الشبكة)';
+  }
+  return code ? `${msg} (${code})` : msg;
+}
+
+function notifySupabaseSyncSuccess(operation: string): void {
+  syncListeners.forEach((listener) => listener({ ok: true, operation }));
+}
+
+function notifySupabaseSyncFailure(operation: string, err: unknown): void {
+  if (isTransientSupabaseError(err)) return;
+  const reason = formatSupabaseErrorReason(err);
+  syncListeners.forEach((listener) =>
+    listener({ ok: false, operation, reason })
+  );
+}
+
 export const SUPABASE_SETUP_SQL = `-- تشغيل هذا السكربت في Supabase SQL Editor لتفعيل القراءة والكتابة والمزامنة اللحظية
 CREATE TABLE IF NOT EXISTS public.order_messages (
   id text PRIMARY KEY,
@@ -1399,10 +1464,13 @@ export async function syncUpsertUserAccount(
       .from('user_accounts')
       .upsert(mapUserAccountToRow(acc), { onConflict: 'phone' });
     if (error) {
+      notifySupabaseSyncFailure('حفظ بيانات الحساب', error);
       return { ok: false, error: error.message };
     }
+    notifySupabaseSyncSuccess('حفظ بيانات الحساب');
     return { ok: true };
   } catch (err) {
+    notifySupabaseSyncFailure('حفظ بيانات الحساب', err);
     return {
       ok: false,
       error: err instanceof Error ? err.message : 'Sync failed',
@@ -1475,9 +1543,14 @@ export async function syncUpsertRider(
     const { error } = await supabase
       .from('riders')
       .upsert(mapRiderToRow(rider), { onConflict: 'phone' });
-    if (error) return { ok: false, error: error.message };
+    if (error) {
+      notifySupabaseSyncFailure('حفظ بيانات الراكب', error);
+      return { ok: false, error: error.message };
+    }
+    notifySupabaseSyncSuccess('حفظ بيانات الراكب');
     return { ok: true };
   } catch (err) {
+    notifySupabaseSyncFailure('حفظ بيانات الراكب', err);
     return { ok: false, error: err instanceof Error ? err.message : 'Sync failed' };
   }
 }
@@ -1545,9 +1618,14 @@ export async function syncUpsertStaff(
     const { error } = await supabase
       .from('staff')
       .upsert(mapStaffToRow(staff), { onConflict: 'staff_code' });
-    if (error) return { ok: false, error: error.message };
+    if (error) {
+      notifySupabaseSyncFailure('حفظ بيانات الموظف', error);
+      return { ok: false, error: error.message };
+    }
+    notifySupabaseSyncSuccess('حفظ بيانات الموظف');
     return { ok: true };
   } catch (err) {
+    notifySupabaseSyncFailure('حفظ بيانات الموظف', err);
     return { ok: false, error: err instanceof Error ? err.message : 'Sync failed' };
   }
 }
@@ -1584,6 +1662,7 @@ export async function fetchDriverByPhoneFromSupabase(
 export interface SupabaseFetchResult {
   ok: boolean;
   permissionDenied: boolean;
+  errorReason?: string;
   riders: RiderRecord[];
   staffList: StaffRecord[];
   userAccounts: RegisteredAccount[];
@@ -1680,9 +1759,14 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     );
 
     if (permissionDenied || errors.length === 5) {
+      const firstErr = errors[0];
+      const errorReason = permissionDenied
+        ? 'تم رفض صلاحيات القراءة (RLS 42501) لجداول Supabase الأساسية'
+        : formatSupabaseErrorReason(firstErr);
       return {
         ok: false,
         permissionDenied,
+        errorReason,
         riders: [],
         staffList: [],
         userAccounts: [],
@@ -1778,6 +1862,8 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     }
     const settings = settingsRows[0] ? mapRowToSettings(settingsRows[0]) : null;
 
+    notifySupabaseSyncSuccess('قراءة البيانات');
+
     return {
       ok: true,
       permissionDenied: false,
@@ -1798,10 +1884,11 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       settings,
       schemaHints: hints,
     };
-  } catch {
+  } catch (err) {
     return {
       ok: false,
       permissionDenied: false,
+      errorReason: formatSupabaseErrorReason(err),
       riders: [],
       staffList: [],
       userAccounts: [],
@@ -1883,10 +1970,17 @@ export async function syncUpsertDriver(driver: Driver, camel = false): Promise<v
       .from('drivers')
       .upsert(mapDriverToRow(driver, camel, true));
     if (error) {
-      await supabase.from('drivers').upsert(mapDriverToRow(driver, camel, false));
+      const { error: fallbackErr } = await supabase
+        .from('drivers')
+        .upsert(mapDriverToRow(driver, camel, false));
+      if (fallbackErr) {
+        notifySupabaseSyncFailure('حفظ بيانات الكابتن', fallbackErr);
+        return;
+      }
     }
-  } catch {
-    // ignore when offline / permissions restricted
+    notifySupabaseSyncSuccess('حفظ بيانات الكابتن');
+  } catch (err) {
+    notifySupabaseSyncFailure('حفظ بيانات الكابتن', err);
   }
 }
 
@@ -1901,10 +1995,17 @@ export async function syncUpsertRide(
       .from('rides')
       .upsert(mapRideToRow(ride, completed, camel, true));
     if (error) {
-      await supabase.from('rides').upsert(mapRideToRow(ride, completed, camel, false));
+      const { error: fallbackErr } = await supabase
+        .from('rides')
+        .upsert(mapRideToRow(ride, completed, camel, false));
+      if (fallbackErr) {
+        notifySupabaseSyncFailure('حفظ بيانات الرحلة', fallbackErr);
+        return;
+      }
     }
-  } catch {
-    // ignore when offline / permissions restricted
+    notifySupabaseSyncSuccess('حفظ بيانات الرحلة');
+  } catch (err) {
+    notifySupabaseSyncFailure('حفظ بيانات الرحلة', err);
   }
 }
 
@@ -1915,12 +2016,17 @@ export async function syncUpsertOffers(offers: DriverOffer[], camel = false): Pr
       .from('ride_offers')
       .upsert(offers.map((o) => mapOfferToRow(o, camel, true)));
     if (error) {
-      await supabase
+      const { error: fallbackErr } = await supabase
         .from('ride_offers')
         .upsert(offers.map((o) => mapOfferToRow(o, camel, false)));
+      if (fallbackErr) {
+        notifySupabaseSyncFailure('حفظ عروض الأسعار', fallbackErr);
+        return;
+      }
     }
-  } catch {
-    // ignore when offline / permissions restricted
+    notifySupabaseSyncSuccess('حفظ عروض الأسعار');
+  } catch (err) {
+    notifySupabaseSyncFailure('حفظ عروض الأسعار', err);
   }
 }
 
@@ -1959,9 +2065,16 @@ export async function syncUpsertRegistrationRequest(
 export async function syncUpsertTransaction(tx: WalletTransaction, camel = false): Promise<void> {
   if (!supabase) return;
   try {
-    await supabase.from('wallet_transactions').upsert(mapTxToRow(tx, camel));
-  } catch {
-    // ignore when offline / permissions restricted
+    const { error } = await supabase
+      .from('wallet_transactions')
+      .upsert(mapTxToRow(tx, camel));
+    if (error) {
+      notifySupabaseSyncFailure('حفظ حركة المحفظة', error);
+      return;
+    }
+    notifySupabaseSyncSuccess('حفظ حركة المحفظة');
+  } catch (err) {
+    notifySupabaseSyncFailure('حفظ حركة المحفظة', err);
   }
 }
 
@@ -1976,12 +2089,17 @@ export async function syncUpsertSettings(
       .from('platform_settings')
       .upsert(mapSettingsToRow(settings, rowId, camel, true));
     if (error) {
-      await supabase
+      const { error: fallbackErr } = await supabase
         .from('platform_settings')
         .upsert(mapSettingsToRow(settings, rowId, camel, false));
+      if (fallbackErr) {
+        notifySupabaseSyncFailure('حفظ إعدادات المنصة', fallbackErr);
+        return;
+      }
     }
-  } catch {
-    // ignore when offline / permissions restricted
+    notifySupabaseSyncSuccess('حفظ إعدادات المنصة');
+  } catch (err) {
+    notifySupabaseSyncFailure('حفظ إعدادات المنصة', err);
   }
 }
 

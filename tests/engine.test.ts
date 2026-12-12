@@ -486,3 +486,91 @@ test('Kafr El Sheikh 10-Center SVG Vector Engine & Strict Captain Proximity Disp
   assert.equal(evaluateCaptainProximity(kfsCaptain, riyadhOrder, 10).eligible, false);
   assert.equal(evaluateCaptainProximity(kfsCaptain, riyadhOrder, 15).eligible, true);
 });
+
+test('Supabase config resolution trims env values, supports PUBLISHABLE || ANON fallback, and rejects sb_secret_ keys', async () => {
+  const { resolveSupabaseConfig } = await import('../src/lib/supabaseConfig.ts');
+
+  const withPublishable = resolveSupabaseConfig({
+    VITE_SUPABASE_URL: '  https://demo-project.supabase.co  ',
+    VITE_SUPABASE_PUBLISHABLE_KEY: '  sb_publishable_1234567890abcdef  ',
+  });
+  assert.equal(withPublishable.isConfigured, true);
+  assert.equal(withPublishable.url, 'https://demo-project.supabase.co');
+  assert.equal(withPublishable.key, 'sb_publishable_1234567890abcdef');
+  assert.equal(withPublishable.configError, null);
+
+  const withAnonFallback = resolveSupabaseConfig({
+    VITE_SUPABASE_URL: 'https://demo-project.supabase.co',
+    VITE_SUPABASE_PUBLISHABLE_KEY: '   ',
+    VITE_SUPABASE_ANON_KEY: '  eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_valid_anon_key  ',
+  });
+  assert.equal(withAnonFallback.isConfigured, true);
+  assert.equal(
+    withAnonFallback.key,
+    'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_valid_anon_key'
+  );
+  assert.equal(withAnonFallback.configError, null);
+
+  const rejectedSecret = resolveSupabaseConfig({
+    VITE_SUPABASE_URL: 'https://demo-project.supabase.co',
+    VITE_SUPABASE_PUBLISHABLE_KEY: 'sb_secret_forbidden_server_key_123456',
+  });
+  assert.equal(rejectedSecret.isConfigured, false);
+  assert.equal(rejectedSecret.key, '');
+  assert.match(rejectedSecret.configError || '', /sb_secret_/);
+
+  const missingUrl = resolveSupabaseConfig({
+    VITE_SUPABASE_URL: '',
+    VITE_SUPABASE_ANON_KEY: 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_valid_anon_key',
+  });
+  assert.equal(missingUrl.isConfigured, false);
+  assert.match(missingUrl.configError || '', /VITE_SUPABASE_URL/);
+});
+
+test('Nominatim reverse geocoding formats street + main village + markaz cleanly without Plus Codes or random sub-hamlets', async () => {
+  const { reverseGeocodeKfs } = await import('../src/data/kfsPlaces.ts');
+  const originalFetch = globalThis.fetch;
+
+  try {
+    // Case 1: Full street + main village + random sub-hamlet + county
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          address: {
+            road: 'شارع عبد المنعم رياض',
+            hamlet: 'عزبة أبو شادي',
+            village: 'حامول العرب',
+            county: 'الحامول',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const res1 = await reverseGeocodeKfs(31.2985, 31.138, 'gps');
+    assert.equal(res1.name, 'شارع عبد المنعم رياض، حامول العرب، مركز الحامول');
+    assert.equal(res1.centerId, 'hamoul');
+
+    // Case 2: Plus Code in neighbourhood + random ezba + main village
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          address: {
+            neighbourhood: '7G84+9X',
+            hamlet: 'عزبة الكفراوي',
+            village: 'حامول العرب',
+            state_district: 'مركز الحامول',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const res2 = await reverseGeocodeKfs(31.2986, 31.1381, 'gps');
+    assert.equal(res2.name, 'حامول العرب، مركز الحامول');
+    assert.ok(!res2.name.includes('عزبة'));
+    assert.ok(!res2.name.includes('+'));
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+});
+
+

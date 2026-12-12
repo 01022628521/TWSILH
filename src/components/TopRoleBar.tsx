@@ -3,12 +3,14 @@ import { Bell, Car, LayoutDashboard, LogOut, RotateCcw, User } from 'lucide-reac
 import { SupabaseRealtimeStatus } from '../lib/supabase';
 import { AppRole } from '../types';
 import { BrandLogo } from './BrandLogo';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface TopRoleBarProps {
   activeRole: AppRole;
   onResetDemo?: () => void;
   onSignOut: () => void;
   realtimeStatus: SupabaseRealtimeStatus;
+  supabaseFallbackReason?: string | null;
   hasGsheetsConnected: boolean;
   brandLogoUrl?: string;
   currentUserLabel?: string;
@@ -31,6 +33,7 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
   onResetDemo,
   onSignOut,
   realtimeStatus,
+  supabaseFallbackReason,
   hasGsheetsConnected,
   brandLogoUrl,
   currentUserLabel,
@@ -73,11 +76,24 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
         <div className="flex items-center gap-2 sm:gap-2.5 shrink-0">
           <BrandLogo logoUrl={brandLogoUrl} size="sm" theme="dark" />
           <span
+            title={
+              realtimeStatus === 'error' && !hasGsheetsConnected && supabaseFallbackReason
+                ? supabaseFallbackReason
+                : undefined
+            }
             className={`inline-flex items-center gap-1.5 px-2 sm:px-2.5 py-1 rounded-lg text-[10px] sm:text-[11px] font-bold whitespace-nowrap border ${connectionBadge.pillClass}`}
           >
             <span className={`w-2 h-2 rounded-full shrink-0 ${connectionBadge.dotClass}`} />
             <span>{connectionBadge.label}</span>
           </span>
+          {realtimeStatus === 'error' && !hasGsheetsConnected && supabaseFallbackReason && (
+            <span
+              title={supabaseFallbackReason}
+              className="hidden md:inline-block text-[10px] font-bold text-amber-300/90 max-w-[200px] truncate"
+            >
+              {supabaseFallbackReason}
+            </span>
+          )}
         </div>
 
         {/* Locked Role Badge (No Public Role Switching) */}
@@ -86,8 +102,9 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
           <span>{roleBadge.label}</span>
         </div>
 
-        {/* Notifications Bell + User badge + Sign Out (+ Admin-only Reset) */}
+        {/* Notifications Bell + Install App + User badge + Sign Out (+ Admin-only Reset) */}
         <div className="flex items-center gap-1.5 shrink-0">
+          <PWAInstallButton variant="compact" />
           {currentUserLabel && (
             <span className="hidden xl:inline-block text-[11px] font-bold text-slate-300 max-w-[140px] truncate px-2">
               {currentUserLabel}

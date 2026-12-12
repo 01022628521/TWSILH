@@ -35,7 +35,10 @@ import {
   uploadDriverLicenseToStorage,
 } from '../lib/avatarUpload';
 import { isValidEgyptPhone, normalizePhoneInput } from '../lib/authSecurity';
-import type { SupabaseRealtimeStatus } from '../lib/supabase';
+import {
+  SupabaseRealtimeStatus,
+  isSupabaseConfigured,
+} from '../lib/supabase';
 import {
   Driver,
   PlatformSettings,
@@ -45,11 +48,13 @@ import {
 } from '../types';
 import { BrandLogo } from './BrandLogo';
 import { CaptainAvatar } from './CaptainAvatar';
+import { PWAInstallButton } from './PWAInstallButton';
 import { VehicleIcon } from './VehicleIcon';
 
 interface AuthOnboardingProps {
   settings: PlatformSettings;
   realtimeStatus?: SupabaseRealtimeStatus;
+  supabaseFallbackReason?: string | null;
   pendingCaptain?: Driver | null;
   pendingApprovalRequest?: RegistrationApprovalRequest | null;
   blockedAccount?: RegisteredAccount | null;
@@ -92,7 +97,8 @@ type RoleTab = 'rider' | 'captain' | 'staff';
 
 export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   settings,
-  realtimeStatus = 'idle',
+  realtimeStatus = isSupabaseConfigured ? 'connected' : 'error',
+  supabaseFallbackReason,
   pendingCaptain,
   pendingApprovalRequest,
   blockedAccount,
@@ -387,7 +393,9 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     blockedAccount?.rejectionReason ||
     pendingApprovalRequest?.rejection_reason;
 
-  const isSupabaseConnected = realtimeStatus === 'connected';
+  const isSupabaseConnected =
+    realtimeStatus === 'connected' ||
+    (isSupabaseConfigured && realtimeStatus !== 'error');
   const isSupabaseConnecting = realtimeStatus === 'connecting';
 
   return (
@@ -400,7 +408,21 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
         <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
           <BrandLogo logoUrl={settings.brandLogoUrl} size="md" theme="dark" />
           <div className="flex items-center gap-2">
+            <PWAInstallButton variant="compact" />
+            {!isSupabaseConnected && !isSupabaseConnecting && supabaseFallbackReason && (
+              <span
+                title={supabaseFallbackReason}
+                className="hidden sm:inline-block text-[10px] font-bold text-amber-300/90 max-w-[260px] truncate"
+              >
+                {supabaseFallbackReason}
+              </span>
+            )}
             <span
+              title={
+                !isSupabaseConnected && supabaseFallbackReason
+                  ? supabaseFallbackReason
+                  : undefined
+              }
               className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black border ${
                 isSupabaseConnected
                   ? 'bg-emerald-950/90 text-emerald-300 border-emerald-700/60'

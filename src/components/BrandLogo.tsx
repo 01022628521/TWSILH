@@ -15,11 +15,12 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   showSubtitle = true,
 }) => {
   const safeUrl = sanitizeBrandLogoUrl(logoUrl);
+  const resolvedLogoSrc = safeUrl || `${import.meta.env.BASE_URL}pwa-192x192.png`;
   const [imgFailed, setImgFailed] = useState(false);
 
   useEffect(() => {
     setImgFailed(false);
-  }, [safeUrl]);
+  }, [resolvedLogoSrc]);
 
   const boxSize =
     size === 'lg' ? 'w-14 h-14 rounded-2xl' : size === 'sm' ? 'w-8 h-8 rounded-lg' : 'w-10 h-10 rounded-xl';
@@ -31,15 +32,15 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   return (
     <div className="inline-flex items-center gap-2.5 shrink-0">
       <div
-        className={`${boxSize} overflow-hidden flex items-center justify-center shrink-0 bg-lime-400 text-slate-950 shadow-sm border border-lime-300/60`}
+        className={`${boxSize} overflow-hidden flex items-center justify-center shrink-0 bg-[#B5F329] text-slate-950 shadow-sm`}
       >
-        {safeUrl && !imgFailed ? (
+        {!imgFailed ? (
           <img
-            src={safeUrl}
+            src={resolvedLogoSrc}
             alt="شعار Twsilh"
             referrerPolicy="no-referrer"
             onError={() => setImgFailed(true)}
-            className="w-full h-full object-cover bg-white"
+            className="w-full h-full object-cover"
           />
         ) : (
           <svg

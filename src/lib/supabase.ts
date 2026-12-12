@@ -1,12 +1,24 @@
 import { SupabaseClient, createClient } from '@supabase/supabase-js';
+import { resolveSupabaseConfig } from './supabaseConfig';
 
-const rawUrl = (import.meta.env.VITE_SUPABASE_URL ?? '').trim();
-const rawKey = (import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ?? '').trim();
+export { resolveSupabaseConfig } from './supabaseConfig';
+export type { ResolvedSupabaseConfig, SupabaseEnvInput } from './supabaseConfig';
 
-export const SUPABASE_URL = /^https?:\/\/[^/\s]+\.[^/\s]+/i.test(rawUrl) ? rawUrl : '';
-export const SUPABASE_PUBLISHABLE_KEY = rawKey.length >= 20 ? rawKey : '';
+const resolvedConfig = resolveSupabaseConfig({
+  VITE_SUPABASE_URL: import.meta.env.VITE_SUPABASE_URL?.trim(),
+  VITE_SUPABASE_PUBLISHABLE_KEY: import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim(),
+  VITE_SUPABASE_ANON_KEY: import.meta.env.VITE_SUPABASE_ANON_KEY?.trim(),
+  COMBINED_KEY: (
+    import.meta.env.VITE_SUPABASE_PUBLISHABLE_KEY ||
+    import.meta.env.VITE_SUPABASE_ANON_KEY
+  )?.trim(),
+});
 
-export const isSupabaseConfigured = Boolean(SUPABASE_URL && SUPABASE_PUBLISHABLE_KEY);
+export const SUPABASE_URL = resolvedConfig.url;
+export const SUPABASE_PUBLISHABLE_KEY = resolvedConfig.key;
+export const SUPABASE_ANON_KEY = resolvedConfig.key;
+export const isSupabaseConfigured = resolvedConfig.isConfigured;
+export const SUPABASE_CONFIG_ERROR = resolvedConfig.configError;
 
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {

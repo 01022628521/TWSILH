@@ -50,7 +50,12 @@ import {
   syncSheetUserOrCaptain,
 } from './services/googleSheetsSync';
 import { sanitizeSupportAttachmentUrl } from './lib/supportAttachment';
-import { SupabaseRealtimeStatus, supabase } from './lib/supabase';
+import {
+  SUPABASE_CONFIG_ERROR,
+  SupabaseRealtimeStatus,
+  isSupabaseConfigured,
+  supabase,
+} from './lib/supabase';
 import {
   RowRecord,
   SupabaseSchemaHints,
@@ -73,6 +78,7 @@ import {
   mapRowToTx,
   mapRowToUserAccount,
   seedEmptySupabaseTables,
+  subscribeSupabaseSyncEvents,
   syncDeleteStaff,
   syncDeleteUserAccount,
   syncInsertOrderMessage,
@@ -307,8 +313,12 @@ export default function App() {
   } | null>(null);
   const [lastReceipt, setLastReceipt] = useState<TripReceipt | null>(null);
   const [toastMsg, setToastMsg] = useState<string | null>(null);
-  const [realtimeStatus, setRealtimeStatus] =
-    useState<SupabaseRealtimeStatus>('connecting');
+  const [realtimeStatus, setRealtimeStatus] = useState<SupabaseRealtimeStatus>(() =>
+    isSupabaseConfigured ? 'connected' : 'error'
+  );
+  const [supabaseFallbackReason, setSupabaseFallbackReason] = useState<string | null>(() =>
+    isSupabaseConfigured ? null : SUPABASE_CONFIG_ERROR
+  );
   const [supabasePermissionDenied, setSupabasePermissionDenied] = useState(false);
 
   // Real-time Notification Engine State
@@ -800,14 +810,35 @@ export default function App() {
     [emitNotification]
   );
 
-  const hydrateFromSupabase = useCallback(async () => {
+  const hydrateFromSupabase = useCallback(async (isManualRetry = false) => {
+    if (!isSupabaseConfigured || !supabase) {
+      setRealtimeStatus('error');
+      setSupabaseFallbackReason(
+        SUPABASE_CONFIG_ERROR || 'بيانات ربط Supabase غير متوفرة.'
+      );
+      return;
+    }
+
     const res = await fetchAllSupabaseState();
     schemaHintsRef.current = res.schemaHints;
     setSupabasePermissionDenied(res.permissionDenied);
 
     if (!res.ok) {
+      const reason = res.errorReason || 'تعذر قراءة البيانات من Supabase';
+      const isDeterministicAuthOrPermissionError =
+        res.permissionDenied || /مفتاح Supabase غير صالح/i.test(reason);
+      if (isManualRetry || isDeterministicAuthOrPermissionError) {
+        setRealtimeStatus('error');
+        setSupabaseFallbackReason(`فشل القراءة من Supabase: ${reason}`);
+        if (isManualRetry) {
+          showToast(`تعذرت المزامنة مع Supabase: ${reason}`);
+        }
+      }
       return;
     }
+
+    setRealtimeStatus('connected');
+    setSupabaseFallbackReason(null);
 
     const isEmptyDb =
       res.drivers.length === 0 &&
@@ -894,13 +925,31 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (!supabase) {
+    if (!isSupabaseConfigured || !supabase) {
       setRealtimeStatus('error');
+      setSupabaseFallbackReason(
+        SUPABASE_CONFIG_ERROR || 'بيانات ربط Supabase غير متوفرة.'
+      );
       return;
     }
 
+    setRealtimeStatus('connected');
+    setSupabaseFallbackReason(null);
+
+    const unsubscribeSync = subscribeSupabaseSyncEvents((event) => {
+      if (event.ok) {
+        setRealtimeStatus('connected');
+        setSupabaseFallbackReason(null);
+      } else if (event.reason) {
+        const fullReason = `${event.operation}: ${event.reason}`;
+        setRealtimeStatus('error');
+        setSupabaseFallbackReason(fullReason);
+        showToast(`تم التبديل للحفظ المحلي مؤقتاً — ${fullReason}`);
+      }
+    });
+
     const client = supabase;
-    void hydrateFromSupabase();
+    void hydrateFromSupabase(false);
 
     const channel = client
       .channel('kfs-realtime-sync')
@@ -1308,12 +1357,12 @@ export default function App() {
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
           setRealtimeStatus('connected');
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          setRealtimeStatus('error');
+          setSupabaseFallbackReason(null);
         }
       });
 
     return () => {
+      unsubscribeSync();
       void client.removeChannel(channel);
     };
   }, [hydrateFromSupabase, emitNotification, showToast]);
@@ -6049,6 +6098,7 @@ export default function App() {
         <AuthOnboarding
           settings={state.settings}
           realtimeStatus={realtimeStatus}
+          supabaseFallbackReason={supabaseFallbackReason}
           pendingCaptain={
             pendingCaptainId
               ? state.drivers.find((d) => d.id === pendingCaptainId) || null
@@ -6085,18 +6135,21 @@ export default function App() {
 
   return (
     <div dir="rtl" className="min-h-screen bg-slate-100 text-slate-950 flex flex-col">
-      <TopRoleBar
-        activeRole={state.authSession.role}
-        onResetDemo={state.authSession.role === 'admin' ? handleResetDemo : undefined}
-        onSignOut={handleSignOut}
-        realtimeStatus={realtimeStatus}
-        hasGsheetsConnected={hasGsheetsConnected}
-        brandLogoUrl={state.settings.brandLogoUrl}
-        currentUserLabel={currentUserLabel}
-        unreadNotificationsCount={unreadNotificationsCount}
-        hasCriticalUnread={hasCriticalUnread}
-        onOpenNotifications={() => setShowNotifCenter(true)}
-      />
+      {state.authSession.role !== 'passenger' && (
+        <TopRoleBar
+          activeRole={state.authSession.role}
+          onResetDemo={state.authSession.role === 'admin' ? handleResetDemo : undefined}
+          onSignOut={handleSignOut}
+          realtimeStatus={realtimeStatus}
+          supabaseFallbackReason={supabaseFallbackReason}
+          hasGsheetsConnected={hasGsheetsConnected}
+          brandLogoUrl={state.settings.brandLogoUrl}
+          currentUserLabel={currentUserLabel}
+          unreadNotificationsCount={unreadNotificationsCount}
+          hasCriticalUnread={hasCriticalUnread}
+          onOpenNotifications={() => setShowNotifCenter(true)}
+        />
+      )}
 
       {/* Critical P0 Banner with ACK escalation cancel */}
       {criticalBannerNotif && (
@@ -6121,7 +6174,11 @@ export default function App() {
       )}
 
       {toastMsg && (
-        <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-950 text-lime-400 text-xs font-bold shadow-xl border border-slate-700 whitespace-nowrap">
+        <div
+          className={`fixed ${
+            state.authSession.role === 'passenger' ? 'bottom-24' : 'bottom-5'
+          } left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-950 text-[#B5F329] text-xs font-bold shadow-xl border border-slate-700 whitespace-nowrap`}
+        >
           {toastMsg}
         </div>
       )}
@@ -6175,6 +6232,14 @@ export default function App() {
                 ? orderMessagesByOrderId[isolatedPassengerActiveRequest.id] || []
                 : []
             }
+            onSignOut={handleSignOut}
+            realtimeStatus={realtimeStatus}
+            supabaseFallbackReason={supabaseFallbackReason}
+            hasGsheetsConnected={hasGsheetsConnected}
+            brandLogoUrl={state.settings.brandLogoUrl}
+            unreadNotificationsCount={unreadNotificationsCount}
+            hasCriticalUnread={hasCriticalUnread}
+            onOpenNotifications={() => setShowNotifCenter(true)}
             onCreateRequest={handleCreatePassengerRequest}
             onUpdateOfferedFare={handleUpdatePassengerFare}
             onCancelRequest={handleCancelPassengerRequest}
@@ -6283,7 +6348,7 @@ export default function App() {
             onRegisterDriver={(payload) => handleRegisterDriver(payload, false)}
             supabasePermissionDenied={supabasePermissionDenied}
             onRetrySupabaseSync={() => {
-              void hydrateFromSupabase();
+              void hydrateFromSupabase(true);
               showToast('جاري إعادة مزامنة الجداول مع Supabase...');
             }}
             supportThreads={supportThreads}
