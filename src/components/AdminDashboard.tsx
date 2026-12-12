@@ -17,9 +17,13 @@ import {
   ImagePlus,
   KeyRound,
   Lock,
+  LogOut,
+  Menu,
   Package,
   Percent,
+  Phone,
   Plus,
+  Power,
   RefreshCw,
   RotateCcw,
   Search,
@@ -83,6 +87,7 @@ import {
   StaffPermission,
   StaffProfile,
   StaffRecord,
+  StaffRole,
   SubscriptionCadence,
   SupportMessage,
   SupportThread,
@@ -158,6 +163,7 @@ interface AdminDashboardProps {
     phone: string;
     password: string;
     permission: StaffPermission;
+    role?: StaffRole;
   }) => Promise<{ ok: boolean; error?: string }>;
   onPromoteUserToAdmin?: (
     accountId: string,
@@ -173,12 +179,9 @@ interface AdminDashboardProps {
     newPassword: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   staffList?: StaffRecord[];
-  onCreateStaffRecord?: (payload: {
-    staffCode: string;
-    name: string;
-    permission: StaffPermission;
-  }) => Promise<{ ok: boolean; error?: string }>;
+  onToggleStaffActive?: (staffId: string) => Promise<{ ok: boolean; error?: string }>;
   onDeleteStaffRecord?: (staffId: string) => Promise<{ ok: boolean; error?: string }>;
+  onSignOut?: () => void;
 }
 
 const PERMISSION_LABELS: Record<StaffPermission, string> = {
@@ -238,22 +241,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onRemoveAdminStaff,
   onChangeAdminPassword,
   staffList = [],
-  onCreateStaffRecord,
+  onToggleStaffActive,
   onDeleteStaffRecord,
+  onSignOut,
 }) => {
   const [draftSettings, setDraftSettings] = useState<PlatformSettings>(settings);
   const [settingsSavedMsg, setSettingsSavedMsg] = useState(false);
   const [copiedSql, setCopiedSql] = useState(false);
+  const [showAdminMenu, setShowAdminMenu] = useState(false);
 
   // Brand Logo & Google Sheets customization state
   const [logoUrlInput, setLogoUrlInput] = useState(settings.brandLogoUrl || '');
   const [logoStatusMsg, setLogoStatusMsg] = useState<string | null>(null);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
-  const [newStaffCodeInput, setNewStaffCodeInput] = useState('');
-  const [newStaffNameInput, setNewStaffNameInput] = useState('');
-  const [newStaffPermInput, setNewStaffPermInput] = useState<StaffPermission>('review_drivers');
   const [staffCodeMsg, setStaffCodeMsg] = useState<string | null>(null);
-  const [isSavingStaffCode, setIsSavingStaffCode] = useState(false);
   const [gsheetInput, setGsheetInput] = useState(settings.gsheetWebhookUrl || '');
   const [gsheetStatusMsg, setGsheetStatusMsg] = useState<string | null>(null);
   const [testingGsheet, setTestingGsheet] = useState(false);
@@ -278,12 +279,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     approvalRequest?: RegistrationApprovalRequest;
   } | null>(null);
 
-  // Owner-only Add Admin Staff & Promote to Admin modals
+  // Full Admin Add Staff & Promote to Admin modals
   const [showAddStaffModal, setShowAddStaffModal] = useState(false);
   const [staffFullName, setStaffFullName] = useState('');
   const [staffPhone, setStaffPhone] = useState('');
   const [staffPassword, setStaffPassword] = useState('');
   const [staffConfirmPassword, setStaffConfirmPassword] = useState('');
+  const [staffRoleChoice, setStaffRoleChoice] = useState<StaffRole>('operator');
   const [staffPermission, setStaffPermission] = useState<StaffPermission>('review_drivers');
   const [staffBusy, setStaffBusy] = useState(false);
   const [staffError, setStaffError] = useState<string | null>(null);
@@ -308,14 +310,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [copiedRlsSql, setCopiedRlsSql] = useState(false);
 
   const isOwner = Boolean(staffProfile?.isOwner);
-  const activePermission: StaffPermission = isOwner
+  const isFullAdmin = Boolean(
+    isOwner ||
+      staffProfile?.staffRole === 'admin' ||
+      (!staffProfile?.staffRole && (staffProfile?.permission || 'full_admin') === 'full_admin')
+  );
+  const activePermission: StaffPermission = isFullAdmin
     ? 'full_admin'
-    : staffProfile?.permission || 'full_admin';
-  const canEditSettings = activePermission === 'full_admin';
+    : staffProfile?.permission === 'orders_and_wallets'
+    ? 'orders_and_wallets'
+    : 'review_drivers';
+  const canEditSettings = isFullAdmin;
+  const canManageStaff = isFullAdmin;
   const canManageWallets =
-    activePermission === 'full_admin' || activePermission === 'orders_and_wallets';
+    isFullAdmin || activePermission === 'orders_and_wallets';
   const canReviewDrivers =
-    activePermission === 'full_admin' || activePermission === 'review_drivers';
+    isFullAdmin || activePermission === 'review_drivers';
   const effectiveGsheetUrl = resolveGoogleSheetsWebhookUrl(settings.gsheetWebhookUrl);
 
   useEffect(() => {
@@ -443,6 +453,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         1,
         Math.round(Number(draftSettings.complaintSuspendCountThreshold ?? 3) || 3)
       ),
+      vodafoneCashNumber:
+        (draftSettings.vodafoneCashNumber || '').trim() || '01022628521',
+      instapayNumber:
+        (draftSettings.instapayNumber || '').trim() ||
+        (draftSettings.vodafoneCashNumber || '').trim() ||
+        '01022628521',
     };
     setDraftSettings(sanitized);
     onSaveSettings(sanitized);
@@ -585,32 +601,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     <div className="max-w-7xl mx-auto px-4 sm:px-6 py-6 space-y-6">
       {/* Executive Header */}
       <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-        <div>
-          <div className="flex items-center gap-2 flex-wrap">
-            <h1 className="text-xl sm:text-2xl font-black text-slate-950">
-              لوحة إدارة <span dir="ltr">Twsilh</span> — إدارة أحمد عبدالحميد
-            </h1>
-            {staffProfile && (
-              <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 text-lime-400 text-[11px] font-bold">
-                <BadgeCheck className="w-3.5 h-3.5" />
-                <span>
-                  {staffProfile.name} · {PERMISSION_LABELS[activePermission]}
+        <div className="flex items-start gap-3">
+          <button
+            type="button"
+            onClick={() => setShowAdminMenu(true)}
+            aria-label="القائمة الجانبية"
+            title="القائمة الجانبية"
+            className="w-10 h-10 rounded-xl bg-[#0B0F19] hover:bg-slate-800 text-[#B5F329] flex items-center justify-center shrink-0 cursor-pointer transition-colors mt-0.5"
+          >
+            <Menu className="w-5 h-5" />
+          </button>
+          <div>
+            <div className="flex items-center gap-2 flex-wrap">
+              <h1 className="text-xl sm:text-2xl font-black text-slate-950">
+                لوحة إدارة <span dir="ltr">Twsilh</span> — إدارة أحمد عبدالحميد
+              </h1>
+              {staffProfile && (
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 text-lime-400 text-[11px] font-bold">
+                  <BadgeCheck className="w-3.5 h-3.5" />
+                  <span>
+                    {staffProfile.name} ·{' '}
+                    {isFullAdmin
+                      ? 'مدير نظام (Admin)'
+                      : `موظف تشغيل (Operator) · ${PERMISSION_LABELS[activePermission]}`}
+                  </span>
                 </span>
-              </span>
-            )}
+              )}
+            </div>
+            <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
+              {isFullAdmin
+                ? 'مراقبة الإيرادات، مراجعة رخص الكباتن، إدارة المحافظ، إعدادات العمولات وأرقام التحويل، وإدارة فريق العمل'
+                : 'لوحة تشغيل فريق Twsilh حسب الصلاحية الممنوحة من إدارة المنصة'}
+            </p>
           </div>
-          <p className="text-xs sm:text-sm text-slate-500 mt-0.5">
-            مراقبة الإيرادات، مراجعة رخص الكباتن، إدارة المحافظ، تخصيص اللوجو، والربط مع Google Sheets
-          </p>
         </div>
 
-        <div className="flex items-center gap-3 text-xs text-slate-600 bg-white border border-slate-200 px-3.5 py-2 rounded-xl shrink-0">
-          <span className="font-semibold">نموذج الربح النشط:</span>
-          <span className="font-extrabold text-slate-900">
-            {settings.revenueModel === 'percentage'
-              ? `نسبة مئوية (${settings.commissionRate}%)`
-              : `اشتراك ثابت (${settings.subscriptionCadence === 'daily' ? 'يومي' : 'شهري'})`}
-          </span>
+        <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          <div className="flex items-center gap-2 text-xs text-slate-600 bg-white border border-slate-200 px-3.5 py-2 rounded-xl">
+            <span className="font-semibold">نموذج الربح النشط:</span>
+            <span className="font-extrabold text-slate-900">
+              {settings.revenueModel === 'percentage'
+                ? `نسبة مئوية (${settings.commissionRate}%)`
+                : `اشتراك ثابت (${settings.subscriptionCadence === 'daily' ? 'يومي' : 'شهري'})`}
+            </span>
+          </div>
         </div>
       </div>
 
@@ -666,64 +700,66 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* 4 KPI Summary Cards */}
-      <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>إجمالي قيمة المشاوير والطرود</span>
-            <TrendingUp className="w-4 h-4 text-slate-400" />
+      {/* 4 KPI Summary Cards (Admin or Wallet/Orders Operator) */}
+      {(isFullAdmin || canManageWallets) && (
+        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+              <span>إجمالي قيمة المشاوير والطرود</span>
+              <TrendingUp className="w-4 h-4 text-slate-400" />
+            </div>
+            <div className="text-2xl font-extrabold text-slate-900 font-mono-num">
+              {kpis.grossBookingValue.toLocaleString('en-US')}{' '}
+              <span className="text-sm font-bold text-slate-500">ج.م</span>
+            </div>
+            <div className="text-[11px] text-slate-500 font-mono-num">
+              مشاوير {kpis.rideGmv} · طرود {kpis.deliveryGmv} · COD {kpis.totalCodSettled} ج.م
+            </div>
           </div>
-          <div className="text-2xl font-extrabold text-slate-900 font-mono-num">
-            {kpis.grossBookingValue.toLocaleString('en-US')}{' '}
-            <span className="text-sm font-bold text-slate-500">ج.م</span>
-          </div>
-          <div className="text-[11px] text-slate-500 font-mono-num">
-            مشاوير {kpis.rideGmv} · طرود {kpis.deliveryGmv} · COD {kpis.totalCodSettled} ج.م
-          </div>
-        </div>
 
-        <div className="bg-[#0B0F19] text-white rounded-2xl border border-slate-800 p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
-            <span>صافي أرباح التطبيق (العمولات)</span>
-            <Coins className="w-4 h-4 text-lime-400" />
+          <div className="bg-[#0B0F19] text-white rounded-2xl border border-slate-800 p-4 space-y-2">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-300">
+              <span>صافي أرباح التطبيق (العمولات)</span>
+              <Coins className="w-4 h-4 text-lime-400" />
+            </div>
+            <div className="text-2xl font-extrabold text-lime-400 font-mono-num">
+              {kpis.netPlatformRevenue.toLocaleString('en-US')}{' '}
+              <span className="text-sm font-bold text-lime-200">ج.م</span>
+            </div>
+            <div className="text-[11px] text-slate-400">العمولات المحصلة + رسوم الاشتراكات</div>
           </div>
-          <div className="text-2xl font-extrabold text-lime-400 font-mono-num">
-            {kpis.netPlatformRevenue.toLocaleString('en-US')}{' '}
-            <span className="text-sm font-bold text-lime-200">ج.م</span>
-          </div>
-          <div className="text-[11px] text-slate-400">العمولات المحصلة + رسوم الاشتراكات</div>
-        </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>إجمالي أرصدة محافظ الكباتن</span>
-            <Wallet className="w-4 h-4 text-slate-400" />
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+              <span>إجمالي أرصدة محافظ الكباتن</span>
+              <Wallet className="w-4 h-4 text-slate-400" />
+            </div>
+            <div className="text-2xl font-extrabold text-slate-900 font-mono-num">
+              {kpis.totalWalletLiquidity.toLocaleString('en-US')}{' '}
+              <span className="text-sm font-bold text-slate-500">ج.م</span>
+            </div>
+            <div className="text-[11px] text-slate-500">
+              موزعة على {drivers.length} كباتن مسجلين
+            </div>
           </div>
-          <div className="text-2xl font-extrabold text-slate-900 font-mono-num">
-            {kpis.totalWalletLiquidity.toLocaleString('en-US')}{' '}
-            <span className="text-sm font-bold text-slate-500">ج.م</span>
-          </div>
-          <div className="text-[11px] text-slate-500">
-            موزعة على {drivers.length} كباتن مسجلين
-          </div>
-        </div>
 
-        <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
-          <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
-            <span>الطلبات المكتملة والنشطة</span>
-            <Users className="w-4 h-4 text-slate-400" />
+          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2">
+            <div className="flex items-center justify-between text-xs font-semibold text-slate-500">
+              <span>الطلبات المكتملة والنشطة</span>
+              <Users className="w-4 h-4 text-slate-400" />
+            </div>
+            <div className="text-2xl font-extrabold text-slate-900 font-mono-num">
+              {kpis.completedCount}{' '}
+              <span className="text-sm font-bold text-emerald-600">
+                {activeTripsCount > 0 ? `+ ${activeTripsCount} نشطة` : 'مكتملة'}
+              </span>
+            </div>
+            <div className="text-[11px] text-slate-500 font-mono-num">
+              منها {kpis.deliveryCount} طرود وتوصيلات أمانات
+            </div>
           </div>
-          <div className="text-2xl font-extrabold text-slate-900 font-mono-num">
-            {kpis.completedCount}{' '}
-            <span className="text-sm font-bold text-emerald-600">
-              {activeTripsCount > 0 ? `+ ${activeTripsCount} نشطة` : 'مكتملة'}
-            </span>
-          </div>
-          <div className="text-[11px] text-slate-500 font-mono-num">
-            منها {kpis.deliveryCount} طرود وتوصيلات أمانات
-          </div>
-        </div>
-      </section>
+        </section>
+      )}
 
       {/* Admin Support Inbox Console (Rider <-> Admin & Captain <-> Admin) */}
       {onSendAdminSupportReply && (
@@ -885,27 +921,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               >
                 مرفوض ({registrationRequests.filter((r) => r.status === 'rejected').length})
               </button>
-              <button
-                type="button"
-                onClick={() => setRegTab('accounts')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
-                  regTab === 'accounts' ? 'bg-slate-950 text-lime-400' : 'text-slate-600'
-                }`}
-              >
-                المستخدمين والإدارة ({accounts.length})
-              </button>
-              <button
-                type="button"
-                onClick={() => setRegTab('audit')}
-                className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
-                  regTab === 'audit' ? 'bg-slate-900 text-white' : 'text-slate-600'
-                }`}
-              >
-                سجل التدقيق ({registrationAuditLog.length})
-              </button>
+              {canManageStaff && (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => setRegTab('accounts')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
+                      regTab === 'accounts' ? 'bg-slate-950 text-lime-400' : 'text-slate-600'
+                    }`}
+                  >
+                    المستخدمين والإدارة ({accounts.length})
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRegTab('audit')}
+                    className={`px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
+                      regTab === 'audit' ? 'bg-slate-900 text-white' : 'text-slate-600'
+                    }`}
+                  >
+                    سجل التدقيق ({registrationAuditLog.length})
+                  </button>
+                </>
+              )}
             </div>
 
-            {isOwner && onCreateAdminStaff && (
+            {canManageStaff && onCreateAdminStaff && (
               <button
                 type="button"
                 onClick={() => {
@@ -914,6 +954,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setStaffPhone('');
                   setStaffPassword('');
                   setStaffConfirmPassword('');
+                  setStaffRoleChoice('operator');
                   setStaffPermission('review_drivers');
                   setStaffError(null);
                   setShowAddStaffModal(true);
@@ -921,37 +962,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer whitespace-nowrap"
               >
                 <UserPlus className="w-4 h-4" />
-                <span>إضافة موظف إدارة جديد</span>
+                <span>إضافة موظف / مدير جديد</span>
               </button>
             )}
 
-            <button
-              type="button"
-              onClick={onSimulateSecurityAttempt}
-              className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-bold cursor-pointer whitespace-nowrap"
-            >
-              محاكاة محاولة إدارية متكررة (P0)
-            </button>
+            {canManageStaff && (
+              <button
+                type="button"
+                onClick={onSimulateSecurityAttempt}
+                className="px-3 py-2 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-800 text-xs font-bold cursor-pointer whitespace-nowrap"
+              >
+                محاكاة محاولة إدارية متكررة (P0)
+              </button>
+            )}
           </div>
         </div>
 
-        {regTab === 'accounts' ? (
+        {regTab === 'accounts' && canManageStaff ? (
           <div className="divide-y divide-slate-200">
-            {/* Admin & Owner Team Roster */}
+            {/* Admin & Operator Team Roster */}
             <div className="p-4 sm:px-5 bg-slate-50/70 space-y-3">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                 <div>
                   <h3 className="text-sm font-black text-slate-950 flex items-center gap-1.5">
                     <ShieldCheck className="w-4 h-4 text-emerald-700" />
-                    <span>إدارة فريق العمل والمشرفين (Admin Team)</span>
+                    <span>إدارة فريق العمل والمشرفين (Admin &amp; Operator Team)</span>
                   </h3>
                   <p className="text-[11px] text-slate-500">
-                    {isOwner
-                      ? 'بصفتك مالك المنصة، يمكنك إضافة مشرفين جدد، ترقية المستخدمين، تعديل الصلاحيات، أو سحب صلاحية الإدارة.'
-                      : 'تُدار صلاحيات فريق العمل وإضافة المشرفين حصرياً من حساب المالك الرئيسي.'}
+                    إنشاء حسابات الموظفين والمديرين يتم من داخل لوحة الإدارة فقط (برقم الموبايل وكلمة المرور).
                   </p>
                 </div>
-                {isOwner && onCreateAdminStaff && (
+                {canManageStaff && onCreateAdminStaff && (
                   <button
                     type="button"
                     onClick={() => {
@@ -959,6 +1000,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       setStaffPhone('');
                       setStaffPassword('');
                       setStaffConfirmPassword('');
+                      setStaffRoleChoice('operator');
                       setStaffPermission('review_drivers');
                       setStaffError(null);
                       setShowAddStaffModal(true);
@@ -966,7 +1008,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] text-xs font-black cursor-pointer shrink-0"
                   >
                     <UserPlus className="w-3.5 h-3.5" />
-                    <span>إضافة موظف إدارة جديد</span>
+                    <span>إضافة موظف / مدير جديد</span>
                   </button>
                 )}
               </div>
@@ -1017,7 +1059,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           </div>
                         </div>
 
-                        {!isOwnerAcc && isOwner && (
+                        {!isOwnerAcc && canManageStaff && (
                           <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
                             {onUpdateAdminPermission && (
                               <select
@@ -1030,9 +1072,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 }
                                 className="h-8 px-2 rounded-lg border border-slate-200 bg-slate-50 text-[11px] font-bold text-slate-800"
                               >
-                                <option value="review_drivers">مراجعة الكباتن</option>
-                                <option value="orders_and_wallets">الطلبات والمحافظ</option>
-                                <option value="full_admin">إدارة شاملة</option>
+                                <option value="review_drivers">مراجعة الكباتن (Operator)</option>
+                                <option value="orders_and_wallets">الطلبات والمحافظ (Operator)</option>
+                                <option value="full_admin">مدير شامل (Admin)</option>
                               </select>
                             )}
                             {onRemoveAdminStaff && (
@@ -1053,125 +1095,95 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   })}
               </div>
 
-              {/* Supabase `staff` Table Codes Manager */}
-              {onCreateStaffRecord && (
-                <div className="pt-3 mt-3 border-t border-slate-200 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <h4 className="text-xs font-black text-slate-950 flex items-center gap-1.5">
-                        <KeyRound className="w-3.5 h-3.5 text-[#4D7805]" />
-                        <span>أكواد دخول الموظفين السريعة (جدول staff في Supabase)</span>
-                      </h4>
-                      <p className="text-[11px] text-slate-500">
-                        تُستخدم هذه الأكواد مع الاسم للدخول المباشر عبر تبويب &quot;موظف&quot; في شاشة الدخول.
-                      </p>
-                    </div>
+              {/* Unified Supabase `staff` Table Accounts List */}
+              {staffList.length > 0 && (
+                <div className="pt-3 mt-3 border-t border-slate-200 space-y-2.5">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h4 className="text-xs font-black text-slate-950 flex items-center gap-1.5">
+                      <KeyRound className="w-3.5 h-3.5 text-[#4D7805]" />
+                      <span>حسابات الموظفين والمديرين المسجلة في جدول Supabase (staff)</span>
+                    </h4>
+                    {staffCodeMsg && (
+                      <span className="text-[11px] font-bold text-emerald-700">{staffCodeMsg}</span>
+                    )}
                   </div>
-
-                  {canEditSettings && (
-                    <form
-                      onSubmit={async (e) => {
-                        e.preventDefault();
-                        const cleanCode = newStaffCodeInput.trim();
-                        const cleanName = newStaffNameInput.trim();
-                        if (cleanCode.length < 2 || cleanName.length < 2) {
-                          setStaffCodeMsg('يرجى كتابة كود الموظف واسم الموظف (حرفين على الأقل).');
-                          return;
-                        }
-                        setIsSavingStaffCode(true);
-                        setStaffCodeMsg(null);
-                        const res = await onCreateStaffRecord({
-                          staffCode: cleanCode,
-                          name: cleanName,
-                          permission: newStaffPermInput,
-                        });
-                        setIsSavingStaffCode(false);
-                        if (!res.ok) {
-                          setStaffCodeMsg(res.error || 'تعذر حفظ كود الموظف.');
-                          return;
-                        }
-                        setNewStaffCodeInput('');
-                        setNewStaffNameInput('');
-                        setStaffCodeMsg('تمت إضافة كود الموظف ومزامنته مع Supabase بنجاح.');
-                        setTimeout(() => setStaffCodeMsg(null), 3500);
-                      }}
-                      className="grid grid-cols-1 sm:grid-cols-12 gap-2"
-                    >
-                      <input
-                        type="text"
-                        value={newStaffCodeInput}
-                        onChange={(e) => setNewStaffCodeInput(e.target.value)}
-                        placeholder="كود الموظف (staff_code)"
-                        dir="ltr"
-                        className="sm:col-span-3 h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono-num font-bold text-right"
-                      />
-                      <input
-                        type="text"
-                        value={newStaffNameInput}
-                        onChange={(e) => setNewStaffNameInput(e.target.value)}
-                        placeholder="اسم الموظف الكامل"
-                        className="sm:col-span-4 h-10 px-3 rounded-xl border border-slate-200 bg-white text-xs font-bold"
-                      />
-                      <select
-                        value={newStaffPermInput}
-                        onChange={(e) => setNewStaffPermInput(e.target.value as StaffPermission)}
-                        className="sm:col-span-3 h-10 px-2.5 rounded-xl border border-slate-200 bg-white text-xs font-bold"
-                      >
-                        <option value="review_drivers">مراجعة الكباتن</option>
-                        <option value="orders_and_wallets">الطلبات والمحافظ</option>
-                        <option value="full_admin">إدارة شاملة</option>
-                      </select>
-                      <button
-                        type="submit"
-                        disabled={isSavingStaffCode}
-                        className="sm:col-span-2 h-10 px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
-                      >
-                        {isSavingStaffCode ? 'جاري الحفظ...' : 'إضافة كود'}
-                      </button>
-                    </form>
-                  )}
-
-                  {staffCodeMsg && (
-                    <p className="text-[11px] font-bold text-slate-800 bg-white border border-slate-200 rounded-lg px-3 py-1.5">
-                      {staffCodeMsg}
-                    </p>
-                  )}
-
-                  {staffList.length > 0 && (
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                      {staffList.map((st) => (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                    {staffList.map((st) => {
+                      const isAdminRole = st.role === 'admin' || st.permission === 'full_admin';
+                      return (
                         <div
                           key={st.id}
-                          className="p-2.5 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2 text-xs"
+                          className="p-3 rounded-xl bg-white border border-slate-200 flex items-center justify-between gap-2 text-xs"
                         >
-                          <div className="min-w-0">
+                          <div className="min-w-0 space-y-0.5">
                             <div className="font-black text-slate-900 flex items-center gap-1.5 flex-wrap">
                               <span
-                                dir="ltr"
-                                className="px-2 py-0.5 rounded bg-slate-900 text-[#A6E22E] font-mono-num text-[10px]"
+                                className={`px-2 py-0.5 rounded text-[10px] font-black ${
+                                  isAdminRole
+                                    ? 'bg-slate-950 text-[#B5F329]'
+                                    : 'bg-sky-100 text-sky-900'
+                                }`}
                               >
-                                {st.staffCode}
+                                {isAdminRole ? 'Admin' : 'Operator'}
                               </span>
                               <span className="truncate">{st.name}</span>
+                              <span
+                                className={`px-1.5 py-0.5 rounded text-[10px] font-bold ${
+                                  st.isActive
+                                    ? 'bg-emerald-100 text-emerald-800'
+                                    : 'bg-rose-100 text-rose-700'
+                                }`}
+                              >
+                                {st.isActive ? 'نشط' : 'موقوف'}
+                              </span>
                             </div>
-                            <div className="text-[10px] text-slate-500 mt-0.5">
-                              {PERMISSION_LABELS[st.permission]} · {st.isActive ? 'نشط' : 'موقوف'}
+                            <div className="text-[11px] text-slate-500 flex items-center gap-1.5 flex-wrap">
+                              <span dir="ltr" className="font-mono-num font-bold text-slate-700">
+                                {st.phone || st.staffCode}
+                              </span>
+                              <span>·</span>
+                              <span>{PERMISSION_LABELS[st.permission]}</span>
                             </div>
                           </div>
-                          {canEditSettings && onDeleteStaffRecord && (
-                            <button
-                              type="button"
-                              onClick={() => void onDeleteStaffRecord(st.id)}
-                              className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-bold cursor-pointer shrink-0"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                              <span>حذف</span>
-                            </button>
+
+                          {canManageStaff && (
+                            <div className="flex items-center gap-1.5 shrink-0">
+                              {onToggleStaffActive && (
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    const res = await onToggleStaffActive(st.id);
+                                    if (!res.ok && res.error) {
+                                      setStaffCodeMsg(res.error);
+                                      setTimeout(() => setStaffCodeMsg(null), 3500);
+                                    }
+                                  }}
+                                  className={`inline-flex items-center gap-1 px-2.5 h-8 rounded-lg border text-[11px] font-bold cursor-pointer ${
+                                    st.isActive
+                                      ? 'bg-amber-50 hover:bg-amber-100 border-amber-200 text-amber-800'
+                                      : 'bg-emerald-50 hover:bg-emerald-100 border-emerald-200 text-emerald-800'
+                                  }`}
+                                >
+                                  <Power className="w-3 h-3" />
+                                  <span>{st.isActive ? 'إيقاف' : 'تفعيل'}</span>
+                                </button>
+                              )}
+                              {onDeleteStaffRecord && (
+                                <button
+                                  type="button"
+                                  onClick={() => void onDeleteStaffRecord(st.id)}
+                                  className="inline-flex items-center gap-1 px-2.5 h-8 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-[11px] font-bold cursor-pointer"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                  <span>حذف</span>
+                                </button>
+                              )}
+                            </div>
                           )}
                         </div>
-                      ))}
-                    </div>
-                  )}
+                      );
+                    })}
+                  </div>
                 </div>
               )}
             </div>
@@ -1224,7 +1236,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
 
                         <div className="flex items-center gap-2 shrink-0 flex-wrap">
-                          {isOwner && onPromoteUserToAdmin && (
+                          {canManageStaff && onPromoteUserToAdmin && (
                             <button
                               type="button"
                               onClick={() => {
@@ -1234,7 +1246,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                               className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
                             >
                               <UserCheck className="w-3.5 h-3.5" />
-                              <span>ترقية إلى مشرف (Admin)</span>
+                              <span>ترقية إلى مشرف</span>
                             </button>
                           )}
                           {onToggleAccountStatus && (
@@ -1265,7 +1277,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             )}
           </div>
-        ) : regTab === 'audit' ? (
+        ) : regTab === 'audit' && canManageStaff ? (
           registrationAuditLog.length === 0 ? (
             <div className="p-6 text-center text-xs text-slate-500">
               لا توجد سجلات تدقيق تسجيل بعد — سيتم تسجيل كل عملية إرسال واعتماد ورفض وحظر أمني هنا.
@@ -1497,14 +1509,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       </section>
 
       {/* Revenue & Commission Settings + Drivers Wallet Table */}
-      <div className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <section className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
-          <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
-            <Settings className="w-5 h-5 text-slate-700" />
-            <h2 className="text-base font-extrabold text-slate-900">
-              إعدادات الإيرادات والعمولة
-            </h2>
-          </div>
+      <div id="admin-settings-section" className="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        {canEditSettings && (
+          <section className="lg:col-span-4 bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
+            <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
+              <Settings className="w-5 h-5 text-slate-700" />
+              <h2 className="text-base font-extrabold text-slate-900">
+                إعدادات الإيرادات والعمولة وأرقام التحويل
+              </h2>
+            </div>
 
           <form onSubmit={handleSaveSettingsSubmit} className="space-y-4">
             <div className="space-y-1.5">
@@ -1826,6 +1839,59 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </div>
 
+            <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 space-y-2.5">
+              <div className="text-xs font-extrabold text-slate-900 flex items-center gap-1.5">
+                <Phone className="w-3.5 h-3.5 text-slate-700" />
+                <span>أرقام التحويل وشحن محافظ الكباتن</span>
+              </div>
+              <div className="space-y-2">
+                <div>
+                  <label
+                    htmlFor="vodafone-cash-input"
+                    className="block text-[11px] font-bold text-slate-600 mb-1"
+                  >
+                    رقم فودافون كاش للتحويل
+                  </label>
+                  <input
+                    id="vodafone-cash-input"
+                    type="tel"
+                    dir="ltr"
+                    value={draftSettings.vodafoneCashNumber ?? '01022628521'}
+                    onChange={(e) =>
+                      setDraftSettings((s) => ({
+                        ...s,
+                        vodafoneCashNumber: e.target.value,
+                      }))
+                    }
+                    placeholder="01022628521"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white font-mono-num text-xs font-extrabold text-slate-900 text-right focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+                <div>
+                  <label
+                    htmlFor="instapay-number-input"
+                    className="block text-[11px] font-bold text-slate-600 mb-1"
+                  >
+                    رقم / حساب إنستاباي (InstaPay)
+                  </label>
+                  <input
+                    id="instapay-number-input"
+                    type="text"
+                    dir="ltr"
+                    value={draftSettings.instapayNumber ?? '01022628521'}
+                    onChange={(e) =>
+                      setDraftSettings((s) => ({
+                        ...s,
+                        instapayNumber: e.target.value,
+                      }))
+                    }
+                    placeholder="01022628521"
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white font-mono-num text-xs font-extrabold text-slate-900 text-right focus:outline-none focus:border-emerald-500"
+                  />
+                </div>
+              </div>
+            </div>
+
             <button
               type="submit"
               disabled={!canEditSettings}
@@ -1976,10 +2042,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </form>
             </div>
           )}
-        </section>
+          </section>
+        )}
 
         {/* Drivers & Wallet Management Table */}
-        <section className="lg:col-span-8 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+        <section
+          id="admin-ops-section"
+          className={`${
+            canEditSettings ? 'lg:col-span-8' : 'lg:col-span-12'
+          } bg-white rounded-2xl border border-slate-200 overflow-hidden`}
+        >
           <div className="p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
             <div>
               <h2 className="text-base font-extrabold text-slate-900">
@@ -2251,8 +2323,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </section>
       </div>
 
-      {/* Brand Logo Customization + Google Sheets Integration */}
-      <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
+      {/* Brand Logo Customization + Google Sheets Integration (Admin Only) */}
+      {canEditSettings && (
+        <section className="grid grid-cols-1 lg:grid-cols-2 gap-6">
         {/* Custom Brand Logo Card */}
         <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
@@ -2484,9 +2557,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           )}
         </div>
       </section>
+      )}
 
       {/* Rider Complaints & Captain Penalty Logs */}
-      <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+      {(canReviewDrivers || isFullAdmin) && (
+      <section id="admin-complaints-section" className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
         <div className="p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
             <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
@@ -2650,9 +2725,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         </div>
       </section>
+      )}
 
       {/* Financial Transactions & Trips Ledger */}
-      <section className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
+      {(canManageWallets || isFullAdmin) && (
+      <section id="admin-ledger-section" className="bg-white rounded-2xl border border-slate-200 overflow-hidden">
         <div className="p-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-4">
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl w-fit">
             <button
@@ -2827,6 +2904,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
       </section>
+      )}
 
       {/* Top-up Modal */}
       {topUpDriver && (
@@ -3396,7 +3474,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* Architecture Schema & Guard Self-Test Console */}
+      {/* Architecture Schema & Guard Self-Test Console (Admin Only) */}
+      {canEditSettings && (
       <section className="bg-[#0B0F19] text-white rounded-2xl border border-slate-800 overflow-hidden">
         <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5">
@@ -3578,6 +3657,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
         )}
       </section>
+      )}
 
       {/* Manual Captain Penalty Modal */}
       {manualPenaltyDriver && (
@@ -3696,14 +3776,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* Owner-Only Modal: Add New Admin Staff */}
-      {showAddStaffModal && isOwner && onCreateAdminStaff && (
+      {/* Full Admin Modal: Add New Staff / Admin Account */}
+      {showAddStaffModal && canManageStaff && onCreateAdminStaff && (
         <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
                 <UserPlus className="w-5 h-5 text-slate-900" />
-                <h3 className="text-base font-black text-slate-900">إضافة موظف إدارة جديد</h3>
+                <h3 className="text-base font-black text-slate-900">إضافة موظف / مدير جديد</h3>
               </div>
               <button
                 type="button"
@@ -3727,11 +3807,12 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   fullName: staffFullName,
                   phone: staffPhone,
                   password: staffPassword,
-                  permission: staffPermission,
+                  role: staffRoleChoice,
+                  permission: staffRoleChoice === 'admin' ? 'full_admin' : staffPermission,
                 });
                 setStaffBusy(false);
                 if (!res.ok) {
-                  setStaffError(res.error || 'تعذر إضافة موظف الإدارة.');
+                  setStaffError(res.error || 'تعذر إضافة الموظف.');
                   return;
                 }
                 setShowAddStaffModal(false);
@@ -3795,17 +3876,58 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div>
-                <label className="block font-bold text-slate-700 mb-1">الصلاحيات الإدارية</label>
-                <select
-                  value={staffPermission}
-                  onChange={(e) => setStaffPermission(e.target.value as StaffPermission)}
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 font-bold text-slate-900"
-                >
-                  <option value="review_drivers">{PERMISSION_LABELS.review_drivers}</option>
-                  <option value="orders_and_wallets">{PERMISSION_LABELS.orders_and_wallets}</option>
-                  <option value="full_admin">{PERMISSION_LABELS.full_admin}</option>
-                </select>
+                <label className="block font-bold text-slate-700 mb-1.5">الدور الوظيفي</label>
+                <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStaffRoleChoice('operator');
+                      if (staffPermission === 'full_admin') {
+                        setStaffPermission('review_drivers');
+                      }
+                    }}
+                    className={`py-2 px-2 rounded-lg text-xs font-extrabold cursor-pointer transition-colors ${
+                      staffRoleChoice === 'operator'
+                        ? 'bg-slate-950 text-[#B5F329]'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    موظف تشغيل (Operator)
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStaffRoleChoice('admin');
+                      setStaffPermission('full_admin');
+                    }}
+                    className={`py-2 px-2 rounded-lg text-xs font-extrabold cursor-pointer transition-colors ${
+                      staffRoleChoice === 'admin'
+                        ? 'bg-slate-950 text-[#B5F329]'
+                        : 'text-slate-600 hover:text-slate-900'
+                    }`}
+                  >
+                    مدير نظام (Admin)
+                  </button>
+                </div>
               </div>
+
+              {staffRoleChoice === 'operator' ? (
+                <div>
+                  <label className="block font-bold text-slate-700 mb-1">صلاحية التشغيل</label>
+                  <select
+                    value={staffPermission === 'full_admin' ? 'review_drivers' : staffPermission}
+                    onChange={(e) => setStaffPermission(e.target.value as StaffPermission)}
+                    className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 font-bold text-slate-900"
+                  >
+                    <option value="review_drivers">{PERMISSION_LABELS.review_drivers}</option>
+                    <option value="orders_and_wallets">{PERMISSION_LABELS.orders_and_wallets}</option>
+                  </select>
+                </div>
+              ) : (
+                <div className="p-2.5 rounded-xl bg-slate-900 text-[#B5F329] text-[11px] font-bold">
+                  يمنح دور المدير (Admin) صلاحية شاملة بما فيها تعديل العمولات، أرقام التحويل، وإدارة فريق العمل.
+                </div>
+              )}
 
               {staffError && (
                 <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 font-bold">
@@ -3819,7 +3941,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   disabled={staffBusy}
                   className="h-11 rounded-xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black cursor-pointer"
                 >
-                  {staffBusy ? 'جاري الإنشاء...' : 'إنشاء وتفعيل المشرف'}
+                  {staffBusy
+                    ? 'جاري الإنشاء...'
+                    : staffRoleChoice === 'admin'
+                    ? 'إنشاء وتفعيل المدير'
+                    : 'إنشاء وتفعيل الموظف'}
                 </button>
                 <button
                   type="button"
@@ -3834,8 +3960,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* Owner-Only Modal: Promote Existing Registered User to Admin */}
-      {promoteTarget && isOwner && onPromoteUserToAdmin && (
+      {/* Full Admin Modal: Promote Existing Registered User */}
+      {promoteTarget && canManageStaff && onPromoteUserToAdmin && (
         <div className="fixed inset-0 z-50 bg-slate-950/70 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
@@ -3897,6 +4023,117 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Admin RTL Slide-Over Sidebar Drawer */}
+      {showAdminMenu && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex"
+          onClick={() => setShowAdminMenu(false)}
+        >
+          <div
+            className="w-80 max-w-[85vw] bg-white h-full shadow-2xl flex flex-col justify-between border-l border-slate-200"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div>
+              <div className="bg-[#0B0F19] text-white p-5 space-y-3 border-b border-slate-800">
+                <div className="flex items-center justify-between">
+                  <BrandLogo logoUrl={settings.brandLogoUrl} size="sm" theme="dark" />
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminMenu(false)}
+                    aria-label="إغلاق القائمة"
+                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  <div className="text-sm font-black text-white">
+                    {staffProfile?.name || 'إدارة Twsilh'}
+                  </div>
+                  <div dir="ltr" className="text-[11px] font-mono-num text-slate-400 text-right">
+                    {staffProfile?.codeOrEmail || '—'}
+                  </div>
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#B5F329] text-[#0F172A] text-[10px] font-black">
+                    {isFullAdmin
+                      ? 'مدير نظام (Admin)'
+                      : `موظف تشغيل (Operator)`}
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-4 space-y-2">
+                <a
+                  href="#admin-ops-section"
+                  onClick={() => setShowAdminMenu(false)}
+                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A]"
+                >
+                  <span className="flex items-center gap-2">
+                    <Users className="w-4 h-4" />
+                    <span>الطلبات والكباتن والمحافظ</span>
+                  </span>
+                </a>
+
+                {(canReviewDrivers || isFullAdmin) && (
+                  <a
+                    href="#admin-complaints-section"
+                    onClick={() => setShowAdminMenu(false)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <ShieldAlert className="w-4 h-4" />
+                      <span>شكاوى وجزاءات الكباتن</span>
+                    </span>
+                  </a>
+                )}
+
+                {(canManageWallets || isFullAdmin) && (
+                  <a
+                    href="#admin-ledger-section"
+                    onClick={() => setShowAdminMenu(false)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Wallet className="w-4 h-4" />
+                      <span>السجل المالي والرحلات</span>
+                    </span>
+                  </a>
+                )}
+
+                {canEditSettings && (
+                  <a
+                    href="#admin-settings-section"
+                    onClick={() => setShowAdminMenu(false)}
+                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A]"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Settings className="w-4 h-4" />
+                      <span>إعدادات العمولات وأرقام التحويل</span>
+                    </span>
+                  </a>
+                )}
+              </div>
+            </div>
+
+            {onSignOut && (
+              <div className="p-4 border-t border-slate-100">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowAdminMenu(false);
+                    onSignOut();
+                  }}
+                  className="w-full h-11 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                >
+                  <LogOut className="w-4 h-4" />
+                  <span>تسجيل الخروج</span>
+                </button>
+              </div>
+            )}
+          </div>
+          <div className="flex-1" />
         </div>
       )}
     </div>

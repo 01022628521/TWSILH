@@ -2148,120 +2148,71 @@ export function isWithinKafrElSheikh(lat: number, lng: number): boolean {
   );
 }
 
-/**
- * Live Photon API + Local Kafr El Sheikh Dataset search (100% free, zero API keys).
- * Merges live OpenStreetMap/Photon hits inside Kafr El Sheikh with local villages/landmarks,
- * falling back seamlessly to the local dataset when offline.
- */
-export async function searchFreeLiveKfsPlaces(
-  query: string,
-  signal?: AbortSignal,
-  centerIdFilter?: string
-): Promise<KfsPlaceSuggestion[]> {
-  const localHits = searchLocalKfsPlaces(query, 8, centerIdFilter);
-  const trimmed = query.trim();
-  if (trimmed.length < 2) {
-    return localHits;
-  }
-
-  try {
-    const url = `https://photon.komoot.io/api/?q=${encodeURIComponent(
-      `${trimmed} كفر الشيخ`
-    )}&lat=31.1107&lon=30.9388&limit=6&bbox=${KFS_BOUNDS.lngMin},${KFS_BOUNDS.latMin},${KFS_BOUNDS.lngMax},${KFS_BOUNDS.latMax}`;
-    const res = await fetch(url, { signal });
-    if (!res.ok) return localHits;
-    const json = (await res.json()) as {
-      features?: Array<{
-        geometry?: { coordinates?: [number, number] };
-        properties?: {
-          osm_id?: number | string;
-          name?: string;
-          street?: string;
-          city?: string;
-          town?: string;
-          village?: string;
-          county?: string;
-          state?: string;
-        };
-      }>;
-    };
-
-    const photonHits: KfsPlaceSuggestion[] = [];
-    for (const f of json.features || []) {
-      const coords = f.geometry?.coordinates;
-      const props = f.properties;
-      if (!coords || coords.length < 2 || !props) continue;
-      const [lng, lat] = coords;
-      if (!isWithinKafrElSheikh(lat, lng)) continue;
-      const label = [props.name, props.street, props.village || props.town || props.city]
-        .filter((s, idx, arr) => s && !/unnamed/i.test(s) && arr.indexOf(s) === idx)
-        .slice(0, 2)
-        .join(' · ');
-      if (!label) continue;
-
-      const centerId = findNearestKfsCenterId(lat, lng);
-      if (
-        centerIdFilter &&
-        centerIdFilter !== 'all' &&
-        (centerId === 'sidi_ghazi' ? 'kfs_city' : centerId) !== centerIdFilter
-      ) {
-        continue;
-      }
-      const center = getCenterById(centerId);
-      photonHits.push({
-        id: `photon_${props.osm_id || `${lat.toFixed(4)}_${lng.toFixed(4)}`}`,
-        name: label,
-        subtitle: `${center.name} · خريطة حية`,
-        centerId,
-        centerName: center.name,
-        category: 'photon',
-        lat,
-        lng,
-        keywords: [label, center.name],
-        source: 'photon',
-      });
-    }
-
-    const seenNames = new Set(localHits.map((h) => normalizeArabicText(h.name)));
-    const merged = [...localHits];
-    for (const ph of photonHits) {
-      const n = normalizeArabicText(ph.name);
-      if (!seenNames.has(n)) {
-        seenNames.add(n);
-        merged.push(ph);
-      }
-    }
-    return merged.slice(0, 12);
-  } catch {
-    return localHits;
-  }
-}
-
 const PLUS_CODE_REGEX = /\b[23456789CFGHJMPQRVWX]{4,8}\+[23456789CFGHJMPQRVWX]{2,4}\b/gi;
 const COORD_TEXT_REGEX = /^\s*-?\d{1,3}\.\d+\s*[,،]\s*-?\d{1,3}\.\d+\s*$/;
+const POSTAL_CODE_REGEX = /\b\d{5}\b/g;
+const ADMIN_BOILERPLATE_REGEX =
+  /\b(محافظة\s+كفر\s+الشيخ|محافظه\s+كفر\s+الشيخ|كفر\s+الشيخ\s+الإدارية|جمهورية\s+مصر\s+العربية|مصر|egypt|kafr\s+el[\s-]*sheikh|governorate)\b/gi;
+const SECTOR_NOISE_REGEX =
+  /\b(قطاع\s+(?:رقم\s*)?[\u0621-\u064A0-9]+|القطاع\s+(?:الأول|الثاني|الثالث|الرابع|\d+)|قسم\s+(?:أول|ثان|اول|ثاني|\d+))\b/gi;
 
-function sanitizeGeoPart(raw?: string | null): string {
-  if (!raw) return '';
+function hasArabicLetters(raw?: string | null): boolean {
+  return Boolean(raw && /[\u0600-\u06FF]/.test(raw));
+}
+
+function stripLatinSegments(raw: string): string {
   return raw
-    .replace(PLUS_CODE_REGEX, '')
-    .replace(/\bunnamed\s*road\b/gi, '')
-    .replace(/طريق غير مسمى|شارع غير مسمى/g, '')
-    .replace(/^[\s،,\-·]+|[\s،,\-·]+$/g, '')
+    .replace(/\([^)]*[A-Za-z][^)]*\)/g, '')
+    .replace(/[A-Za-z][A-Za-z0-9\s.,'/-]*/g, ' ')
     .replace(/\s{2,}/g, ' ')
     .trim();
+}
+
+function abbreviateStreetPrefix(raw: string): string {
+  return raw
+    .replace(/(^|\s)شارع\.?\s+/g, '$1ش ')
+    .replace(/^ش\.\s*/g, 'ش ')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+}
+
+function sanitizeGeoPart(raw?: string | null, abbreviateStreet = false): string {
+  if (!raw) return '';
+  let cleaned = raw
+    .replace(PLUS_CODE_REGEX, '')
+    .replace(POSTAL_CODE_REGEX, '')
+    .replace(SECTOR_NOISE_REGEX, '')
+    .replace(ADMIN_BOILERPLATE_REGEX, '')
+    .replace(/\bunnamed\s*road\b/gi, '')
+    .replace(/طريق غير مسمى|شارع غير مسمى/g, '');
+
+  cleaned = stripLatinSegments(cleaned)
+    .replace(/^[\s،,\-·./\\()]+|[\s،,\-·./\\()]+$/g, '')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+
+  if (abbreviateStreet) {
+    cleaned = abbreviateStreetPrefix(cleaned);
+  }
+  return cleaned;
 }
 
 function isCleanArabicGeoLabel(raw?: string | null): boolean {
   const cleaned = sanitizeGeoPart(raw);
   if (cleaned.length < 2) return false;
+  if (!hasArabicLetters(cleaned)) return false;
+  if (/[A-Za-z]/.test(cleaned)) return false;
   if (COORD_TEXT_REGEX.test(cleaned)) return false;
   if (/^\d+$/.test(cleaned)) return false;
-  if (/^unnamed$/i.test(cleaned)) return false;
+  if (/^(محافظة|دولة|مصر|كفر الشيخ الإدارية)$/i.test(cleaned)) return false;
   return true;
 }
 
 function formatCenterDisplayName(centerName: string): string {
-  return centerName.replace(' (العاصمة)', '').trim();
+  return centerName
+    .replace(' (العاصمة)', '')
+    .replace(/^مدينة\s+/, '')
+    .trim();
 }
 
 function formatMarkazLabel(centerName: string): string {
@@ -2278,10 +2229,171 @@ function isRandomSubHamlet(raw?: string | null): boolean {
   return /^(عزبة|عزبه|نجع|كوم\s+عزبة|منشية\s+عزبة)\b/i.test(cleaned);
 }
 
+function formatConciseSearchSubtitle(
+  placeName: string,
+  localityRaw?: string,
+  countyRaw?: string,
+  fallbackCenterName?: string
+): string {
+  const normPlace = normalizeArabicText(placeName);
+  const parts: string[] = [];
+  const pushPart = (val?: string | null) => {
+    const clean = sanitizeGeoPart(val);
+    if (!isCleanArabicGeoLabel(clean)) return;
+    if (/^(كفر الشيخ|محافظة كفر الشيخ|مصر)$/i.test(clean) && normPlace.includes('كفر الشيخ')) {
+      return;
+    }
+    const normClean = normalizeArabicText(clean);
+    if (normClean === normPlace) return;
+    if (parts.some((p) => normalizeArabicText(p) === normClean)) return;
+    parts.push(clean);
+  };
+
+  if (localityRaw && !isRandomSubHamlet(localityRaw)) {
+    pushPart(localityRaw);
+  }
+  if (countyRaw) {
+    const matchedCenter = detectMentionedKfsCenter(countyRaw);
+    pushPart(matchedCenter ? formatMarkazLabel(matchedCenter.name) : countyRaw);
+  }
+  if (parts.length === 0 && fallbackCenterName) {
+    pushPart(formatMarkazLabel(fallbackCenterName));
+  }
+
+  return parts.slice(0, 2).join(' · ') || 'كفر الشيخ';
+}
+
+/**
+ * Live OSM Nominatim Search restricted geographically to Kafr El Sheikh Governorate
+ * (accept-language=ar, countrycodes=eg, bounded=1, viewbox) merged with local villages/landmarks.
+ */
+export async function searchFreeLiveKfsPlaces(
+  query: string,
+  signal?: AbortSignal,
+  centerIdFilter?: string
+): Promise<KfsPlaceSuggestion[]> {
+  const localHits = searchLocalKfsPlaces(query, 8, centerIdFilter);
+  const trimmed = query.trim();
+  if (trimmed.length < 2) {
+    return localHits;
+  }
+
+  try {
+    // Nominatim viewbox: left(lngMin),top(latMax),right(lngMax),bottom(latMin)
+    const viewbox = `${KFS_BOUNDS.lngMin},${KFS_BOUNDS.latMax},${KFS_BOUNDS.lngMax},${KFS_BOUNDS.latMin}`;
+    const url = `https://nominatim.openstreetmap.org/search?format=jsonv2&accept-language=ar&addressdetails=1&countrycodes=eg&bounded=1&viewbox=${encodeURIComponent(
+      viewbox
+    )}&limit=8&q=${encodeURIComponent(trimmed)}`;
+
+    const res = await fetch(url, {
+      signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return localHits;
+
+    const json = (await res.json()) as Array<{
+      place_id?: number | string;
+      osm_id?: number | string;
+      lat?: string;
+      lon?: string;
+      name?: string;
+      display_name?: string;
+      address?: {
+        amenity?: string;
+        shop?: string;
+        building?: string;
+        road?: string;
+        pedestrian?: string;
+        residential?: string;
+        neighbourhood?: string;
+        suburb?: string;
+        quarter?: string;
+        village?: string;
+        town?: string;
+        city?: string;
+        county?: string;
+        state_district?: string;
+      };
+    }>;
+
+    const nominatimHits: KfsPlaceSuggestion[] = [];
+    for (const item of json || []) {
+      const lat = Number(item.lat);
+      const lng = Number(item.lon);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) continue;
+      if (!isWithinKafrElSheikh(lat, lng)) continue;
+
+      const addr = item.address || {};
+      const primaryCandidate =
+        item.name ||
+        addr.amenity ||
+        addr.shop ||
+        addr.building ||
+        addr.road ||
+        addr.neighbourhood ||
+        addr.pedestrian ||
+        addr.residential ||
+        addr.suburb ||
+        addr.village ||
+        addr.town ||
+        addr.city ||
+        item.display_name?.split(',')[0]?.split('،')[0];
+
+      const cleanTitle = sanitizeGeoPart(primaryCandidate, true);
+      if (!isCleanArabicGeoLabel(cleanTitle)) continue;
+
+      const centerId = findNearestKfsCenterId(lat, lng);
+      if (
+        centerIdFilter &&
+        centerIdFilter !== 'all' &&
+        (centerId === 'sidi_ghazi' ? 'kfs_city' : centerId) !== centerIdFilter
+      ) {
+        continue;
+      }
+
+      const center = getCenterById(centerId);
+      const localityCandidate = addr.village || addr.town || addr.city || addr.suburb;
+      const countyCandidate = addr.county || addr.state_district;
+      const subtitle = formatConciseSearchSubtitle(
+        cleanTitle,
+        localityCandidate,
+        countyCandidate,
+        center.name
+      );
+
+      nominatimHits.push({
+        id: `nom_search_${item.place_id || item.osm_id || `${lat.toFixed(4)}_${lng.toFixed(4)}`}`,
+        name: cleanTitle,
+        subtitle,
+        centerId,
+        centerName: center.name,
+        category: 'osm',
+        lat,
+        lng,
+        keywords: [cleanTitle, subtitle, center.name],
+        source: 'nominatim',
+      });
+    }
+
+    const seenNames = new Set(localHits.map((h) => normalizeArabicText(h.name)));
+    const merged = [...localHits];
+    for (const hit of nominatimHits) {
+      const n = normalizeArabicText(hit.name);
+      if (!seenNames.has(n)) {
+        seenNames.add(n);
+        merged.push(hit);
+      }
+    }
+    return merged.slice(0, 12);
+  } catch {
+    return localHits;
+  }
+}
+
 /**
  * Synchronous instant Kafr El Sheikh local place builder for immediate pin/input feedback
- * while live Nominatim/Photon reverse geocoding resolves exact street details.
- * Preserves the exact input (lat, lng) coordinates without overwriting them.
+ * while live Nominatim reverse geocoding resolves exact street details.
+ * Emits a concise Arabic-only locality name without administrative boilerplate.
  */
 export function buildImmediateLocalPlace(
   lat: number,
@@ -2294,27 +2406,18 @@ export function buildImmediateLocalPlace(
   const { place: nearestLocal, distanceKm } = findNearestLocalPlace(lat, lng);
 
   const centerShortName = formatCenterDisplayName(nearestCenter.name);
-  const markazLabel = formatMarkazLabel(nearestCenter.name);
-  const cleanLocalShort = nearestLocal.name.replace(/\s*\(.*?\)\s*/g, '').trim();
+  const cleanLocalShort = sanitizeGeoPart(
+    nearestLocal.name.replace(/\s*\(.*?\)\s*/g, '').replace(/^قرية\s+/, '').trim()
+  );
 
   let cleanName = '';
   let cleanSubtitle = '';
   if (withinKfs) {
-    const villageOrLandmark =
-      distanceKm <= 4.0 ? cleanLocalShort : centerShortName;
-    cleanName =
-      markazLabel && normalizeArabicText(villageOrLandmark) !== normalizeArabicText(markazLabel)
-        ? `${villageOrLandmark}، ${markazLabel}`
-        : villageOrLandmark;
-    cleanSubtitle = `${markazLabel || nearestCenter.name} · ${
-      mode === 'gps' ? 'موقعك الحالي (GPS)' : 'محدد على الخريطة'
-    }`;
+    cleanName = distanceKm <= 4.0 && cleanLocalShort ? cleanLocalShort : centerShortName;
+    cleanSubtitle = mode === 'gps' ? 'موقعك الحالي' : 'محدد على الخريطة';
   } else {
-    cleanName =
-      mode === 'gps'
-        ? `موقعك الحالي (${lat.toFixed(4)}, ${lng.toFixed(4)})`
-        : `موقع محدد (${lat.toFixed(4)}, ${lng.toFixed(4)})`;
-    cleanSubtitle = mode === 'gps' ? 'موقعك الحالي (GPS)' : 'محدد على الخريطة';
+    cleanName = mode === 'gps' ? 'موقعك الحالي' : 'موقع محدد على الخريطة';
+    cleanSubtitle = mode === 'gps' ? 'موقعك الحالي' : 'محدد على الخريطة';
   }
 
   return {
@@ -2326,18 +2429,18 @@ export function buildImmediateLocalPlace(
     category: mode === 'pin' ? 'pin' : nearestLocal.category,
     lat,
     lng,
-    keywords: [cleanLocalShort, centerShortName, markazLabel].filter(Boolean),
+    keywords: [cleanLocalShort, centerShortName].filter(Boolean),
     source: mode === 'pin' ? 'pin' : 'local',
   };
 }
 
 /**
- * Live OSM Nominatim + Photon Reverse Geocoding (accept-language=ar&zoom=18&addressdetails=1)
- * cross-checked with the Kafr El-Sheikh local centers/villages dataset.
- * Formats strictly:
- *   1) road / neighbourhood / suburb (if present & valid)
- *   2) main village / town / city (e.g. حامول العرب / الحامول / كفر الشيخ — never random عزبة or Plus Code)
- *   3) county / state_district (e.g. مركز الحامول)
+ * Live OSM Nominatim Reverse Geocoding (accept-language=ar&zoom=18&addressdetails=1)
+ * cross-checked with the Kafr El-Sheikh local dataset.
+ * Formats strictly in Arabic, max 2 parts separated by comma:
+ *   1) village / town / city / suburb (e.g. "حامول العرب" or "الحامول" or "كفر الشيخ")
+ *   2) road / neighbourhood (optional, with "شارع" -> "ش", e.g. "حامول العرب، ش علي بن أبي طالب")
+ * Never includes governorate, country, postal codes, Plus Codes, sector numbers, or English names.
  */
 export async function reverseGeocodeKfs(
   lat: number,
@@ -2350,83 +2453,57 @@ export async function reverseGeocodeKfs(
   const { place: nearestLocal, distanceKm } = findNearestLocalPlace(lat, lng);
 
   const centerShortName = formatCenterDisplayName(nearestCenter.name);
-  const cleanLocalShort = nearestLocal.name.replace(/\s*\(.*?\)\s*/g, '').trim();
-  const modeSubtitle = mode === 'gps' ? 'موقعك الحالي (GPS)' : 'محدد على الخريطة';
+  const cleanLocalShort = sanitizeGeoPart(
+    nearestLocal.name.replace(/\s*\(.*?\)\s*/g, '').replace(/^قرية\s+/, '').trim()
+  );
+  const modeSubtitle = mode === 'gps' ? 'موقعك الحالي' : 'محدد على الخريطة';
 
   const localFallback = buildImmediateLocalPlace(lat, lng, mode);
 
-  const buildKfsCrossCheckedName = (
-    streetRaw?: string,
+  const buildConciseArabicName = (
     localityRaw?: string,
-    countyRaw?: string,
-    stateRaw?: string
+    streetRaw?: string
   ): string | null => {
-    const street = sanitizeGeoPart(streetRaw);
-    const locality = sanitizeGeoPart(localityRaw);
-    const county = sanitizeGeoPart(countyRaw);
-    const state = sanitizeGeoPart(stateRaw);
+    // 1. Primary Locality (village / town / city / suburb)
+    const rawLocalityClean = sanitizeGeoPart(localityRaw)
+      .replace(/^قرية\s+/, '')
+      .replace(/^مدينة\s+/, '')
+      .trim();
+    const validLocality =
+      isCleanArabicGeoLabel(rawLocalityClean) &&
+      !isRandomSubHamlet(rawLocalityClean) &&
+      !/^(محافظة كفر الشيخ|مصر)$/i.test(rawLocalityClean)
+        ? rawLocalityClean
+        : withinKfs
+        ? distanceKm <= 4.0 && cleanLocalShort
+          ? cleanLocalShort
+          : centerShortName
+        : '';
 
-    const parts: string[] = [];
-    const pushUnique = (val: string) => {
-      if (!isCleanArabicGeoLabel(val)) return;
-      const normVal = normalizeArabicText(val);
-      if (
-        !parts.some((existing) => {
-          const normExisting = normalizeArabicText(existing);
-          return normExisting === normVal;
-        })
-      ) {
-        parts.push(val);
-      }
-    };
+    // 2. Road / Neighbourhood (optional, abbreviated "شارع" -> "ش")
+    const firstStreetSegment = streetRaw?.split(',')[0]?.split('،')[0];
+    const cleanStreet = sanitizeGeoPart(firstStreetSegment, true);
+    const validStreet =
+      isCleanArabicGeoLabel(cleanStreet) &&
+      !isRandomSubHamlet(cleanStreet) &&
+      !/^(محافظة كفر الشيخ|كفر الشيخ الإدارية|مصر)$/i.test(cleanStreet) &&
+      (!validLocality || normalizeArabicText(cleanStreet) !== normalizeArabicText(validLocality))
+        ? cleanStreet
+        : '';
 
-    if (withinKfs) {
-      // 1. Road / Neighbourhood / Suburb (ignore generic governorate/country or random عزبة)
-      if (
-        street &&
-        !/^(كفر الشيخ|محافظة كفر الشيخ|مصر|egypt)$/i.test(street) &&
-        !isRandomSubHamlet(street)
-      ) {
-        pushUnique(street);
-      }
-
-      // 2. Main Village / Town / City (prefer main settlement over random عزبة)
-      const hasCleanMainLocality =
-        locality &&
-        !/^(محافظة كفر الشيخ|مصر|egypt)$/i.test(locality) &&
-        !isRandomSubHamlet(locality);
-
-      if (hasCleanMainLocality) {
-        pushUnique(locality);
-      } else if (distanceKm <= 4.0) {
-        pushUnique(cleanLocalShort);
-      } else {
-        pushUnique(centerShortName);
-      }
-
-      // 3. Center (county / state_district -> e.g. مركز الحامول)
-      const matchedCenter = county ? detectMentionedKfsCenter(county) : null;
-      const verifiedMarkaz = matchedCenter
-        ? formatMarkazLabel(matchedCenter.name)
-        : county && /مركز/i.test(county)
-        ? county
-        : formatMarkazLabel(nearestCenter.name);
-      if (verifiedMarkaz) {
-        pushUnique(verifiedMarkaz);
-      }
-
-      return parts.length >= 1 ? parts.join('، ') : null;
+    if (validLocality && validStreet) {
+      return `${validLocality}، ${validStreet}`;
     }
-
-    // Outside Kafr El Sheikh: return clean Arabic road / locality / county / governorate
-    if (street && !isRandomSubHamlet(street)) pushUnique(street);
-    if (locality && !isRandomSubHamlet(locality)) pushUnique(locality);
-    if (county) pushUnique(county);
-    if (state && !/^(مصر|egypt)$/i.test(state)) pushUnique(state);
-    return parts.length > 0 ? parts.join('، ') : null;
+    if (validLocality) {
+      return validLocality;
+    }
+    if (validStreet) {
+      return validStreet;
+    }
+    return null;
   };
 
-  // 1. Primary: OSM Nominatim reverse geocoding in Arabic (accept-language=ar&zoom=18&addressdetails=1)
+  // Primary: OSM Nominatim reverse geocoding strictly in Arabic
   try {
     const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
     const timer = controller ? setTimeout(() => controller.abort(), 4500) : null;
@@ -2454,108 +2531,53 @@ export async function reverseGeocodeKfs(
           town?: string;
           city_district?: string;
           city?: string;
-          county?: string;
-          state_district?: string;
-          state?: string;
         };
       };
       const addr = data.address || {};
+      const localityCandidate = [
+        addr.village,
+        addr.town,
+        addr.city,
+        addr.suburb,
+        addr.city_district,
+      ].find((candidate) => {
+        const clean = sanitizeGeoPart(candidate)
+          .replace(/^قرية\s+/, '')
+          .replace(/^مدينة\s+/, '')
+          .trim();
+        return (
+          isCleanArabicGeoLabel(clean) &&
+          !isRandomSubHamlet(clean) &&
+          !/^(محافظة كفر الشيخ|كفر الشيخ الإدارية|مصر)$/i.test(clean)
+        );
+      });
       const streetCandidate =
         addr.road ||
         addr.neighbourhood ||
-        addr.suburb ||
         addr.pedestrian ||
         addr.residential ||
         addr.quarter ||
         data.name;
-      // Prefer main village / town / city (never random hamlet/عزبة as primary settlement)
-      const localityCandidate =
-        addr.village ||
-        addr.town ||
-        addr.city ||
-        addr.city_district;
-      const countyCandidate = addr.county || addr.state_district;
 
-      const nomName = buildKfsCrossCheckedName(
-        streetCandidate,
-        localityCandidate,
-        countyCandidate,
-        addr.state
-      );
+      const nomName = buildConciseArabicName(localityCandidate, streetCandidate);
 
       if (nomName) {
-        const verifiedCenterLabel = formatMarkazLabel(nearestCenter.name);
         return {
           id: `${mode}_nom_${lat.toFixed(5)}_${lng.toFixed(5)}`,
           name: nomName,
-          subtitle: withinKfs ? `${verifiedCenterLabel} · ${modeSubtitle}` : modeSubtitle,
+          subtitle: modeSubtitle,
           centerId: nearestLocal.centerId || nearestCenterId,
           centerName: nearestLocal.centerName || nearestCenter.name,
           category: mode === 'pin' ? 'pin' : 'osm',
           lat,
           lng,
-          keywords: [nomName, cleanLocalShort, centerShortName],
+          keywords: [nomName, cleanLocalShort, centerShortName].filter(Boolean),
           source: mode === 'pin' ? 'pin' : 'nominatim',
         };
       }
     }
   } catch {
-    // Fall through to Photon reverse geocoding
-  }
-
-  // 2. Secondary: Photon reverse geocoding + Kafr El Sheikh local cross-check
-  try {
-    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-    const timer = controller ? setTimeout(() => controller.abort(), 3000) : null;
-    const url = `https://photon.komoot.io/reverse?lat=${encodeURIComponent(
-      lat
-    )}&lon=${encodeURIComponent(lng)}`;
-    const res = await fetch(url, { signal: controller?.signal });
-    if (timer) clearTimeout(timer);
-
-    if (res.ok) {
-      const json = (await res.json()) as {
-        features?: Array<{
-          properties?: {
-            name?: string;
-            street?: string;
-            district?: string;
-            locality?: string;
-            village?: string;
-            town?: string;
-            city?: string;
-            county?: string;
-            state?: string;
-          };
-        }>;
-      };
-      const props = json.features?.[0]?.properties;
-      if (props) {
-        const photonName = buildKfsCrossCheckedName(
-          props.street || props.district || props.name,
-          props.village || props.town || props.city || props.locality,
-          props.county,
-          props.state
-        );
-        if (photonName) {
-          const verifiedCenterLabel = formatMarkazLabel(nearestCenter.name);
-          return {
-            id: `${mode}_photon_${lat.toFixed(5)}_${lng.toFixed(5)}`,
-            name: photonName,
-            subtitle: withinKfs ? `${verifiedCenterLabel} · ${modeSubtitle}` : modeSubtitle,
-            centerId: nearestLocal.centerId || nearestCenterId,
-            centerName: nearestLocal.centerName || nearestCenter.name,
-            category: mode === 'pin' ? 'pin' : 'photon',
-            lat,
-            lng,
-            keywords: [photonName, cleanLocalShort, centerShortName],
-            source: mode === 'pin' ? 'pin' : 'photon',
-          };
-        }
-      }
-    }
-  } catch {
-    // Graceful local Kafr El Sheikh dataset fallback
+    // Fall through to clean Arabic KFS local dataset
   }
 
   return localFallback;

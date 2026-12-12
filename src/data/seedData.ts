@@ -16,11 +16,17 @@ export const INITIAL_SETTINGS: PlatformSettings = {
   subscriptionMonthlyFee: 2000,
   captainMatchRadiusKm: 10,
   brandLogoUrl: '',
-  gsheetWebhookUrl: (import.meta.env.VITE_GSHEET_WEBHOOK_URL ?? '').trim(),
+  gsheetWebhookUrl: (
+    (typeof import.meta !== 'undefined' && import.meta.env
+      ? import.meta.env.VITE_GSHEET_WEBHOOK_URL
+      : '') ?? ''
+  ).trim(),
   unjustifiedCancelPenaltyPoints: 10,
   complaintPenaltyPoints: 15,
   penaltySuspendThreshold: 50,
   complaintSuspendCountThreshold: 3,
+  vodafoneCashNumber: '01022628521',
+  instapayNumber: '01022628521',
 };
 
 export const INITIAL_DRIVERS: Driver[] = [

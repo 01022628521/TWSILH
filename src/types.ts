@@ -54,6 +54,8 @@ export type DriverDocStatus = 'pending_review' | 'verified' | 'rejected';
 
 export type StaffPermission = 'review_drivers' | 'orders_and_wallets' | 'full_admin';
 
+export type StaffRole = 'admin' | 'operator';
+
 export type TopUpMethod = 'فودافون كاش' | 'إنستاباي' | 'نقدي بالمقر' | 'تسوية إدارية';
 
 export type RegistrationRole = 'rider' | 'captain' | 'admin';
@@ -143,6 +145,9 @@ export interface RiderRecord {
   phone: string;
   centerName?: string;
   rating?: number;
+  passwordSalt?: string;
+  passwordHash?: string;
+  password?: string;
   createdAt: string;
   updatedAt?: string;
 }
@@ -150,8 +155,13 @@ export interface RiderRecord {
 export interface StaffRecord {
   id: string;
   staffCode: string;
+  phone?: string;
   name: string;
+  role: StaffRole;
   permission: StaffPermission;
+  password?: string;
+  passwordSalt?: string;
+  passwordHash?: string;
   isActive: boolean;
   createdAt: string;
 }
@@ -160,6 +170,7 @@ export interface StaffProfile {
   id: string;
   name: string;
   codeOrEmail: string;
+  staffRole?: StaffRole;
   permission: StaffPermission;
   createdAt: string;
   isOwner?: boolean;
@@ -234,6 +245,9 @@ export interface Driver {
   accountStatus?: CaptainReliabilityStatus;
   complaintsCount?: number;
   needsAdminReview?: boolean;
+  passwordSalt?: string;
+  passwordHash?: string;
+  password?: string;
 }
 
 export interface CaptainPenaltyLog {
@@ -458,6 +472,8 @@ export interface PlatformSettings {
   complaintPenaltyPoints?: number;
   penaltySuspendThreshold?: number;
   complaintSuspendCountThreshold?: number;
+  vodafoneCashNumber?: string;
+  instapayNumber?: string;
 }
 
 export interface TripReceipt {

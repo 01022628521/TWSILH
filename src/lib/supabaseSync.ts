@@ -31,6 +31,7 @@ import {
   ServiceType,
   StaffPermission,
   StaffRecord,
+  StaffRole,
   SubscriptionCadence,
   SupportMessage,
   SupportSenderRole,
@@ -44,7 +45,7 @@ import {
   VehicleType,
   WalletTransaction,
 } from '../types';
-import { normalizePhoneInput } from './authSecurity';
+import { normalizePhoneInput, verifyPasswordAgainstRecord } from './authSecurity';
 import { sanitizeAvatarUrl } from './avatarUpload';
 import { sanitizeBrandLogoUrl } from './gsheetsSync';
 import { sanitizeSupportAttachmentUrl } from './supportAttachment';
@@ -269,18 +270,62 @@ CREATE TABLE IF NOT EXISTS public.riders (
   phone text NOT NULL UNIQUE,
   center_name text,
   rating numeric DEFAULT 5.0,
+  password_salt text NOT NULL DEFAULT '',
+  password_hash text NOT NULL DEFAULT '',
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now()
 );
 
+ALTER TABLE public.riders
+  ADD COLUMN IF NOT EXISTS password_salt text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS password_hash text NOT NULL DEFAULT '';
+
 CREATE TABLE IF NOT EXISTS public.staff (
   id text PRIMARY KEY,
   staff_code text NOT NULL UNIQUE,
+  phone text UNIQUE,
   name text NOT NULL,
-  permission text NOT NULL DEFAULT 'full_admin',
+  role text NOT NULL DEFAULT 'operator' CHECK (role IN ('admin', 'operator')),
+  permission text NOT NULL DEFAULT 'review_drivers',
+  password text,
+  password_salt text NOT NULL DEFAULT '',
+  password_hash text NOT NULL DEFAULT '',
   is_active boolean NOT NULL DEFAULT true,
   created_at timestamptz NOT NULL DEFAULT now()
 );
+
+ALTER TABLE public.staff
+  ADD COLUMN IF NOT EXISTS phone text,
+  ADD COLUMN IF NOT EXISTS role text NOT NULL DEFAULT 'operator',
+  ADD COLUMN IF NOT EXISTS password text,
+  ADD COLUMN IF NOT EXISTS password_salt text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS password_hash text NOT NULL DEFAULT '';
+
+CREATE UNIQUE INDEX IF NOT EXISTS idx_staff_phone_unique ON public.staff (phone) WHERE phone IS NOT NULL;
+
+INSERT INTO public.staff (
+  id, staff_code, phone, name, role, permission, password, password_salt, password_hash, is_active
+) VALUES (
+  'OWNER-AHMED',
+  'ADMIN-OWNER',
+  '01022628521',
+  'أحمد عبدالحميد',
+  'admin',
+  'full_admin',
+  'pbkdf2$793fadc52f6fef526c0b771afd4293f4$2426ddc1e730e29eebef3f4b5bad3653c137168e437237c7834e69b0b880c9aa',
+  '793fadc52f6fef526c0b771afd4293f4',
+  '2426ddc1e730e29eebef3f4b5bad3653c137168e437237c7834e69b0b880c9aa',
+  true
+)
+ON CONFLICT (id) DO UPDATE SET
+  phone = EXCLUDED.phone,
+  name = EXCLUDED.name,
+  role = 'admin',
+  permission = 'full_admin',
+  password = EXCLUDED.password,
+  password_salt = EXCLUDED.password_salt,
+  password_hash = EXCLUDED.password_hash,
+  is_active = true;
 
 GRANT USAGE ON SCHEMA public TO anon, authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE
@@ -328,7 +373,9 @@ ALTER TABLE public.drivers
   ADD COLUMN IF NOT EXISTS reliability_score integer NOT NULL DEFAULT 100,
   ADD COLUMN IF NOT EXISTS account_status text NOT NULL DEFAULT 'active',
   ADD COLUMN IF NOT EXISTS complaints_count integer NOT NULL DEFAULT 0,
-  ADD COLUMN IF NOT EXISTS needs_admin_review boolean NOT NULL DEFAULT false;
+  ADD COLUMN IF NOT EXISTS needs_admin_review boolean NOT NULL DEFAULT false,
+  ADD COLUMN IF NOT EXISTS password_salt text NOT NULL DEFAULT '',
+  ADD COLUMN IF NOT EXISTS password_hash text NOT NULL DEFAULT '';
 
 ALTER TABLE public.drivers
   ALTER COLUMN wallet_balance SET DEFAULT 20;
@@ -361,7 +408,9 @@ ALTER TABLE public.platform_settings
   ADD COLUMN IF NOT EXISTS unjustified_cancel_penalty_points integer DEFAULT 10,
   ADD COLUMN IF NOT EXISTS complaint_penalty_points integer DEFAULT 15,
   ADD COLUMN IF NOT EXISTS penalty_suspend_threshold integer DEFAULT 50,
-  ADD COLUMN IF NOT EXISTS complaint_suspend_count_threshold integer DEFAULT 3;
+  ADD COLUMN IF NOT EXISTS complaint_suspend_count_threshold integer DEFAULT 3,
+  ADD COLUMN IF NOT EXISTS vodafone_cash_number text DEFAULT '01022628521',
+  ADD COLUMN IF NOT EXISTS instapay_number text DEFAULT '01022628521';
 
 ALTER TABLE public.platform_settings
   ALTER COLUMN commission_rate SET DEFAULT 10,
@@ -565,6 +614,9 @@ export function mapRowToDriver(row: RowRecord): Driver {
         ? pickNum(row, ['complaints_count', 'complaintsCount'], 0)
         : 0,
     needsAdminReview: pickBool(row, ['needs_admin_review', 'needsAdminReview'], false),
+    passwordSalt: pickStr(row, ['password_salt', 'passwordSalt'], '') || undefined,
+    passwordHash: pickStr(row, ['password_hash', 'passwordHash'], '') || undefined,
+    password: pickStr(row, ['password'], '') || undefined,
   };
 }
 
@@ -601,6 +653,9 @@ export function mapDriverToRow(driver: Driver, camelCase = false, includeExtende
       accountStatus: _as,
       complaintsCount: _cc,
       needsAdminReview: _nar,
+      passwordSalt: _ps,
+      passwordHash: _ph,
+      password: _pw,
       ...base
     } = driver;
     return base;
@@ -637,6 +692,8 @@ export function mapDriverToRow(driver: Driver, camelCase = false, includeExtende
     account_status: driver.accountStatus ?? 'active',
     complaints_count: driver.complaintsCount ?? 0,
     needs_admin_review: driver.needsAdminReview ?? false,
+    ...(driver.passwordSalt ? { password_salt: driver.passwordSalt } : {}),
+    ...(driver.passwordHash ? { password_hash: driver.passwordHash } : {}),
   };
 }
 
@@ -1127,6 +1184,16 @@ export function mapRowToSettings(row: RowRecord): PlatformSettings {
       ['complaint_suspend_count_threshold', 'complaintSuspendCountThreshold'],
       INITIAL_SETTINGS.complaintSuspendCountThreshold ?? 3
     ),
+    vodafoneCashNumber: pickStr(
+      row,
+      ['vodafone_cash_number', 'vodafoneCashNumber'],
+      INITIAL_SETTINGS.vodafoneCashNumber || '01022628521'
+    ),
+    instapayNumber: pickStr(
+      row,
+      ['instapay_number', 'instapayNumber'],
+      INITIAL_SETTINGS.instapayNumber || '01022628521'
+    ),
   };
 }
 
@@ -1145,6 +1212,8 @@ export function mapSettingsToRow(
       penaltySuspendThreshold: _p,
       complaintSuspendCountThreshold: _cs,
       brandLogoUrl: _bl,
+      vodafoneCashNumber: _vc,
+      instapayNumber: _ip,
       ...base
     } = settings;
     return { id, ...base };
@@ -1167,6 +1236,8 @@ export function mapSettingsToRow(
     complaint_penalty_points: settings.complaintPenaltyPoints ?? 15,
     penalty_suspend_threshold: settings.penaltySuspendThreshold ?? 50,
     complaint_suspend_count_threshold: settings.complaintSuspendCountThreshold ?? 3,
+    vodafone_cash_number: settings.vodafoneCashNumber || '01022628521',
+    instapay_number: settings.instapayNumber || '01022628521',
   };
 }
 
@@ -1498,13 +1569,16 @@ export function mapRowToRider(row: RowRecord): RiderRecord {
     phone: normalizePhoneInput(pickStr(row, ['phone'], '')),
     centerName: pickStr(row, ['center_name', 'centerName'], '') || undefined,
     rating: row.rating != null ? pickNum(row, ['rating'], 5.0) : 5.0,
+    passwordSalt: pickStr(row, ['password_salt', 'passwordSalt'], '') || undefined,
+    passwordHash: pickStr(row, ['password_hash', 'passwordHash'], '') || undefined,
+    password: pickStr(row, ['password'], '') || undefined,
     createdAt: pickStr(row, ['created_at', 'createdAt'], new Date().toISOString()),
     updatedAt: pickStr(row, ['updated_at', 'updatedAt'], '') || undefined,
   };
 }
 
-export function mapRiderToRow(rider: RiderRecord): RowRecord {
-  return {
+export function mapRiderToRow(rider: RiderRecord, includeAuth = true): RowRecord {
+  const base: RowRecord = {
     id: rider.id,
     name: rider.name,
     phone: normalizePhoneInput(rider.phone),
@@ -1512,6 +1586,12 @@ export function mapRiderToRow(rider: RiderRecord): RowRecord {
     rating: rider.rating ?? 5.0,
     created_at: rider.createdAt,
     updated_at: rider.updatedAt ?? new Date().toISOString(),
+  };
+  if (!includeAuth) return base;
+  return {
+    ...base,
+    ...(rider.passwordSalt ? { password_salt: rider.passwordSalt } : {}),
+    ...(rider.passwordHash ? { password_hash: rider.passwordHash } : {}),
   };
 }
 
@@ -1542,10 +1622,15 @@ export async function syncUpsertRider(
   try {
     const { error } = await supabase
       .from('riders')
-      .upsert(mapRiderToRow(rider), { onConflict: 'phone' });
+      .upsert(mapRiderToRow(rider, true), { onConflict: 'phone' });
     if (error) {
-      notifySupabaseSyncFailure('حفظ بيانات الراكب', error);
-      return { ok: false, error: error.message };
+      const { error: fallbackErr } = await supabase
+        .from('riders')
+        .upsert(mapRiderToRow(rider, false), { onConflict: 'phone' });
+      if (fallbackErr) {
+        notifySupabaseSyncFailure('حفظ بيانات الراكب', fallbackErr);
+        return { ok: false, error: fallbackErr.message };
+      }
     }
     notifySupabaseSyncSuccess('حفظ بيانات الراكب');
     return { ok: true };
@@ -1556,29 +1641,60 @@ export async function syncUpsertRider(
 }
 
 export function mapRowToStaff(row: RowRecord): StaffRecord {
-  const permRaw = pickStr(row, ['permission'], 'full_admin');
+  const permRaw = pickStr(row, ['permission'], '');
+  const roleRaw = pickStr(row, ['role'], '').toLowerCase();
+  const role: StaffRole =
+    roleRaw === 'admin' || roleRaw === 'owner'
+      ? 'admin'
+      : roleRaw === 'operator'
+      ? 'operator'
+      : permRaw === 'full_admin'
+      ? 'admin'
+      : 'operator';
   const permission: StaffPermission =
     permRaw === 'review_drivers' || permRaw === 'orders_and_wallets' || permRaw === 'full_admin'
       ? permRaw
-      : 'full_admin';
+      : role === 'admin'
+      ? 'full_admin'
+      : 'review_drivers';
   return {
     id: pickStr(row, ['id'], `STF-${Date.now()}`),
     staffCode: pickStr(row, ['staff_code', 'staffCode', 'code'], '').trim(),
+    phone: normalizePhoneInput(pickStr(row, ['phone'], '')) || undefined,
     name: pickStr(row, ['name', 'full_name'], 'موظف'),
+    role,
     permission,
+    password: pickStr(row, ['password'], '') || undefined,
+    passwordSalt: pickStr(row, ['password_salt', 'passwordSalt'], '') || undefined,
+    passwordHash: pickStr(row, ['password_hash', 'passwordHash'], '') || undefined,
     isActive: pickBool(row, ['is_active', 'isActive'], true),
     createdAt: pickStr(row, ['created_at', 'createdAt'], new Date().toISOString()),
   };
 }
 
-export function mapStaffToRow(staff: StaffRecord): RowRecord {
-  return {
+export function mapStaffToRow(staff: StaffRecord, includeExtended = true): RowRecord {
+  const base: RowRecord = {
     id: staff.id,
-    staff_code: staff.staffCode.trim(),
+    staff_code: staff.staffCode.trim() || staff.phone || staff.id,
     name: staff.name.trim(),
     permission: staff.permission,
     is_active: staff.isActive,
     created_at: staff.createdAt,
+  };
+  if (!includeExtended) return base;
+  return {
+    ...base,
+    phone: staff.phone ? normalizePhoneInput(staff.phone) : null,
+    role: staff.role,
+    ...(staff.passwordSalt && staff.passwordHash
+      ? {
+          password: `pbkdf2$${staff.passwordSalt}$${staff.passwordHash}`,
+          password_salt: staff.passwordSalt,
+          password_hash: staff.passwordHash,
+        }
+      : staff.password
+      ? { password: staff.password }
+      : {}),
   };
 }
 
@@ -1610,6 +1726,47 @@ export async function authenticateStaffFromSupabase(
   }
 }
 
+export async function authenticateStaffByPhoneFromSupabase(
+  phone: string,
+  password: string
+): Promise<{ ok: true; staff: StaffRecord } | { ok: false; notFoundOrColumnMissing?: boolean; error?: string }> {
+  if (!supabase) return { ok: false, notFoundOrColumnMissing: true };
+  const normalizedPhone = normalizePhoneInput(phone);
+  if (!normalizedPhone || !password) {
+    return { ok: false, error: 'يرجى إدخال رقم الموبايل وكلمة المرور.' };
+  }
+  try {
+    const { data, error } = await supabase
+      .from('staff')
+      .select('*')
+      .eq('phone', normalizedPhone)
+      .eq('is_active', true)
+      .limit(1)
+      .maybeSingle();
+    if (error) {
+      return { ok: false, notFoundOrColumnMissing: true };
+    }
+    if (!data) {
+      return { ok: false, notFoundOrColumnMissing: true };
+    }
+    const record = mapRowToStaff(data as RowRecord);
+    if (!record.isActive) {
+      return { ok: false, error: 'حساب الموظف موقوف حالياً من الإدارة.' };
+    }
+    const isValid = await verifyPasswordAgainstRecord(password, {
+      passwordSalt: record.passwordSalt,
+      passwordHash: record.passwordHash,
+      password: record.password,
+    });
+    if (!isValid) {
+      return { ok: false, error: 'رقم الموبايل أو كلمة المرور غير صحيحة.' };
+    }
+    return { ok: true, staff: record };
+  } catch {
+    return { ok: false, notFoundOrColumnMissing: true };
+  }
+}
+
 export async function syncUpsertStaff(
   staff: StaffRecord
 ): Promise<{ ok: boolean; error?: string }> {
@@ -1617,10 +1774,15 @@ export async function syncUpsertStaff(
   try {
     const { error } = await supabase
       .from('staff')
-      .upsert(mapStaffToRow(staff), { onConflict: 'staff_code' });
+      .upsert(mapStaffToRow(staff, true), { onConflict: 'id' });
     if (error) {
-      notifySupabaseSyncFailure('حفظ بيانات الموظف', error);
-      return { ok: false, error: error.message };
+      const { error: fallbackErr } = await supabase
+        .from('staff')
+        .upsert(mapStaffToRow(staff, false), { onConflict: 'staff_code' });
+      if (fallbackErr) {
+        notifySupabaseSyncFailure('حفظ بيانات الموظف', fallbackErr);
+        return { ok: false, error: fallbackErr.message };
+      }
     }
     notifySupabaseSyncSuccess('حفظ بيانات الموظف');
     return { ok: true };

@@ -63,6 +63,7 @@ export interface TwsilaLiveMapProps {
   onQuickGps?: () => void;
   isLocatingGps?: boolean;
   gpsFocusNonce?: number;
+  focusTarget?: { lat: number; lng: number; nonce: number } | null;
   allowPinDrag?: boolean;
   inDriveFullScreen?: boolean;
   onSaveCustomPickupLabel?: (customLabel: string) => void;
@@ -275,6 +276,7 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
   onQuickGps,
   isLocatingGps = false,
   gpsFocusNonce = 0,
+  focusTarget = null,
   allowPinDrag = true,
   inDriveFullScreen = false,
   onSaveCustomPickupLabel,
@@ -579,6 +581,8 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
   // 3b. Immediate Zoom-17 Centering on Explicit "تحديد موقعي الحالي" GPS Capture
   const lastHandledGpsFocusNonceRef = useRef<number>(0);
   const gpsZoomLockUntilRef = useRef<number>(0);
+  const lastHandledSearchFocusNonceRef = useRef<number>(0);
+  const searchFlyLockUntilRef = useRef<number>(0);
   useEffect(() => {
     const map = mapInstanceRef.current;
     if (!map || gpsFocusNonce <= 0 || gpsFocusNonce === lastHandledGpsFocusNonceRef.current) {
@@ -596,6 +600,30 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
 
     safeFlyTo(map, liveGpsCoords.lat, liveGpsCoords.lng, 17, 0.65, programmaticMoveRef);
   }, [gpsFocusNonce, liveGpsCoords]);
+
+  // 3c. Immediate Zoom-16 flyTo when the user selects any place/street from search
+  useEffect(() => {
+    const map = mapInstanceRef.current;
+    if (
+      !map ||
+      !focusTarget ||
+      focusTarget.nonce <= 0 ||
+      focusTarget.nonce === lastHandledSearchFocusNonceRef.current
+    ) {
+      return;
+    }
+    if (!isValidLatLng(focusTarget.lat, focusTarget.lng)) {
+      return;
+    }
+
+    lastHandledSearchFocusNonceRef.current = focusTarget.nonce;
+    gpsZoomLockUntilRef.current = 0;
+    searchFlyLockUntilRef.current = Date.now() + 1800;
+    lastPinResolvedCoordsRef.current = null;
+    lastCenteredKeyRef.current = `search_${focusTarget.lat.toFixed(5)}_${focusTarget.lng.toFixed(5)}`;
+
+    safeFlyTo(map, focusTarget.lat, focusTarget.lng, 16, 0.65, programmaticMoveRef);
+  }, [focusTarget]);
 
   // 4. Smoothly Glide & Rotate Online Vehicle Markers along Road Heading
   useEffect(() => {
@@ -833,7 +861,9 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
         };
         const pinTriggeredRoute = isFromPinDrag(validPickup) || isFromPinDrag(validDropoff);
 
-        const gpsZoomLocked = Date.now() < gpsZoomLockUntilRef.current;
+        const gpsZoomLocked =
+          Date.now() < gpsZoomLockUntilRef.current ||
+          Date.now() < searchFlyLockUntilRef.current;
         const fitKey = `route_${validPickup?.lat.toFixed(4)}_${validPickup?.lng.toFixed(4)}_${validDropoff?.lat.toFixed(4)}_${validDropoff?.lng.toFixed(4)}_${polyPoints.length}`;
         if (lastCenteredKeyRef.current !== fitKey) {
           if (!pinTriggeredRoute && !gpsZoomLocked) {
@@ -862,7 +892,9 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
           pin &&
           Math.abs(validPickup.lat - pin.lat) < 0.00035 &&
           Math.abs(validPickup.lng - pin.lng) < 0.00035;
-        const gpsZoomLocked = Date.now() < gpsZoomLockUntilRef.current;
+        const gpsZoomLocked =
+          Date.now() < gpsZoomLockUntilRef.current ||
+          Date.now() < searchFlyLockUntilRef.current;
         if (lastCenteredKeyRef.current !== key) {
           if (!fromPin && !gpsZoomLocked) {
             if (safeFlyTo(map, validPickup.lat, validPickup.lng, 15, 0.7, programmaticMoveRef)) {

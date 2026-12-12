@@ -244,6 +244,12 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
 
   const [isLocatingGps, setIsLocatingGps] = useState(false);
   const [gpsFocusNonce, setGpsFocusNonce] = useState(0);
+  const [mapFocusTarget, setMapFocusTarget] = useState<{
+    lat: number;
+    lng: number;
+    nonce: number;
+  } | null>(null);
+  const searchFocusNonceRef = useRef(0);
   const [liveGpsCoords, setLiveGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
   const [liveSearchResults, setLiveSearchResults] = useState<KfsPlaceSuggestion[]>([]);
   const [isSearchingPhoton, setIsSearchingPhoton] = useState(false);
@@ -595,6 +601,11 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
 
   const handleSelectSuggestion = (place: KfsPlaceSuggestion) => {
     gpsRequestSeqRef.current += 1;
+    setMapFocusTarget({
+      lat: place.lat,
+      lng: place.lng,
+      nonce: ++searchFocusNonceRef.current,
+    });
     if (activeField === 'pickup') {
       setPickupPlace(place);
       setPickupCoords({ lat: place.lat, lng: place.lng });
@@ -620,11 +631,17 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     if (activeField === 'pickup') {
       const resolved = resolveCustomTypedLocation(pickupQuery, {
         anchor: dropoffPlace,
+        liveResults: liveSearchResults,
       });
       if (!resolved) return;
       setPickupPlace(resolved);
       setPickupCoords({ lat: resolved.lat, lng: resolved.lng });
       setPickupQuery(resolved.name);
+      setMapFocusTarget({
+        lat: resolved.lat,
+        lng: resolved.lng,
+        nonce: ++searchFocusNonceRef.current,
+      });
       if (!effectiveDropoffPlace) {
         setActiveField('dropoff');
         setMapSelectionTarget('dropoff');
@@ -635,10 +652,16 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     } else if (activeField === 'dropoff') {
       const resolved = resolveCustomTypedLocation(dropoffQuery, {
         anchor: effectivePickupPlace,
+        liveResults: liveSearchResults,
       });
       if (!resolved) return;
       setDropoffPlace(resolved);
       setDropoffQuery(resolved.name);
+      setMapFocusTarget({
+        lat: resolved.lat,
+        lng: resolved.lng,
+        nonce: ++searchFocusNonceRef.current,
+      });
       setActiveField(null);
     }
     setCustomFare(null);
@@ -995,6 +1018,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
               onQuickGps={handleUseCurrentLocation}
               isLocatingGps={isLocatingGps}
               gpsFocusNonce={gpsFocusNonce}
+              focusTarget={mapFocusTarget}
               allowPinDrag={allowCenterPinDrag}
             />
           </div>
@@ -1157,8 +1181,8 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       className="w-full rounded-2xl bg-[#F4F6F5] hover:bg-[#EAEEEC] active:scale-[0.99] border border-[#E2E8E4] px-3.5 py-3 flex items-center justify-between gap-3 text-right cursor-pointer transition-all"
                     >
                       <div className="flex items-center gap-3 min-w-0">
-                        <div className="w-12 h-10 rounded-xl bg-white border border-slate-200 flex items-center justify-center shrink-0">
-                          <VehicleIcon type={vehicleType} className="w-10 h-8" />
+                        <div className="w-15 h-12 rounded-xl bg-white border border-slate-200 flex items-center justify-center shrink-0 p-1">
+                          <VehicleIcon type={vehicleType} className="w-13 h-10" />
                         </div>
                         <div className="min-w-0">
                           <div className="text-sm sm:text-base font-black text-[#0F172A] truncate">
@@ -1180,8 +1204,8 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       </span>
                     </button>
 
-                    {/* ب) Quick 1-Tap Service Grid: سيارة · توكتوك/موتوسيكل · طرد */}
-                    <div className="grid grid-cols-3 gap-2">
+                    {/* ب) Quick 1-Tap Service Grid: سيارة · توك توك · موتوسيكل · طرد */}
+                    <div className="grid grid-cols-4 gap-1.5 sm:gap-2">
                       <button
                         type="button"
                         onClick={() =>
@@ -1191,13 +1215,13 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                             focusTarget: 'dropoff',
                           })
                         }
-                        className="rounded-2xl bg-[#F4F6F5] hover:bg-[#B5F329]/20 border border-[#E2E8E4] hover:border-[#B5F329] p-2.5 flex flex-col items-center justify-between gap-1.5 text-center cursor-pointer transition-colors min-h-[96px]"
+                        className="rounded-2xl bg-[#F4F6F5] hover:bg-[#B5F329]/20 border border-[#E2E8E4] hover:border-[#B5F329] px-1.5 py-2.5 sm:p-3 flex flex-col items-center justify-between gap-1.5 text-center cursor-pointer transition-colors min-h-[104px] sm:min-h-[116px]"
                       >
-                        <div className="w-14 h-10 flex items-center justify-center">
-                          <VehicleIcon type="car" className="w-13 h-10" />
+                        <div className="w-full h-14 sm:h-16 flex items-center justify-center">
+                          <VehicleIcon type="car" className="w-full max-w-[78px] sm:max-w-[94px] h-14 sm:h-16" />
                         </div>
                         <span className="text-[11px] font-black text-[#0F172A] leading-tight">
-                          مشوار خاص / سيارة
+                          سيارة ملاكي
                         </span>
                       </button>
 
@@ -1210,13 +1234,32 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                             focusTarget: 'dropoff',
                           })
                         }
-                        className="rounded-2xl bg-[#F4F6F5] hover:bg-[#B5F329]/20 border border-[#E2E8E4] hover:border-[#B5F329] p-2.5 flex flex-col items-center justify-between gap-1.5 text-center cursor-pointer transition-colors min-h-[96px]"
+                        className="rounded-2xl bg-[#F4F6F5] hover:bg-[#B5F329]/20 border border-[#E2E8E4] hover:border-[#B5F329] px-1.5 py-2.5 sm:p-3 flex flex-col items-center justify-between gap-1.5 text-center cursor-pointer transition-colors min-h-[104px] sm:min-h-[116px]"
                       >
-                        <div className="w-14 h-10 flex items-center justify-center">
-                          <VehicleIcon type="toktok" className="w-12 h-10" />
+                        <div className="w-full h-14 sm:h-16 flex items-center justify-center">
+                          <VehicleIcon type="toktok" className="w-16 h-14 sm:w-20 sm:h-16" />
                         </div>
                         <span className="text-[11px] font-black text-[#0F172A] leading-tight">
-                          توك توك / موتوسيكل
+                          توك توك
+                        </span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={() =>
+                          openBookingSheet({
+                            service: 'ride',
+                            vehicle: 'motorcycle',
+                            focusTarget: 'dropoff',
+                          })
+                        }
+                        className="rounded-2xl bg-[#F4F6F5] hover:bg-[#B5F329]/20 border border-[#E2E8E4] hover:border-[#B5F329] px-1.5 py-2.5 sm:p-3 flex flex-col items-center justify-between gap-1.5 text-center cursor-pointer transition-colors min-h-[104px] sm:min-h-[116px]"
+                      >
+                        <div className="w-full h-14 sm:h-16 flex items-center justify-center">
+                          <VehicleIcon type="motorcycle" className="w-16 h-14 sm:w-20 sm:h-16" />
+                        </div>
+                        <span className="text-[11px] font-black text-[#0F172A] leading-tight">
+                          موتوسيكل
                         </span>
                       </button>
 
@@ -1229,13 +1272,13 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                             focusTarget: 'dropoff',
                           })
                         }
-                        className="rounded-2xl bg-[#F4F6F5] hover:bg-[#B5F329]/20 border border-[#E2E8E4] hover:border-[#B5F329] p-2.5 flex flex-col items-center justify-between gap-1.5 text-center cursor-pointer transition-colors min-h-[96px]"
+                        className="rounded-2xl bg-[#F4F6F5] hover:bg-[#B5F329]/20 border border-[#E2E8E4] hover:border-[#B5F329] px-1.5 py-2.5 sm:p-3 flex flex-col items-center justify-between gap-1.5 text-center cursor-pointer transition-colors min-h-[104px] sm:min-h-[116px]"
                       >
-                        <div className="w-10 h-10 rounded-xl bg-white border border-slate-200 flex items-center justify-center">
-                          <Package className="w-5 h-5 text-[#0F172A]" />
+                        <div className="w-12 h-12 sm:w-14 sm:h-14 rounded-2xl bg-white border border-slate-200 flex items-center justify-center my-auto">
+                          <Package className="w-6 h-6 sm:w-7 sm:h-7 text-[#0F172A]" />
                         </div>
                         <span className="text-[11px] font-black text-[#0F172A] leading-tight">
-                          إرسال طرد / توصيل
+                          توصيل طرد
                         </span>
                       </button>
                     </div>
@@ -2104,7 +2147,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                           : 'bg-[#F4F6F5] border-slate-200 hover:border-slate-300'
                       }`}
                     >
-                      <VehicleIcon type={item.id} className="w-10 h-8" />
+                      <VehicleIcon type={item.id} className="w-16 h-12 sm:w-18 sm:h-14" />
                       <span className="text-[11px] font-black text-[#0F172A] leading-tight">
                         {item.label}
                       </span>

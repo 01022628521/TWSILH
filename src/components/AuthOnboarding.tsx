@@ -6,23 +6,22 @@ import {
   Camera,
   Car,
   CheckCircle2,
-  ChevronDown,
-  ChevronUp,
   Clock,
   Eye,
   EyeOff,
   FileImage,
   Headphones,
   ImagePlus,
-  KeyRound,
   Loader2,
   Lock,
   Radio,
   RefreshCw,
   ShieldAlert,
+  ShieldCheck,
   Sparkles,
   Upload,
   User,
+  UserPlus,
   Wallet,
   X,
   XCircle,
@@ -58,14 +57,24 @@ interface AuthOnboardingProps {
   pendingCaptain?: Driver | null;
   pendingApprovalRequest?: RegistrationApprovalRequest | null;
   blockedAccount?: RegisteredAccount | null;
-  onRiderQuickAuth: (payload: {
+  onRiderLogin: (payload: {
+    phone: string;
+    password: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onRiderRegister: (payload: {
     name: string;
     phone: string;
+    password: string;
     centerName?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onCaptainLogin: (payload: {
+    phone: string;
+    password: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   onCaptainRegister: (payload: {
     name: string;
     phone: string;
+    password: string;
     centerName: string;
     vehicleType: VehicleType;
     carModel: string;
@@ -75,12 +84,7 @@ interface AuthOnboardingProps {
     licenseDocUrl: string;
     licenseFileName: string;
   }) => Promise<{ ok: boolean; error?: string }>;
-  onCaptainPhoneLogin: (phone: string) => Promise<{ ok: boolean; error?: string }>;
-  onStaffCodeLogin: (payload: {
-    staffCode: string;
-    name: string;
-  }) => Promise<{ ok: boolean; error?: string }>;
-  onLoginWithCredentials: (payload: {
+  onStaffLogin: (payload: {
     phone: string;
     password: string;
   }) => Promise<{ ok: boolean; error?: string }>;
@@ -94,6 +98,7 @@ interface AuthOnboardingProps {
 }
 
 type RoleTab = 'rider' | 'captain' | 'staff';
+type AuthSubMode = 'login' | 'register';
 
 export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   settings,
@@ -102,32 +107,43 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   pendingCaptain,
   pendingApprovalRequest,
   blockedAccount,
-  onRiderQuickAuth,
+  onRiderLogin,
+  onRiderRegister,
+  onCaptainLogin,
   onCaptainRegister,
-  onCaptainPhoneLogin,
-  onStaffCodeLogin,
-  onLoginWithCredentials,
+  onStaffLogin,
   onClearPendingView,
   onOpenSupportForBlockedUser,
 }) => {
   const [roleTab, setRoleTab] = useState<RoleTab>('rider');
 
-  // Rider Quick Auth state (Name + Phone only)
+  // Rider Login vs New Account state
+  const [riderMode, setRiderMode] = useState<AuthSubMode>('login');
+  const [riderLoginPhone, setRiderLoginPhone] = useState('');
+  const [riderLoginPwd, setRiderLoginPwd] = useState('');
+  const [showRiderLoginPwd, setShowRiderLoginPwd] = useState(false);
+
   const [riderName, setRiderName] = useState('');
-  const [riderPhone, setRiderPhone] = useState('');
+  const [riderRegPhone, setRiderRegPhone] = useState('');
+  const [riderRegPwd, setRiderRegPwd] = useState('');
+  const [showRiderRegPwd, setShowRiderRegPwd] = useState(false);
   const [riderCenter, setRiderCenter] = useState(KFS_CENTERS[0].name);
   const [isSubmittingRider, setIsSubmittingRider] = useState(false);
   const [riderError, setRiderError] = useState<string | null>(null);
 
-  // Captain Mode (New registration vs Returning phone login)
-  const [captainMode, setCaptainMode] = useState<'new' | 'returning'>('new');
+  // Captain Login vs New Account state
+  const [captainMode, setCaptainMode] = useState<AuthSubMode>('login');
   const [captainLoginPhone, setCaptainLoginPhone] = useState('');
+  const [captainLoginPwd, setCaptainLoginPwd] = useState('');
+  const [showCaptainLoginPwd, setShowCaptainLoginPwd] = useState(false);
   const [isCaptainLoggingIn, setIsCaptainLoggingIn] = useState(false);
   const [captainLoginError, setCaptainLoginError] = useState<string | null>(null);
 
   // New Captain fields
   const [drvName, setDrvName] = useState('');
   const [drvPhone, setDrvPhone] = useState('');
+  const [drvPassword, setDrvPassword] = useState('');
+  const [showDrvRegPwd, setShowDrvRegPwd] = useState(false);
   const [drvCenter, setDrvCenter] = useState(KFS_CENTERS[0].name);
   const [drvVehicleType, setDrvVehicleType] = useState<VehicleType>('toktok');
   const [drvModel, setDrvModel] = useState('');
@@ -143,27 +159,43 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [isSubmittingCaptain, setIsSubmittingCaptain] = useState(false);
   const [captainRegError, setCaptainRegError] = useState<string | null>(null);
 
-  // Staff / Employee login state
-  const [staffCode, setStaffCode] = useState('');
-  const [staffName, setStaffName] = useState('');
+  // Staff / Admin Login state (Login only — no public registration)
+  const [staffPhone, setStaffPhone] = useState('');
+  const [staffPassword, setStaffPassword] = useState('');
+  const [showStaffPwd, setShowStaffPwd] = useState(false);
   const [isSubmittingStaff, setIsSubmittingStaff] = useState(false);
   const [staffError, setStaffError] = useState<string | null>(null);
-
-  // Secondary collapsible Owner / Supervisor PBKDF2 password login inside Staff tab
-  const [showOwnerPasswordPanel, setShowOwnerPasswordPanel] = useState(false);
-  const [ownerPhone, setOwnerPhone] = useState('');
-  const [ownerPassword, setOwnerPassword] = useState('');
-  const [showOwnerPwd, setShowOwnerPwd] = useState(false);
-  const [isOwnerLoggingIn, setIsOwnerLoggingIn] = useState(false);
-  const [ownerError, setOwnerError] = useState<string | null>(null);
 
   const avatarGalleryInputRef = useRef<HTMLInputElement | null>(null);
   const avatarCameraInputRef = useRef<HTMLInputElement | null>(null);
 
-  const handleRiderSubmit = async (e: React.FormEvent) => {
+  const handleRiderLoginSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalizedPhone = normalizePhoneInput(riderLoginPhone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      setRiderError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم يبدأ بـ 01.');
+      return;
+    }
+    if (!riderLoginPwd) {
+      setRiderError('يرجى إدخال كلمة المرور.');
+      return;
+    }
+    setRiderError(null);
+    setIsSubmittingRider(true);
+    const res = await onRiderLogin({
+      phone: normalizedPhone,
+      password: riderLoginPwd,
+    });
+    setIsSubmittingRider(false);
+    if (!res.ok) {
+      setRiderError(res.error || 'رقم الموبايل أو كلمة المرور غير صحيحة.');
+    }
+  };
+
+  const handleRiderRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleanName = riderName.trim();
-    const normalizedPhone = normalizePhoneInput(riderPhone);
+    const normalizedPhone = normalizePhoneInput(riderRegPhone);
     if (cleanName.length < 2) {
       setRiderError('يرجى كتابة اسمك الكريم (حرفين على الأقل).');
       return;
@@ -172,33 +204,47 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       setRiderError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم يبدأ بـ 01.');
       return;
     }
+    if (riderRegPwd.length < 6) {
+      setRiderError('يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
+      return;
+    }
 
     setRiderError(null);
     setIsSubmittingRider(true);
-    const res = await onRiderQuickAuth({
+    const res = await onRiderRegister({
       name: cleanName,
       phone: normalizedPhone,
+      password: riderRegPwd,
       centerName: riderCenter,
     });
     setIsSubmittingRider(false);
     if (!res.ok) {
-      setRiderError(res.error || 'تعذر تسجيل الدخول — حاول مرة أخرى.');
+      setRiderError(res.error || 'تعذر إنشاء الحساب — حاول مرة أخرى.');
     }
   };
 
-  const handleCaptainReturningSubmit = async (e: React.FormEvent) => {
+  const handleCaptainLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const normalizedPhone = normalizePhoneInput(captainLoginPhone);
     if (!isValidEgyptPhone(normalizedPhone)) {
       setCaptainLoginError('يرجى إدخال رقم موبايل مصري صحيح (11 رقم يبدأ بـ 01).');
       return;
     }
+    if (!captainLoginPwd) {
+      setCaptainLoginError('يرجى إدخال كلمة المرور.');
+      return;
+    }
     setCaptainLoginError(null);
     setIsCaptainLoggingIn(true);
-    const res = await onCaptainPhoneLogin(normalizedPhone);
+    const res = await onCaptainLogin({
+      phone: normalizedPhone,
+      password: captainLoginPwd,
+    });
     setIsCaptainLoggingIn(false);
     if (!res.ok) {
-      setCaptainLoginError(res.error || 'رقم الموبايل غير مسجل ككابتن بعد — يمكنك التسجيل ككابتن جديد.');
+      setCaptainLoginError(
+        res.error || 'رقم الموبايل غير مسجل ككابتن أو كلمة المرور غير صحيحة.'
+      );
     }
   };
 
@@ -248,6 +294,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       setCaptainRegError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم.');
       return;
     }
+    if (drvPassword.length < 6) {
+      setCaptainRegError('يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
+      return;
+    }
     if (!drvModel.trim() || !drvPlate.trim()) {
       setCaptainRegError('يرجى إدخال موديل المركبة ورقم اللوحة.');
       return;
@@ -287,6 +337,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     const res = await onCaptainRegister({
       name: cleanName,
       phone: normalizedPhone,
+      password: drvPassword,
       centerName: drvCenter,
       vehicleType: drvVehicleType,
       carModel: drvModel.trim(),
@@ -304,45 +355,24 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
   const handleStaffSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    const cleanCode = staffCode.trim();
-    const cleanName = staffName.trim();
-    if (cleanCode.length < 2) {
-      setStaffError('يرجى إدخال كود الموظف (staff_code) الصحيح.');
+    const normalizedPhone = normalizePhoneInput(staffPhone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      setStaffError('يرجى إدخال رقم موبايل مصري صحيح (11 رقم يبدأ بـ 01).');
       return;
     }
-    if (cleanName.length < 2) {
-      setStaffError('يرجى كتابة اسم الموظف المسجل.');
+    if (!staffPassword) {
+      setStaffError('يرجى إدخال كلمة المرور.');
       return;
     }
     setStaffError(null);
     setIsSubmittingStaff(true);
-    const res = await onStaffCodeLogin({ staffCode: cleanCode, name: cleanName });
+    const res = await onStaffLogin({
+      phone: normalizedPhone,
+      password: staffPassword,
+    });
     setIsSubmittingStaff(false);
     if (!res.ok) {
       setStaffError(res.error || 'بيانات الموظف غير مطابقة أو الحساب غير مفعّل.');
-    }
-  };
-
-  const handleOwnerPasswordSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const normalizedPhone = normalizePhoneInput(ownerPhone);
-    if (!isValidEgyptPhone(normalizedPhone)) {
-      setOwnerError('يرجى إدخال رقم الموبايل المسجل للمالك أو المشرف.');
-      return;
-    }
-    if (ownerPassword.length < 4) {
-      setOwnerError('يرجى إدخال كلمة المرور.');
-      return;
-    }
-    setOwnerError(null);
-    setIsOwnerLoggingIn(true);
-    const res = await onLoginWithCredentials({
-      phone: normalizedPhone,
-      password: ownerPassword,
-    });
-    setIsOwnerLoggingIn(false);
-    if (!res.ok) {
-      setOwnerError(res.error || 'تعذر التحقق من بيانات المالك / المشرف.');
     }
   };
 
@@ -431,7 +461,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   : 'bg-slate-900 text-slate-300 border-slate-700'
               }`}
             >
-              <Radio className={`w-3 h-3 ${isSupabaseConnected ? 'animate-pulse text-[#A6E22E]' : ''}`} />
+              <Radio className={`w-3 h-3 ${isSupabaseConnected ? 'animate-pulse text-[#B5F329]' : ''}`} />
               <span>
                 {isSupabaseConnected
                   ? 'متصل بـ Supabase'
@@ -448,39 +478,39 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
         {/* Brand Intro Column */}
         <section className="lg:col-span-5 space-y-5">
           <div className="space-y-3">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-[#A6E22E]/15 border border-[#A6E22E]/35 text-[#A6E22E] text-xs font-black">
+            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-[#B5F329]/15 border border-[#B5F329]/35 text-[#B5F329] text-xs font-black">
               <Sparkles className="w-3.5 h-3.5" />
               <span>إدارة أحمد عبدالحميد · كفر الشيخ</span>
             </div>
 
             <h1 className="text-3xl sm:text-4xl font-black leading-tight tracking-tight">
               تحرك بذكاء مع{' '}
-              <span dir="ltr" className="text-[#A6E22E]">
+              <span dir="ltr" className="text-[#B5F329]">
                 Twsilh
               </span>
             </h1>
 
             <p className="text-sm text-slate-300 leading-relaxed">
               منصة المشاوير والتوصيل السريع في جميع مراكز وقرى محافظة كفر الشيخ — تفاوض مباشر على
-              الأجرة، متابعة حية عبر الخريطة، ومزامنة فورية على Supabase.
+              الأجرة، متابعة حية عبر الخريطة، وحسابات محمية برقم الموبايل وكلمة المرور.
             </p>
           </div>
 
           <div className="space-y-2.5 text-xs text-slate-300">
             <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#A6E22E] text-[#0F172A] flex items-center justify-center shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
                 <User className="w-5 h-5" />
               </div>
               <div>
-                <div className="font-black text-white">دخول فوري للراكب</div>
+                <div className="font-black text-white">دخول سريع وآمن للراكب</div>
                 <div className="text-slate-400 mt-0.5 leading-relaxed">
-                  سجل بالاسم ورقم الموبايل فقط وابدأ طلب مشوارك في ثوانٍ مع عروض متعددة من الكباتن.
+                  سجل دخولك برقم الموبايل وكلمة المرور أو أنشئ حساباً جديداً في ثوانٍ وابدأ طلب مشوارك.
                 </div>
               </div>
             </div>
 
             <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-slate-800 text-[#A6E22E] flex items-center justify-center shrink-0">
+              <div className="w-10 h-10 rounded-xl bg-slate-800 text-[#B5F329] flex items-center justify-center shrink-0">
                 <Wallet className="w-5 h-5" />
               </div>
               <div>
@@ -506,7 +536,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                     className={`w-12 h-12 rounded-2xl flex items-center justify-center shrink-0 ${
                       gateStatus === 'suspended' || gateStatus === 'rejected'
                         ? 'bg-rose-600 text-white'
-                        : 'bg-[#0F172A] text-[#A6E22E]'
+                        : 'bg-[#0F172A] text-[#B5F329]'
                     }`}
                   >
                     {gateStatus === 'rejected' ? (
@@ -594,7 +624,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         userPhone: gateDisplayPhone,
                       })
                     }
-                    className="flex-1 min-h-[48px] rounded-2xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] font-black text-sm cursor-pointer flex items-center justify-center gap-2"
+                    className="flex-1 min-h-[48px] rounded-2xl bg-[#0F172A] hover:bg-slate-800 text-[#B5F329] font-black text-sm cursor-pointer flex items-center justify-center gap-2"
                   >
                     <Headphones className="w-4 h-4" />
                     <span>مراسلة دعم الإدارة</span>
@@ -612,7 +642,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
             </div>
           ) : (
             <div className="space-y-5">
-              {/* inDrive 3-Role Selector ("راكب" | "كابتن" | "موظف") */}
+              {/* 3-Role Selector ("راكب" | "كابتن" | "موظف") */}
               <div className="grid grid-cols-3 gap-1.5 p-1.5 bg-[#0F172A] rounded-2xl">
                 <button
                   type="button"
@@ -622,7 +652,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   }}
                   className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                     roleTab === 'rider'
-                      ? 'bg-[#A6E22E] text-[#0F172A] shadow-sm'
+                      ? 'bg-[#B5F329] text-[#0F172A] shadow-sm'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -638,7 +668,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   }}
                   className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                     roleTab === 'captain'
-                      ? 'bg-[#A6E22E] text-[#0F172A] shadow-sm'
+                      ? 'bg-[#B5F329] text-[#0F172A] shadow-sm'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -650,11 +680,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   onClick={() => {
                     setRoleTab('staff');
                     setStaffError(null);
-                    setOwnerError(null);
                   }}
                   className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                     roleTab === 'staff'
-                      ? 'bg-[#A6E22E] text-[#0F172A] shadow-sm'
+                      ? 'bg-[#B5F329] text-[#0F172A] shadow-sm'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -663,152 +692,323 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                 </button>
               </div>
 
-              {/* TAB 1: RIDER (Name + Phone only) */}
+              {/* TAB 1: RIDER (Login / New Account) */}
               {roleTab === 'rider' && (
-                <form onSubmit={handleRiderSubmit} className="space-y-4">
-                  <div>
-                    <h2 className="text-lg font-black text-[#0F172A]">
-                      دخول سريع للراكب
-                    </h2>
-                    <p className="text-xs text-slate-500 mt-0.5">
-                      أدخل اسمك ورقم موبايلك فقط لطلب مشوارك فوراً في كفر الشيخ
-                    </p>
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="rider-name-input"
-                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
-                    >
-                      الاسم
-                    </label>
-                    <input
-                      id="rider-name-input"
-                      type="text"
-                      required
-                      value={riderName}
-                      onChange={(e) => {
-                        setRiderName(e.target.value);
-                        setRiderError(null);
-                      }}
-                      placeholder="مثال: أحمد محمد"
-                      className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold focus:outline-none focus:border-[#0F172A] focus:bg-white"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="rider-phone-input"
-                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
-                    >
-                      رقم الموبايل
-                    </label>
-                    <input
-                      id="rider-phone-input"
-                      type="tel"
-                      required
-                      value={riderPhone}
-                      onChange={(e) => {
-                        setRiderPhone(e.target.value);
-                        setRiderError(null);
-                      }}
-                      placeholder="01012345678"
-                      dir="ltr"
-                      autoComplete="tel"
-                      className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
-                    />
-                  </div>
-
-                  <div>
-                    <label
-                      htmlFor="rider-center-select"
-                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
-                    >
-                      المركز / المنطقة
-                    </label>
-                    <select
-                      id="rider-center-select"
-                      value={riderCenter}
-                      onChange={(e) => setRiderCenter(e.target.value)}
-                      className="w-full h-12 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold focus:outline-none focus:border-[#0F172A] focus:bg-white"
-                    >
-                      {KFS_CENTERS.map((c) => (
-                        <option key={c.id} value={c.name}>
-                          {c.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  {riderError && (
-                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
-                      {riderError}
-                    </div>
-                  )}
-
-                  <button
-                    type="submit"
-                    disabled={isSubmittingRider}
-                    className="w-full min-h-[52px] rounded-2xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black text-base shadow-lg shadow-[#A6E22E]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
-                  >
-                    {isSubmittingRider ? (
-                      <>
-                        <Loader2 className="w-5 h-5 animate-spin" />
-                        <span>جاري تسجيل الدخول...</span>
-                      </>
-                    ) : (
-                      <>
-                        <span>ابدأ مشوارك الآن</span>
-                        <ArrowLeft className="w-4 h-4" />
-                      </>
-                    )}
-                  </button>
-                </form>
-              )}
-
-              {/* TAB 2: CAPTAIN (New Registration or Returning Phone Login) */}
-              {roleTab === 'captain' && (
                 <div className="space-y-4">
-                  {/* Sub-toggle: New Captain vs Returning Captain */}
                   <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200">
                     <button
                       type="button"
                       onClick={() => {
-                        setCaptainMode('new');
-                        setCaptainLoginError(null);
+                        setRiderMode('login');
+                        setRiderError(null);
                       }}
-                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer ${
-                        captainMode === 'new'
-                          ? 'bg-[#0F172A] text-[#A6E22E]'
+                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                        riderMode === 'login'
+                          ? 'bg-[#0F172A] text-[#B5F329]'
                           : 'text-slate-600 hover:text-[#0F172A]'
                       }`}
                     >
-                      كابتن جديد
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>تسجيل الدخول</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => {
-                        setCaptainMode('returning');
-                        setCaptainRegError(null);
+                        setRiderMode('register');
+                        setRiderError(null);
                       }}
-                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer ${
-                        captainMode === 'returning'
-                          ? 'bg-[#0F172A] text-[#A6E22E]'
+                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                        riderMode === 'register'
+                          ? 'bg-[#0F172A] text-[#B5F329]'
                           : 'text-slate-600 hover:text-[#0F172A]'
                       }`}
                     >
-                      دخول كابتن مسجل برقم الموبايل
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>حساب جديد</span>
                     </button>
                   </div>
 
-                  {captainMode === 'returning' ? (
-                    <form onSubmit={handleCaptainReturningSubmit} className="space-y-4">
+                  {riderMode === 'login' ? (
+                    <form onSubmit={handleRiderLoginSubmit} className="space-y-4">
                       <div>
                         <h2 className="text-lg font-black text-[#0F172A]">
-                          دخول الكابتن المسجل
+                          تسجيل دخول الراكب
                         </h2>
                         <p className="text-xs text-slate-500 mt-0.5">
-                          أدخل رقم الموبايل المسجل به للتحقق من حالة التوثيق ودخول لوحة الطلبات
+                          أدخل رقم الموبايل وكلمة المرور للوصول إلى حسابك وطلب مشوارك
+                        </p>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="rider-login-phone"
+                          className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                        >
+                          رقم الموبايل
+                        </label>
+                        <input
+                          id="rider-login-phone"
+                          type="tel"
+                          required
+                          value={riderLoginPhone}
+                          onChange={(e) => {
+                            setRiderLoginPhone(e.target.value);
+                            setRiderError(null);
+                          }}
+                          placeholder="01012345678"
+                          dir="ltr"
+                          autoComplete="tel"
+                          className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="rider-login-password"
+                          className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                        >
+                          كلمة المرور
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="rider-login-password"
+                            type={showRiderLoginPwd ? 'text' : 'password'}
+                            required
+                            value={riderLoginPwd}
+                            onChange={(e) => {
+                              setRiderLoginPwd(e.target.value);
+                              setRiderError(null);
+                            }}
+                            placeholder="••••••••"
+                            dir="ltr"
+                            autoComplete="current-password"
+                            className="w-full h-12 pl-11 pr-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRiderLoginPwd((v) => !v)}
+                            aria-label={showRiderLoginPwd ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                            className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0F172A] cursor-pointer p-1"
+                          >
+                            {showRiderLoginPwd ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      {riderError && (
+                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                          {riderError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={isSubmittingRider}
+                        className="w-full min-h-[52px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-base shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                      >
+                        {isSubmittingRider ? (
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin" />
+                            <span>جاري التحقق من الحساب...</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>دخول إلى حسابي</span>
+                            <ArrowLeft className="w-4 h-4" />
+                          </>
+                        )}
+                      </button>
+                    </form>
+                  ) : (
+                    <form onSubmit={handleRiderRegisterSubmit} className="space-y-3.5">
+                      <div>
+                        <h2 className="text-lg font-black text-[#0F172A]">
+                          إنشاء حساب راكب جديد
+                        </h2>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          أنشئ حسابك برقم الموبايل وكلمة مرور لحفظ بياناتك ومشاويرك على Supabase
+                        </p>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="rider-name-input"
+                          className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                        >
+                          الاسم
+                        </label>
+                        <input
+                          id="rider-name-input"
+                          type="text"
+                          required
+                          value={riderName}
+                          onChange={(e) => {
+                            setRiderName(e.target.value);
+                            setRiderError(null);
+                          }}
+                          placeholder="مثال: أحمد محمد"
+                          className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="rider-phone-input"
+                          className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                        >
+                          رقم الموبايل
+                        </label>
+                        <input
+                          id="rider-phone-input"
+                          type="tel"
+                          required
+                          value={riderRegPhone}
+                          onChange={(e) => {
+                            setRiderRegPhone(e.target.value);
+                            setRiderError(null);
+                          }}
+                          placeholder="01012345678"
+                          dir="ltr"
+                          autoComplete="tel"
+                          className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                        />
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="rider-reg-password"
+                          className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                        >
+                          كلمة المرور (6 أحرف على الأقل)
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="rider-reg-password"
+                            type={showRiderRegPwd ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            value={riderRegPwd}
+                            onChange={(e) => {
+                              setRiderRegPwd(e.target.value);
+                              setRiderError(null);
+                            }}
+                            placeholder="••••••••"
+                            dir="ltr"
+                            autoComplete="new-password"
+                            className="w-full h-12 pl-11 pr-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowRiderRegPwd((v) => !v)}
+                            aria-label={showRiderRegPwd ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                            className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0F172A] cursor-pointer p-1"
+                          >
+                            {showRiderRegPwd ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="rider-center-select"
+                          className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                        >
+                          المركز / المنطقة
+                        </label>
+                        <select
+                          id="rider-center-select"
+                          value={riderCenter}
+                          onChange={(e) => setRiderCenter(e.target.value)}
+                          className="w-full h-12 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                        >
+                          {KFS_CENTERS.map((c) => (
+                            <option key={c.id} value={c.name}>
+                              {c.name}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+
+                      {riderError && (
+                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                          {riderError}
+                        </div>
+                      )}
+
+                      <button
+                        type="submit"
+                        disabled={isSubmittingRider}
+                        className="w-full min-h-[52px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-base shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                      >
+                        {isSubmittingRider ? (
+                          <>
+                            <Loader2 className="w-5 h-5 animate-spin" />
+                            <span>جاري إنشاء الحساب...</span>
+                          </>
+                        ) : (
+                          <>
+                            <span>تسجيل حساب جديد وبدء المشوار</span>
+                            <ArrowLeft className="w-4 h-4" />
+                          </>
+                        )}
+                      </button>
+                    </form>
+                  )}
+                </div>
+              )}
+
+              {/* TAB 2: CAPTAIN (Login / New Account) */}
+              {roleTab === 'captain' && (
+                <div className="space-y-4">
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCaptainMode('login');
+                        setCaptainRegError(null);
+                      }}
+                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                        captainMode === 'login'
+                          ? 'bg-[#0F172A] text-[#B5F329]'
+                          : 'text-slate-600 hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>تسجيل الدخول</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setCaptainMode('register');
+                        setCaptainLoginError(null);
+                      }}
+                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                        captainMode === 'register'
+                          ? 'bg-[#0F172A] text-[#B5F329]'
+                          : 'text-slate-600 hover:text-[#0F172A]'
+                      }`}
+                    >
+                      <UserPlus className="w-3.5 h-3.5" />
+                      <span>حساب جديد</span>
+                    </button>
+                  </div>
+
+                  {captainMode === 'login' ? (
+                    <form onSubmit={handleCaptainLoginSubmit} className="space-y-4">
+                      <div>
+                        <h2 className="text-lg font-black text-[#0F172A]">
+                          تسجيل دخول الكابتن
+                        </h2>
+                        <p className="text-xs text-slate-500 mt-0.5">
+                          أدخل رقم الموبايل وكلمة المرور للتحقق من حالة التوثيق ودخول لوحة الطلبات
                         </p>
                       </div>
 
@@ -835,6 +1035,43 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         />
                       </div>
 
+                      <div>
+                        <label
+                          htmlFor="captain-login-password"
+                          className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                        >
+                          كلمة المرور
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="captain-login-password"
+                            type={showCaptainLoginPwd ? 'text' : 'password'}
+                            required
+                            value={captainLoginPwd}
+                            onChange={(e) => {
+                              setCaptainLoginPwd(e.target.value);
+                              setCaptainLoginError(null);
+                            }}
+                            placeholder="••••••••"
+                            dir="ltr"
+                            autoComplete="current-password"
+                            className="w-full h-12 pl-11 pr-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowCaptainLoginPwd((v) => !v)}
+                            aria-label={showCaptainLoginPwd ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                            className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0F172A] cursor-pointer p-1"
+                          >
+                            {showCaptainLoginPwd ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
+                        </div>
+                      </div>
+
                       {captainLoginError && (
                         <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
                           {captainLoginError}
@@ -844,7 +1081,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       <button
                         type="submit"
                         disabled={isCaptainLoggingIn}
-                        className="w-full min-h-[52px] rounded-2xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black text-base shadow-lg shadow-[#A6E22E]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                        className="w-full min-h-[52px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-base shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
                       >
                         {isCaptainLoggingIn ? (
                           <>
@@ -853,7 +1090,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                           </>
                         ) : (
                           <>
-                            <span>دخول لوحة الكابتن</span>
+                            <span>دخول إلى حسابي</span>
                             <ArrowLeft className="w-4 h-4" />
                           </>
                         )}
@@ -864,7 +1101,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       <div className="flex items-center justify-between gap-2">
                         <div>
                           <h2 className="text-lg font-black text-[#0F172A]">
-                            تسجيل كابتن جديد
+                            حساب كابتن جديد
                           </h2>
                           <p className="text-xs text-slate-500">
                             رصيد ترحيبي فوري{' '}
@@ -874,7 +1111,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             عند التوثيق
                           </p>
                         </div>
-                        <span className="px-2.5 py-1 rounded-lg bg-[#0F172A] text-[#A6E22E] text-[11px] font-black shrink-0">
+                        <span className="px-2.5 py-1 rounded-lg bg-[#0F172A] text-[#B5F329] text-[11px] font-black shrink-0">
                           +{settings.welcomeBonus || 20} ج.م
                         </span>
                       </div>
@@ -888,7 +1125,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             type="text"
                             required
                             value={drvName}
-                            onChange={(e) => setDrvName(e.target.value)}
+                            onChange={(e) => {
+                              setDrvName(e.target.value);
+                              setCaptainRegError(null);
+                            }}
                             placeholder="مثال: محمود السيد عبد الله"
                             className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold focus:bg-white focus:outline-none focus:border-[#0F172A]"
                           />
@@ -901,11 +1141,52 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             type="tel"
                             required
                             value={drvPhone}
-                            onChange={(e) => setDrvPhone(e.target.value)}
+                            onChange={(e) => {
+                              setDrvPhone(e.target.value);
+                              setCaptainRegError(null);
+                            }}
                             placeholder="01012345678"
                             dir="ltr"
                             className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-mono-num font-bold text-right focus:bg-white focus:outline-none focus:border-[#0F172A]"
                           />
+                        </div>
+                      </div>
+
+                      <div>
+                        <label
+                          htmlFor="captain-reg-password"
+                          className="block text-xs font-extrabold text-slate-800 mb-1"
+                        >
+                          كلمة المرور (6 أحرف على الأقل)
+                        </label>
+                        <div className="relative">
+                          <input
+                            id="captain-reg-password"
+                            type={showDrvRegPwd ? 'text' : 'password'}
+                            required
+                            minLength={6}
+                            value={drvPassword}
+                            onChange={(e) => {
+                              setDrvPassword(e.target.value);
+                              setCaptainRegError(null);
+                            }}
+                            placeholder="••••••••"
+                            dir="ltr"
+                            autoComplete="new-password"
+                            className="w-full h-11 pl-10 pr-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold text-right focus:bg-white focus:outline-none focus:border-[#0F172A]"
+                          />
+                          <button
+                            type="button"
+                            onClick={() => setShowDrvRegPwd((v) => !v)}
+                            aria-label={showDrvRegPwd ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                            className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0F172A] cursor-pointer"
+                          >
+                            {showDrvRegPwd ? (
+                              <EyeOff className="w-4 h-4" />
+                            ) : (
+                              <Eye className="w-4 h-4" />
+                            )}
+                          </button>
                         </div>
                       </div>
 
@@ -921,7 +1202,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                               onClick={() => setDrvVehicleType(v.id)}
                               className={`p-2.5 rounded-xl border flex flex-col items-center gap-1 cursor-pointer transition-colors ${
                                 drvVehicleType === v.id
-                                  ? 'bg-[#0F172A] text-[#A6E22E] border-[#0F172A]'
+                                  ? 'bg-[#0F172A] text-[#B5F329] border-[#0F172A]'
                                   : 'bg-[#F4F6F5] text-slate-800 border-slate-200 hover:bg-slate-100'
                               }`}
                             >
@@ -1021,7 +1302,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         {!avatarCompressed ? (
                           <div className="p-3 rounded-2xl border-2 border-dashed border-slate-300 bg-[#F4F6F5] space-y-2">
                             <div className="flex items-center gap-3">
-                              <div className="w-10 h-10 rounded-full bg-[#0F172A] text-[#A6E22E] flex items-center justify-center shrink-0">
+                              <div className="w-10 h-10 rounded-full bg-[#0F172A] text-[#B5F329] flex items-center justify-center shrink-0">
                                 {isProcessingAvatar ? (
                                   <Loader2 className="w-5 h-5 animate-spin" />
                                 ) : (
@@ -1045,7 +1326,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                                 type="button"
                                 disabled={isProcessingAvatar}
                                 onClick={() => avatarCameraInputRef.current?.click()}
-                                className="min-h-[44px] px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
+                                className="min-h-[44px] px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#B5F329] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
                               >
                                 <Camera className="w-4 h-4" />
                                 <span>التقاط سيلفي</span>
@@ -1062,7 +1343,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             </div>
                           </div>
                         ) : (
-                          <div className="p-3 rounded-2xl border-2 border-[#A6E22E] bg-lime-50/70 flex items-center justify-between gap-2">
+                          <div className="p-3 rounded-2xl border-2 border-[#B5F329] bg-lime-50/70 flex items-center justify-between gap-2">
                             <div className="flex items-center gap-2.5 min-w-0">
                               <img
                                 src={avatarCompressed.dataUrl}
@@ -1129,7 +1410,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             />
                           </label>
                         ) : (
-                          <div className="flex items-center gap-3 p-2.5 rounded-2xl border border-[#A6E22E] bg-lime-50">
+                          <div className="flex items-center gap-3 p-2.5 rounded-2xl border border-[#B5F329] bg-lime-50">
                             <img
                               src={licensePreviewUrl}
                               alt="معاينة الرخصة"
@@ -1179,7 +1460,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                           isProcessingAvatar ||
                           isReadingLicense
                             ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
-                            : 'bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] shadow-lg shadow-[#A6E22E]/25 cursor-pointer'
+                            : 'bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] shadow-lg shadow-[#B5F329]/25 cursor-pointer'
                         }`}
                       >
                         {isSubmittingCaptain ? (
@@ -1199,60 +1480,91 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                 </div>
               )}
 
-              {/* TAB 3: STAFF (staff_code + name verified against Supabase staff, plus secondary Owner password toggle) */}
+              {/* TAB 3: STAFF / ADMIN (Default Phone + Password Login ONLY — creation restricted to Admin Dashboard) */}
               {roleTab === 'staff' && (
                 <div className="space-y-4">
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200">
+                    <div className="min-h-[40px] rounded-lg text-xs font-black bg-[#0F172A] text-[#B5F329] flex items-center justify-center gap-1.5">
+                      <Lock className="w-3.5 h-3.5" />
+                      <span>تسجيل الدخول</span>
+                    </div>
+                    <div
+                      className="min-h-[40px] rounded-lg text-[11px] font-bold text-slate-400 flex items-center justify-center gap-1 select-none"
+                      title="إنشاء الموظفين يتم من داخل لوحة الإدارة فقط"
+                    >
+                      <ShieldCheck className="w-3.5 h-3.5" />
+                      <span>الإضافة من الإدارة فقط</span>
+                    </div>
+                  </div>
+
                   <form onSubmit={handleStaffSubmit} className="space-y-4">
                     <div>
                       <h2 className="text-lg font-black text-[#0F172A]">
                         بوابة الموظفين والإدارة
                       </h2>
                       <p className="text-xs text-slate-500 mt-0.5">
-                        أدخل كود الموظف (staff_code) واسمك المسجل في جدول الموظفين للدخول للوحة الإدارة
+                        سجّل دخولك برقم الموبايل وكلمة المرور المعتمدة لفتح لوحة الإدارة أو صلاحيات التشغيل
                       </p>
                     </div>
 
                     <div>
                       <label
-                        htmlFor="staff-code-input"
+                        htmlFor="staff-phone-input"
                         className="block text-xs font-extrabold text-slate-800 mb-1.5"
                       >
-                        كود الموظف (staff_code)
+                        رقم الموبايل
                       </label>
                       <input
-                        id="staff-code-input"
-                        type="text"
+                        id="staff-phone-input"
+                        type="tel"
                         required
-                        value={staffCode}
+                        value={staffPhone}
                         onChange={(e) => {
-                          setStaffCode(e.target.value);
+                          setStaffPhone(e.target.value);
                           setStaffError(null);
                         }}
-                        placeholder="أدخل كود الموظف المعتمد"
+                        placeholder="01012345678"
                         dir="ltr"
+                        autoComplete="tel"
                         className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
                       />
                     </div>
 
                     <div>
                       <label
-                        htmlFor="staff-name-input"
+                        htmlFor="staff-password-input"
                         className="block text-xs font-extrabold text-slate-800 mb-1.5"
                       >
-                        اسم الموظف
+                        كلمة المرور
                       </label>
-                      <input
-                        id="staff-name-input"
-                        type="text"
-                        required
-                        value={staffName}
-                        onChange={(e) => {
-                          setStaffName(e.target.value);
-                          setStaffError(null);
-                        }}
-                        placeholder="الاسم المسجل للموظف"
-                        className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold focus:outline-none focus:border-[#0F172A] focus:bg-white"
-                      />
+                      <div className="relative">
+                        <input
+                          id="staff-password-input"
+                          type={showStaffPwd ? 'text' : 'password'}
+                          required
+                          value={staffPassword}
+                          onChange={(e) => {
+                            setStaffPassword(e.target.value);
+                            setStaffError(null);
+                          }}
+                          placeholder="••••••••"
+                          dir="ltr"
+                          autoComplete="current-password"
+                          className="w-full h-12 pl-11 pr-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                        />
+                        <button
+                          type="button"
+                          onClick={() => setShowStaffPwd((v) => !v)}
+                          aria-label={showStaffPwd ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                          className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0F172A] cursor-pointer p-1"
+                        >
+                          {showStaffPwd ? (
+                            <EyeOff className="w-4 h-4" />
+                          ) : (
+                            <Eye className="w-4 h-4" />
+                          )}
+                        </button>
+                      </div>
                     </div>
 
                     {staffError && (
@@ -1264,134 +1576,28 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                     <button
                       type="submit"
                       disabled={isSubmittingStaff}
-                      className="w-full min-h-[52px] rounded-2xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black text-base shadow-lg shadow-[#A6E22E]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                      className="w-full min-h-[52px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-base shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
                     >
                       {isSubmittingStaff ? (
                         <>
                           <Loader2 className="w-5 h-5 animate-spin" />
-                          <span>جاري التحقق من كود الموظف...</span>
+                          <span>جاري التحقق من صلاحيات الحساب...</span>
                         </>
                       ) : (
                         <>
-                          <span>دخول لوحة الإدارة</span>
+                          <span>دخول إلى حسابي</span>
                           <ArrowLeft className="w-4 h-4" />
                         </>
                       )}
                     </button>
-                  </form>
 
-                  {/* Secondary Collapsible Owner / Supervisor PBKDF2 Password Toggle */}
-                  <div className="border-t border-slate-200 pt-3">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowOwnerPasswordPanel((prev) => !prev);
-                        setOwnerError(null);
-                      }}
-                      className="w-full min-h-[42px] px-3 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 text-xs font-extrabold text-slate-700 flex items-center justify-between cursor-pointer"
-                    >
-                      <span className="flex items-center gap-1.5">
-                        <KeyRound className="w-4 h-4 text-[#0F172A]" />
-                        <span>دخول المالك / المشرف بكلمة المرور</span>
+                    <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-[11px] font-semibold text-slate-600 flex items-center gap-2">
+                      <Lock className="w-3.5 h-3.5 text-slate-700 shrink-0" />
+                      <span>
+                        حسابات الموظفين والمديرين تُنشأ وتُفعّل من داخل لوحة الإدارة فقط ولا يُتاح إنشاؤها للعامة.
                       </span>
-                      {showOwnerPasswordPanel ? (
-                        <ChevronUp className="w-4 h-4" />
-                      ) : (
-                        <ChevronDown className="w-4 h-4" />
-                      )}
-                    </button>
-
-                    {showOwnerPasswordPanel && (
-                      <form
-                        onSubmit={handleOwnerPasswordSubmit}
-                        className="mt-3 p-3.5 rounded-2xl bg-[#F4F6F5] border border-slate-200 space-y-3"
-                      >
-                        <div>
-                          <label
-                            htmlFor="owner-phone-input"
-                            className="block text-[11px] font-extrabold text-slate-700 mb-1"
-                          >
-                            رقم موبايل المالك / المشرف
-                          </label>
-                          <input
-                            id="owner-phone-input"
-                            type="tel"
-                            required
-                            value={ownerPhone}
-                            onChange={(e) => {
-                              setOwnerPhone(e.target.value);
-                              setOwnerError(null);
-                            }}
-                            placeholder="010••••••••"
-                            dir="ltr"
-                            autoComplete="tel"
-                            className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-white text-xs font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A]"
-                          />
-                        </div>
-
-                        <div>
-                          <label
-                            htmlFor="owner-password-input"
-                            className="block text-[11px] font-extrabold text-slate-700 mb-1"
-                          >
-                            كلمة المرور
-                          </label>
-                          <div className="relative">
-                            <input
-                              id="owner-password-input"
-                              type={showOwnerPwd ? 'text' : 'password'}
-                              required
-                              value={ownerPassword}
-                              onChange={(e) => {
-                                setOwnerPassword(e.target.value);
-                                setOwnerError(null);
-                              }}
-                              placeholder="••••••••"
-                              dir="ltr"
-                              autoComplete="current-password"
-                              className="w-full h-11 pl-10 pr-3 rounded-xl border border-slate-200 bg-white text-xs font-bold text-right focus:outline-none focus:border-[#0F172A]"
-                            />
-                            <button
-                              type="button"
-                              onClick={() => setShowOwnerPwd((v) => !v)}
-                              aria-label={showOwnerPwd ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
-                              className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-slate-800 cursor-pointer"
-                            >
-                              {showOwnerPwd ? (
-                                <EyeOff className="w-4 h-4" />
-                              ) : (
-                                <Eye className="w-4 h-4" />
-                              )}
-                            </button>
-                          </div>
-                        </div>
-
-                        {ownerError && (
-                          <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] font-bold text-rose-700">
-                            {ownerError}
-                          </div>
-                        )}
-
-                        <button
-                          type="submit"
-                          disabled={isOwnerLoggingIn}
-                          className="w-full min-h-[44px] rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] font-black text-xs cursor-pointer flex items-center justify-center gap-2"
-                        >
-                          {isOwnerLoggingIn ? (
-                            <>
-                              <Loader2 className="w-4 h-4 animate-spin" />
-                              <span>جاري التحقق...</span>
-                            </>
-                          ) : (
-                            <>
-                              <Lock className="w-3.5 h-3.5" />
-                              <span>دخول الإدارة بكلمة المرور</span>
-                            </>
-                          )}
-                        </button>
-                      </form>
-                    )}
-                  </div>
+                    </div>
+                  </form>
                 </div>
               )}
             </div>
@@ -1400,7 +1606,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       </main>
 
       <footer className="border-t border-slate-800/80 py-3.5 px-4 text-center text-[11px] text-slate-400">
-        <span dir="ltr" className="font-bold text-[#A6E22E]">
+        <span dir="ltr" className="font-bold text-[#B5F329]">
           Twsilh
         </span>{' '}
         · إدارة أحمد عبدالحميد · خدمة المشاوير وتوصيل الطلبات في محافظة كفر الشيخ

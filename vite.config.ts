@@ -9,6 +9,42 @@ export default defineConfig(() => {
   return {
     base: '/TWSILH/',
     plugins: [
+      {
+        name: 'twsilh-dev-pwa-hmr-guard',
+        apply: 'serve',
+        configureServer(server) {
+          if (process.env.DISABLE_HMR !== 'true') {
+            return;
+          }
+          server.middlewares.use((req, res, next) => {
+            const url = req.url || '';
+            if (url.includes('dev-sw.js')) {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end(`
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', async () => {
+  try {
+    const keys = await caches.keys();
+    await Promise.all(keys.map((key) => caches.delete(key)));
+    await self.registration.unregister();
+  } catch {}
+});
+`);
+              return;
+            }
+            if (url.includes('@vite-plugin-pwa/pwa-entry-point-loaded')) {
+              res.statusCode = 200;
+              res.setHeader('Content-Type', 'application/javascript; charset=utf-8');
+              res.setHeader('Cache-Control', 'no-store');
+              res.end('export default function registerDevSW() {}\n');
+              return;
+            }
+            next();
+          });
+        },
+      },
       react(),
       tailwindcss(),
       VitePWA({
@@ -89,7 +125,7 @@ export default defineConfig(() => {
           ],
         },
         devOptions: {
-          enabled: true,
+          enabled: process.env.DISABLE_HMR !== 'true',
           type: 'module',
         },
       }),
@@ -119,6 +155,19 @@ export default defineConfig(() => {
       alias: {
         '@': path.resolve(__dirname, '.'),
       },
+      dedupe: ['react', 'react-dom'],
+    },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-dom/client',
+        'react/jsx-runtime',
+        'react/jsx-dev-runtime',
+        '@supabase/supabase-js',
+        'leaflet',
+        'lucide-react',
+      ],
     },
     server: {
       host: '0.0.0.0',

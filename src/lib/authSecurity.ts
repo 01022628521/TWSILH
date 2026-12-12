@@ -1,7 +1,8 @@
-import { RegisteredAccount } from '../types';
+import { AuthSession, RegisteredAccount } from '../types';
 import { supabase } from './supabase';
 
 const OWNER_CREDENTIAL_STORAGE_KEY = 'twsilh_owner_cred_v1';
+export const AUTH_SESSION_STORAGE_KEY = 'twsilh_auth_session_v1';
 
 export const OWNER_ACCOUNT_ID = 'OWNER-AHMED';
 export const OWNER_PHONE = '01022628521';
@@ -72,7 +73,7 @@ function hexToBytes(hex: string): Uint8Array {
   return out;
 }
 
-function constantTimeEquals(a: string, b: string): boolean {
+export function constantTimeEquals(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   let diff = 0;
   for (let i = 0; i < a.length; i += 1) {
@@ -139,6 +140,73 @@ export async function verifySecret(
     return constantTimeEquals(computed.hash, expectedHash);
   } catch {
     return false;
+  }
+}
+
+export async function formatPbkdf2Record(password: string): Promise<{
+  salt: string;
+  hash: string;
+  encoded: string;
+}> {
+  const { salt, hash } = await hashSecret(password);
+  return { salt, hash, encoded: `pbkdf2$${salt}$${hash}` };
+}
+
+export async function verifyPasswordAgainstRecord(
+  password: string,
+  record: {
+    passwordSalt?: string;
+    passwordHash?: string;
+    password?: string;
+  }
+): Promise<boolean> {
+  if (!password) return false;
+  if (record.passwordSalt && record.passwordHash) {
+    return verifySecret(password, record.passwordSalt, record.passwordHash);
+  }
+  const rawPwd = typeof record.password === 'string' ? record.password : '';
+  if (!rawPwd) return false;
+  if (rawPwd.startsWith('pbkdf2$')) {
+    const parts = rawPwd.split('$');
+    if (parts.length === 3 && parts[1] && parts[2]) {
+      return verifySecret(password, parts[1], parts[2]);
+    }
+    return false;
+  }
+  return constantTimeEquals(rawPwd, password);
+}
+
+export function saveAuthSessionToStorage(session: AuthSession): void {
+  try {
+    if (session.isAuthenticated) {
+      localStorage.setItem(AUTH_SESSION_STORAGE_KEY, JSON.stringify(session));
+    } else {
+      localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function loadAuthSessionFromStorage(): AuthSession | null {
+  try {
+    const raw = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AuthSession>;
+    if (parsed && parsed.isAuthenticated && parsed.role) {
+      return parsed as AuthSession;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+export function clearAuthSessionStorage(): void {
+  try {
+    localStorage.removeItem(AUTH_SESSION_STORAGE_KEY);
+  } catch {
+    // ignore storage errors
   }
 }
 
