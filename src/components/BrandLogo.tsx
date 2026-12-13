@@ -4,7 +4,7 @@ import { sanitizeBrandLogoUrl } from '../lib/gsheetsSync';
 interface BrandLogoProps {
   logoUrl?: string;
   size?: 'sm' | 'md' | 'lg';
-  theme?: 'dark' | 'light';
+  theme?: 'dark' | 'light' | 'lime';
   showSubtitle?: boolean;
 }
 
@@ -32,7 +32,11 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
   return (
     <div className="inline-flex items-center gap-2.5 shrink-0">
       <div
-        className={`${boxSize} overflow-hidden flex items-center justify-center shrink-0 bg-[#B5F329] text-slate-950 shadow-sm`}
+        className={`${boxSize} overflow-hidden flex items-center justify-center shrink-0 ${
+          theme === 'lime'
+            ? 'bg-[#0F172A] text-[#B5F329] shadow-[0_6px_16px_rgba(11,18,32,0.22)]'
+            : 'bg-[#B5F329] text-slate-950 shadow-sm'
+        }`}
       >
         {!imgFailed ? (
           <img
@@ -65,7 +69,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
         <span
           dir="ltr"
           className={`${titleSize} font-black tracking-tight ${
-            theme === 'dark' ? 'text-white' : 'text-slate-950'
+            theme === 'dark' ? 'text-white' : 'text-[#0F172A]'
           }`}
         >
           Twsilh
@@ -73,7 +77,11 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
         {showSubtitle && (
           <span
             className={`${subtitleSize} font-bold ${
-              theme === 'dark' ? 'text-lime-400' : 'text-slate-600'
+              theme === 'dark'
+                ? 'text-lime-400'
+                : theme === 'lime'
+                ? 'text-[#0F172A]/80'
+                : 'text-slate-600'
             }`}
           >
             إدارة أحمد عبدالحميد

@@ -63,10 +63,13 @@ export interface TwsilaLiveMapProps {
   onQuickGps?: () => void;
   isLocatingGps?: boolean;
   gpsFocusNonce?: number;
-  focusTarget?: { lat: number; lng: number; nonce: number } | null;
+  focusTarget?: { lat: number; lng: number; nonce: number; zoom?: number } | null;
   allowPinDrag?: boolean;
   inDriveFullScreen?: boolean;
-  onSaveCustomPickupLabel?: (customLabel: string) => void;
+  onSaveCustomPickupLabel?: (
+    customLabel: string,
+    centerCoords?: { lat: number; lng: number }
+  ) => void;
 }
 
 function escapeHtml(text: string): string {
@@ -617,12 +620,19 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     }
 
     lastHandledSearchFocusNonceRef.current = focusTarget.nonce;
-    gpsZoomLockUntilRef.current = 0;
+    gpsZoomLockUntilRef.current = Date.now() + 2000;
     searchFlyLockUntilRef.current = Date.now() + 1800;
     lastPinResolvedCoordsRef.current = null;
     lastCenteredKeyRef.current = `search_${focusTarget.lat.toFixed(5)}_${focusTarget.lng.toFixed(5)}`;
 
-    safeFlyTo(map, focusTarget.lat, focusTarget.lng, 16, 0.65, programmaticMoveRef);
+    safeFlyTo(
+      map,
+      focusTarget.lat,
+      focusTarget.lng,
+      focusTarget.zoom ?? 16,
+      0.65,
+      programmaticMoveRef
+    );
   }, [focusTarget]);
 
   // 4. Smoothly Glide & Rotate Online Vehicle Markers along Road Heading
@@ -1270,7 +1280,13 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
                         e.preventDefault();
                         const trimmed = draftPinLabel.trim();
                         if (trimmed && onSaveCustomPickupLabel) {
-                          onSaveCustomPickupLabel(trimmed);
+                          const center = mapInstanceRef.current?.getCenter();
+                          onSaveCustomPickupLabel(
+                            trimmed,
+                            center && isValidLatLng(center.lat, center.lng)
+                              ? { lat: center.lat, lng: center.lng }
+                              : undefined
+                          );
                         }
                         setEditingPinLabel(false);
                       }}

@@ -4,10 +4,12 @@ import { usePWAInstall } from '../hooks/usePWAInstall';
 
 interface PWAInstallButtonProps {
   variant?: 'compact' | 'drawer';
+  tone?: 'lime' | 'dark';
 }
 
 export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
   variant = 'compact',
+  tone = 'lime',
 }) => {
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
   const [showIOSGuide, setShowIOSGuide] = useState(false);
@@ -56,7 +58,11 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           type="button"
           onClick={handleClick}
           title="تثبيت تطبيق Twsilh على الموبايل"
-          className="flex items-center gap-1.5 min-h-[36px] px-2.5 py-1.5 rounded-xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-[11px] font-black shadow-xs whitespace-nowrap shrink-0 cursor-pointer transition-colors"
+          className={`flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl text-[11px] font-black whitespace-nowrap shrink-0 cursor-pointer transition-all ${
+            tone === 'dark'
+              ? 'bg-[#0F172A] hover:bg-slate-800 text-white shadow-[0_8px_18px_-4px_rgba(11,18,32,0.32)]'
+              : 'bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] shadow-xs'
+          }`}
         >
           <Download className="w-3.5 h-3.5 shrink-0" />
           <span>تثبيت التطبيق</span>

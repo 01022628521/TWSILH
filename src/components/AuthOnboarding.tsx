@@ -18,7 +18,6 @@ import {
   RefreshCw,
   ShieldAlert,
   ShieldCheck,
-  Sparkles,
   Upload,
   User,
   UserPlus,
@@ -431,18 +430,23 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   return (
     <div
       dir="rtl"
-      className="min-h-screen bg-[#0B0F19] text-white flex flex-col justify-between"
+      className="min-h-screen bg-[#B5F329] text-[#0B1220] flex flex-col justify-between"
     >
       {/* Top Header */}
-      <header className="border-b border-slate-800/80 bg-[#0B0F19]/95 backdrop-blur-md sticky top-0 z-30">
+      <header className="border-b border-[#0B1220]/10 bg-[#B5F329]/95 backdrop-blur-md sticky top-0 z-30">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-          <BrandLogo logoUrl={settings.brandLogoUrl} size="md" theme="dark" />
+          <BrandLogo
+            logoUrl={settings.brandLogoUrl}
+            size="md"
+            theme="lime"
+            showSubtitle={false}
+          />
           <div className="flex items-center gap-2">
-            <PWAInstallButton variant="compact" />
+            <PWAInstallButton variant="compact" tone="dark" />
             {!isSupabaseConnected && !isSupabaseConnecting && supabaseFallbackReason && (
               <span
                 title={supabaseFallbackReason}
-                className="hidden sm:inline-block text-[10px] font-bold text-amber-300/90 max-w-[260px] truncate"
+                className="hidden sm:inline-block text-[10px] font-bold text-[#0B1220]/80 max-w-[240px] truncate"
               >
                 {supabaseFallbackReason}
               </span>
@@ -453,20 +457,20 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   ? supabaseFallbackReason
                   : undefined
               }
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg text-[11px] font-black border ${
+              className={`inline-flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl text-[11px] font-black border whitespace-nowrap shrink-0 shadow-[0_4px_12px_rgba(11,18,32,0.10)] ${
                 isSupabaseConnected
-                  ? 'bg-emerald-950/90 text-emerald-300 border-emerald-700/60'
+                  ? 'bg-[#A6E226] text-[#0B1220] border-[#0B1220]/20'
                   : isSupabaseConnecting
-                  ? 'bg-amber-950/80 text-amber-300 border-amber-700/60'
-                  : 'bg-slate-900 text-slate-300 border-slate-700'
+                  ? 'bg-amber-200 text-amber-950 border-amber-900/20'
+                  : 'bg-[#0F172A] text-white border-[#0F172A]'
               }`}
             >
-              <Radio className={`w-3 h-3 ${isSupabaseConnected ? 'animate-pulse text-[#B5F329]' : ''}`} />
+              <Radio className="w-3.5 h-3.5 shrink-0" />
               <span>
                 {isSupabaseConnected
-                  ? 'متصل بـ Supabase'
+                  ? 'متصل'
                   : isSupabaseConnecting
-                  ? 'جاري الربط بـ Supabase...'
+                  ? 'جاري الربط...'
                   : 'حفظ محلي احتياطي'}
               </span>
             </span>
@@ -476,48 +480,38 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
       <main className="flex-1 max-w-5xl w-full mx-auto px-4 sm:px-6 py-6 sm:py-10 grid grid-cols-1 lg:grid-cols-12 gap-7 items-center">
         {/* Brand Intro Column */}
-        <section className="lg:col-span-5 space-y-5">
-          <div className="space-y-3">
-            <div className="inline-flex items-center gap-2 px-3 py-1 rounded-lg bg-[#B5F329]/15 border border-[#B5F329]/35 text-[#B5F329] text-xs font-black">
-              <Sparkles className="w-3.5 h-3.5" />
-              <span>إدارة أحمد عبدالحميد · كفر الشيخ</span>
-            </div>
-
-            <h1 className="text-3xl sm:text-4xl font-black leading-tight tracking-tight">
-              تحرك بذكاء مع{' '}
-              <span dir="ltr" className="text-[#B5F329]">
+        <section className="lg:col-span-5 space-y-6">
+          <div className="py-1 sm:py-2">
+            <h1 className="text-4xl sm:text-5xl font-black leading-[1.15] tracking-tight text-[#0B1220] text-center lg:text-right drop-shadow-[0_4px_10px_rgba(11,18,32,0.14)]">
+              تحرك بذكاء مع
+              <span dir="ltr" className="block mt-1">
                 Twsilh
               </span>
             </h1>
-
-            <p className="text-sm text-slate-300 leading-relaxed">
-              منصة المشاوير والتوصيل السريع في جميع مراكز وقرى محافظة كفر الشيخ — تفاوض مباشر على
-              الأجرة، متابعة حية عبر الخريطة، وحسابات محمية برقم الموبايل وكلمة المرور.
-            </p>
           </div>
 
-          <div className="space-y-2.5 text-xs text-slate-300">
-            <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+          <div className="space-y-3 text-xs text-slate-300">
+            <div className="p-4 rounded-[20px] bg-[#0F172A] shadow-[0_14px_28px_-6px_rgba(11,18,32,0.34)] flex items-start gap-3.5">
+              <div className="w-11 h-11 rounded-xl bg-[#B5F329] text-[#0F172A] shadow-[0_4px_12px_rgba(0,0,0,0.22)] flex items-center justify-center shrink-0">
                 <User className="w-5 h-5" />
               </div>
-              <div>
-                <div className="font-black text-white">دخول سريع وآمن للراكب</div>
-                <div className="text-slate-400 mt-0.5 leading-relaxed">
+              <div className="min-w-0">
+                <div className="text-sm font-black text-white">دخول سريع وآمن للراكب</div>
+                <div className="text-slate-300 mt-1 leading-relaxed">
                   سجل دخولك برقم الموبايل وكلمة المرور أو أنشئ حساباً جديداً في ثوانٍ وابدأ طلب مشوارك.
                 </div>
               </div>
             </div>
 
-            <div className="p-3.5 rounded-2xl bg-slate-900/90 border border-slate-800 flex items-start gap-3">
-              <div className="w-10 h-10 rounded-xl bg-slate-800 text-[#B5F329] flex items-center justify-center shrink-0">
+            <div className="p-4 rounded-[20px] bg-[#0F172A] shadow-[0_14px_28px_-6px_rgba(11,18,32,0.34)] flex items-start gap-3.5">
+              <div className="w-11 h-11 rounded-xl bg-[#1E293B] border border-slate-700/70 text-[#B5F329] shadow-[0_4px_12px_rgba(0,0,0,0.24)] flex items-center justify-center shrink-0">
                 <Wallet className="w-5 h-5" />
               </div>
-              <div>
-                <div className="font-black text-white">
+              <div className="min-w-0">
+                <div className="text-sm font-black text-white">
                   رصيد ترحيبي {settings.welcomeBonus || 20} ج.م للكابتن الجديد
                 </div>
-                <div className="text-slate-400 mt-0.5 leading-relaxed">
+                <div className="text-slate-300 mt-1 leading-relaxed">
                   استقبل طلبات منطقتك، قدّم سعرك المناسب، وابدأ فور توثيق رخصتك من الإدارة.
                 </div>
               </div>
@@ -526,7 +520,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
         </section>
 
         {/* Auth Card Column */}
-        <section className="lg:col-span-7 bg-white text-[#0F172A] rounded-3xl p-5 sm:p-7 shadow-2xl border border-slate-200">
+        <section className="lg:col-span-7 bg-white text-[#0F172A] rounded-[28px] p-5 sm:p-7 shadow-[0_18px_40px_-8px_rgba(11,18,32,0.24)] border border-[#0B1220]/10">
           {gateStatus ? (
             /* STATUS GATE SCREEN (pending_approval / suspended / rejected) */
             <div className="space-y-5">
@@ -643,7 +637,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
           ) : (
             <div className="space-y-5">
               {/* 3-Role Selector ("راكب" | "كابتن" | "موظف") */}
-              <div className="grid grid-cols-3 gap-1.5 p-1.5 bg-[#0F172A] rounded-2xl">
+              <div className="grid grid-cols-3 gap-1.5 p-1.5 bg-[#0F172A] rounded-2xl shadow-[0_8px_20px_-4px_rgba(15,23,42,0.28)]">
                 <button
                   type="button"
                   onClick={() => {
@@ -652,7 +646,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   }}
                   className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                     roleTab === 'rider'
-                      ? 'bg-[#B5F329] text-[#0F172A] shadow-sm'
+                      ? 'bg-[#B5F329] text-[#0F172A] shadow-[0_3px_10px_rgba(0,0,0,0.2)]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -668,7 +662,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   }}
                   className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                     roleTab === 'captain'
-                      ? 'bg-[#B5F329] text-[#0F172A] shadow-sm'
+                      ? 'bg-[#B5F329] text-[#0F172A] shadow-[0_3px_10px_rgba(0,0,0,0.2)]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -683,7 +677,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   }}
                   className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
                     roleTab === 'staff'
-                      ? 'bg-[#B5F329] text-[#0F172A] shadow-sm'
+                      ? 'bg-[#B5F329] text-[#0F172A] shadow-[0_3px_10px_rgba(0,0,0,0.2)]'
                       : 'text-slate-300 hover:text-white'
                   }`}
                 >
@@ -695,17 +689,17 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
               {/* TAB 1: RIDER (Login / New Account) */}
               {roleTab === 'rider' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200">
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200 shadow-[0_3px_10px_rgba(15,23,42,0.05)]">
                     <button
                       type="button"
                       onClick={() => {
                         setRiderMode('login');
                         setRiderError(null);
                       }}
-                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                      className={`min-h-[44px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
                         riderMode === 'login'
-                          ? 'bg-[#0F172A] text-[#B5F329]'
-                          : 'text-slate-600 hover:text-[#0F172A]'
+                          ? 'bg-[#0F172A] text-[#B5F329] shadow-[0_4px_12px_rgba(15,23,42,0.22)]'
+                          : 'text-slate-700 hover:text-[#0F172A]'
                       }`}
                     >
                       <Lock className="w-3.5 h-3.5" />
@@ -717,10 +711,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         setRiderMode('register');
                         setRiderError(null);
                       }}
-                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                      className={`min-h-[44px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
                         riderMode === 'register'
-                          ? 'bg-[#0F172A] text-[#B5F329]'
-                          : 'text-slate-600 hover:text-[#0F172A]'
+                          ? 'bg-[#0F172A] text-[#B5F329] shadow-[0_4px_12px_rgba(15,23,42,0.22)]'
+                          : 'text-slate-700 hover:text-[#0F172A]'
                       }`}
                     >
                       <UserPlus className="w-3.5 h-3.5" />
@@ -968,17 +962,17 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
               {/* TAB 2: CAPTAIN (Login / New Account) */}
               {roleTab === 'captain' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200">
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200 shadow-[0_3px_10px_rgba(15,23,42,0.05)]">
                     <button
                       type="button"
                       onClick={() => {
                         setCaptainMode('login');
                         setCaptainRegError(null);
                       }}
-                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                      className={`min-h-[44px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
                         captainMode === 'login'
-                          ? 'bg-[#0F172A] text-[#B5F329]'
-                          : 'text-slate-600 hover:text-[#0F172A]'
+                          ? 'bg-[#0F172A] text-[#B5F329] shadow-[0_4px_12px_rgba(15,23,42,0.22)]'
+                          : 'text-slate-700 hover:text-[#0F172A]'
                       }`}
                     >
                       <Lock className="w-3.5 h-3.5" />
@@ -990,10 +984,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         setCaptainMode('register');
                         setCaptainLoginError(null);
                       }}
-                      className={`min-h-[40px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
+                      className={`min-h-[44px] rounded-lg text-xs font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 whitespace-nowrap ${
                         captainMode === 'register'
-                          ? 'bg-[#0F172A] text-[#B5F329]'
-                          : 'text-slate-600 hover:text-[#0F172A]'
+                          ? 'bg-[#0F172A] text-[#B5F329] shadow-[0_4px_12px_rgba(15,23,42,0.22)]'
+                          : 'text-slate-700 hover:text-[#0F172A]'
                       }`}
                     >
                       <UserPlus className="w-3.5 h-3.5" />
@@ -1483,13 +1477,13 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
               {/* TAB 3: STAFF / ADMIN (Default Phone + Password Login ONLY — creation restricted to Admin Dashboard) */}
               {roleTab === 'staff' && (
                 <div className="space-y-4">
-                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200">
-                    <div className="min-h-[40px] rounded-lg text-xs font-black bg-[#0F172A] text-[#B5F329] flex items-center justify-center gap-1.5">
+                  <div className="grid grid-cols-2 gap-1.5 p-1 bg-[#F4F6F5] rounded-xl border border-slate-200 shadow-[0_3px_10px_rgba(15,23,42,0.05)]">
+                    <div className="min-h-[44px] rounded-lg text-xs font-black bg-[#0F172A] text-[#B5F329] shadow-[0_4px_12px_rgba(15,23,42,0.22)] flex items-center justify-center gap-1.5 whitespace-nowrap">
                       <Lock className="w-3.5 h-3.5" />
                       <span>تسجيل الدخول</span>
                     </div>
                     <div
-                      className="min-h-[40px] rounded-lg text-[11px] font-bold text-slate-400 flex items-center justify-center gap-1 select-none"
+                      className="min-h-[44px] rounded-lg text-[11px] font-bold text-slate-500 flex items-center justify-center gap-1 select-none whitespace-nowrap"
                       title="إنشاء الموظفين يتم من داخل لوحة الإدارة فقط"
                     >
                       <ShieldCheck className="w-3.5 h-3.5" />
@@ -1605,11 +1599,8 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
         </section>
       </main>
 
-      <footer className="border-t border-slate-800/80 py-3.5 px-4 text-center text-[11px] text-slate-400">
-        <span dir="ltr" className="font-bold text-[#B5F329]">
-          Twsilh
-        </span>{' '}
-        · إدارة أحمد عبدالحميد · خدمة المشاوير وتوصيل الطلبات في محافظة كفر الشيخ
+      <footer className="py-5 px-4 text-center text-xs font-bold text-[#0B1220]/80">
+        إدارة أحمد عبدالحميد
       </footer>
     </div>
   );

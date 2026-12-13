@@ -2015,6 +2015,7 @@ export function normalizeArabicText(input: string): string {
     .replace(/ى/g, 'ي')
     .replace(/ؤ/g, 'و')
     .replace(/ئ/g, 'ي')
+    .replace(/[٠-٩]/g, (d) => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
     .replace(/[^\u0621-\u064Aa-z0-9\s]/g, ' ')
     .replace(/\s+/g, ' ')
     .trim();
@@ -2437,10 +2438,11 @@ export function buildImmediateLocalPlace(
 /**
  * Live OSM Nominatim Reverse Geocoding (accept-language=ar&zoom=18&addressdetails=1)
  * cross-checked with the Kafr El-Sheikh local dataset.
- * Formats strictly in Arabic, max 2 parts separated by comma:
- *   1) village / town / city / suburb (e.g. "حامول العرب" or "الحامول" or "كفر الشيخ")
- *   2) road / neighbourhood (optional, with "شارع" -> "ش", e.g. "حامول العرب، ش علي بن أبي طالب")
- * Never includes governorate, country, postal codes, Plus Codes, sector numbers, or English names.
+ * Rules:
+ *   1) Priority for street (`road`) ONLY: abbreviates "شارع" -> "ش" (e.g. "ش المستقبل", "ش علي بن أبي طالب")
+ *      with zero hamlet/quarter/neighbourhood/suburb/village/city prefix or suffix.
+ *   2) Fallback ONLY when no valid `road` is available: main city/town/village
+ *      (e.g. "كفر الشيخ", "الحامول", "حامول العرب") without any ezba/hamlet or admin details.
  */
 export async function reverseGeocodeKfs(
   lat: number,
@@ -2460,46 +2462,43 @@ export async function reverseGeocodeKfs(
 
   const localFallback = buildImmediateLocalPlace(lat, lng, mode);
 
-  const buildConciseArabicName = (
-    localityRaw?: string,
-    streetRaw?: string
+  const buildStreetOrLocalityLabel = (
+    roadRaw?: string,
+    mainLocalityRaw?: string
   ): string | null => {
-    // 1. Primary Locality (village / town / city / suburb)
-    const rawLocalityClean = sanitizeGeoPart(localityRaw)
+    // 1. Priority: Road ONLY (abbreviated "شارع" -> "ش"), ignoring all hamlets/suburbs/localities
+    const firstRoadSegment = roadRaw?.split(',')[0]?.split('،')[0];
+    const cleanRoad = sanitizeGeoPart(firstRoadSegment, true);
+    const isSubLocalityRoad = /^(عزبة|عزبه|نجع|كفر)\b/i.test(cleanRoad);
+    if (
+      isCleanArabicGeoLabel(cleanRoad) &&
+      !isSubLocalityRoad &&
+      !/^(محافظة كفر الشيخ|كفر الشيخ الإدارية|مصر)$/i.test(cleanRoad)
+    ) {
+      return cleanRoad;
+    }
+
+    // 2. Fallback ONLY when no valid `road`: main city / town / village (no hamlet/ezba/suburb)
+    const cleanLocality = sanitizeGeoPart(mainLocalityRaw)
       .replace(/^قرية\s+/, '')
       .replace(/^مدينة\s+/, '')
       .trim();
-    const validLocality =
-      isCleanArabicGeoLabel(rawLocalityClean) &&
-      !isRandomSubHamlet(rawLocalityClean) &&
-      !/^(محافظة كفر الشيخ|مصر)$/i.test(rawLocalityClean)
-        ? rawLocalityClean
-        : withinKfs
-        ? distanceKm <= 4.0 && cleanLocalShort
-          ? cleanLocalShort
-          : centerShortName
-        : '';
 
-    // 2. Road / Neighbourhood (optional, abbreviated "شارع" -> "ش")
-    const firstStreetSegment = streetRaw?.split(',')[0]?.split('،')[0];
-    const cleanStreet = sanitizeGeoPart(firstStreetSegment, true);
-    const validStreet =
-      isCleanArabicGeoLabel(cleanStreet) &&
-      !isRandomSubHamlet(cleanStreet) &&
-      !/^(محافظة كفر الشيخ|كفر الشيخ الإدارية|مصر)$/i.test(cleanStreet) &&
-      (!validLocality || normalizeArabicText(cleanStreet) !== normalizeArabicText(validLocality))
-        ? cleanStreet
-        : '';
+    if (
+      isCleanArabicGeoLabel(cleanLocality) &&
+      !isRandomSubHamlet(cleanLocality) &&
+      !/^(محافظة كفر الشيخ|كفر الشيخ الإدارية|مصر)$/i.test(cleanLocality)
+    ) {
+      return cleanLocality;
+    }
 
-    if (validLocality && validStreet) {
-      return `${validLocality}، ${validStreet}`;
+    if (withinKfs) {
+      if (distanceKm <= 4.0 && cleanLocalShort && !isRandomSubHamlet(cleanLocalShort)) {
+        return cleanLocalShort;
+      }
+      return centerShortName;
     }
-    if (validLocality) {
-      return validLocality;
-    }
-    if (validStreet) {
-      return validStreet;
-    }
+
     return null;
   };
 
@@ -2534,13 +2533,9 @@ export async function reverseGeocodeKfs(
         };
       };
       const addr = data.address || {};
-      const localityCandidate = [
-        addr.village,
-        addr.town,
-        addr.city,
-        addr.suburb,
-        addr.city_district,
-      ].find((candidate) => {
+
+      // Explicitly ignore hamlet, quarter, neighbourhood, suburb
+      const mainLocalityCandidate = [addr.village, addr.town, addr.city].find((candidate) => {
         const clean = sanitizeGeoPart(candidate)
           .replace(/^قرية\s+/, '')
           .replace(/^مدينة\s+/, '')
@@ -2551,15 +2546,8 @@ export async function reverseGeocodeKfs(
           !/^(محافظة كفر الشيخ|كفر الشيخ الإدارية|مصر)$/i.test(clean)
         );
       });
-      const streetCandidate =
-        addr.road ||
-        addr.neighbourhood ||
-        addr.pedestrian ||
-        addr.residential ||
-        addr.quarter ||
-        data.name;
 
-      const nomName = buildConciseArabicName(localityCandidate, streetCandidate);
+      const nomName = buildStreetOrLocalityLabel(addr.road, mainLocalityCandidate);
 
       if (nomName) {
         return {

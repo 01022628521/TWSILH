@@ -14,6 +14,7 @@ import {
   EyeOff,
   Headphones,
   KeyRound,
+  Link2,
   Loader2,
   LogOut,
   MapPin,
@@ -49,6 +50,12 @@ import {
   searchFreeLiveKfsPlaces,
   searchLocalKfsPlaces,
 } from '../data/kfsPlaces';
+import {
+  GPS_UNAVAILABLE_MESSAGE,
+  captureAccurateGpsPosition,
+  isValidCoordinatePair,
+  resolveGoogleMapsLocationInput,
+} from '../lib/locationUtils';
 import { SupabaseRealtimeStatus } from '../lib/supabase';
 import {
   CashChangePreference,
@@ -248,6 +255,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     lat: number;
     lng: number;
     nonce: number;
+    zoom?: number;
   } | null>(null);
   const searchFocusNonceRef = useRef(0);
   const [liveGpsCoords, setLiveGpsCoords] = useState<{ lat: number; lng: number } | null>(null);
@@ -262,6 +270,11 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   } | null>(null);
   const [mapSelectionTarget, setMapSelectionTarget] = useState<'pickup' | 'dropoff'>('pickup');
   const [locationNotice, setLocationNotice] = useState<string | null>(null);
+  const [showGpsMapsInput, setShowGpsMapsInput] = useState(false);
+  const [mapsLinkInput, setMapsLinkInput] = useState('');
+  const [mapsLinkTarget, setMapsLinkTarget] = useState<'pickup' | 'dropoff'>('pickup');
+  const [mapsLinkError, setMapsLinkError] = useState<string | null>(null);
+  const [isResolvingMapsLink, setIsResolvingMapsLink] = useState(false);
 
   // Fare & Trip Preferences
   const [customFare, setCustomFare] = useState<number | null>(null);
@@ -297,7 +310,13 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const searchContainerRef = useRef<HTMLDivElement | null>(null);
   const pickupInputRef = useRef<HTMLInputElement | null>(null);
   const dropoffInputRef = useRef<HTMLInputElement | null>(null);
+  const blurTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const gpsRequestSeqRef = useRef(0);
+  const gpsAbortControllerRef = useRef<AbortController | null>(null);
+  const bestBackgroundGpsRef = useRef<{ accuracy: number; time: number }>({
+    accuracy: Infinity,
+    time: 0,
+  });
   const hasAutoLocatedRef = useRef(false);
 
   const unreadCaptainMessagesCount = useMemo(
@@ -357,9 +376,22 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     if (typeof navigator === 'undefined' || !navigator.geolocation) return;
     const watchId = navigator.geolocation.watchPosition(
       (pos) => {
+        const { latitude, longitude, accuracy } = pos.coords;
+        if (!isValidCoordinatePair(latitude, longitude)) return;
+        const acc =
+          typeof accuracy === 'number' && Number.isFinite(accuracy) && accuracy >= 0
+            ? accuracy
+            : Infinity;
+        const best = bestBackgroundGpsRef.current;
+        if (best.accuracy <= 150 && Date.now() - best.time < 120000 && acc > 250) {
+          return;
+        }
+        if (acc <= best.accuracy || Date.now() - best.time >= 120000) {
+          bestBackgroundGpsRef.current = { accuracy: acc, time: Date.now() };
+        }
         setLiveGpsCoords({
-          lat: pos.coords.latitude,
-          lng: pos.coords.longitude,
+          lat: latitude,
+          lng: longitude,
         });
       },
       () => {
@@ -369,30 +401,36 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     );
     return () => {
       navigator.geolocation.clearWatch(watchId);
+      gpsAbortControllerRef.current?.abort();
+      if (blurTimeoutRef.current) {
+        clearTimeout(blurTimeoutRef.current);
+      }
     };
   }, []);
 
-  // Instant Local + Live Photon/Nominatim Geocoding Search bounded to Kafr El Sheikh
+  // Instant Local + Live Nominatim Geocoding Search bounded to Kafr El Sheikh
   const activeQuery =
     activeField === 'pickup'
       ? pickupQuery
       : activeField === 'dropoff'
       ? dropoffQuery
       : '';
+  const trimmedActiveQuery = activeQuery.trim();
+  const showSuggestionsDropdown = Boolean(activeField && trimmedActiveQuery.length >= 1);
 
   useEffect(() => {
-    const trimmed = activeQuery.trim();
-    if (!activeField || trimmed.length < 2) {
+    if (!activeField || trimmedActiveQuery.length < 2) {
       setLiveSearchResults([]);
       setIsSearchingPhoton(false);
       return;
     }
 
+    setLiveSearchResults([]);
     const controller = new AbortController();
     setIsSearchingPhoton(true);
     const timer = setTimeout(async () => {
       try {
-        const results = await searchFreeLiveKfsPlaces(trimmed, controller.signal);
+        const results = await searchFreeLiveKfsPlaces(trimmedActiveQuery, controller.signal);
         if (!controller.signal.aborted) {
           setLiveSearchResults(results);
         }
@@ -409,12 +447,12 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       clearTimeout(timer);
       controller.abort();
     };
-  }, [activeField, activeQuery]);
+  }, [activeField, trimmedActiveQuery]);
 
   const activeSuggestions = useMemo(() => {
-    if (!activeField) return [];
-    const localHits = searchLocalKfsPlaces(activeQuery, 8);
-    if (activeQuery.trim().length < 2 || liveSearchResults.length === 0) {
+    if (!activeField || trimmedActiveQuery.length < 1) return [];
+    const localHits = searchLocalKfsPlaces(trimmedActiveQuery, 8);
+    if (trimmedActiveQuery.length < 2 || liveSearchResults.length === 0) {
       return localHits;
     }
     const seen = new Set(localHits.map((h) => h.id));
@@ -426,7 +464,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       }
     }
     return merged.slice(0, 12);
-  }, [activeField, activeQuery, liveSearchResults]);
+  }, [activeField, trimmedActiveQuery, liveSearchResults]);
 
   // Effective locations: explicit selection OR seamless resolution of ANY free-text typed address
   const effectivePickupPlace = useMemo<KfsPlaceSuggestion | null>(() => {
@@ -488,86 +526,144 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     effectivePickupPlace && effectiveDropoffPlace && routeEstimate
   );
 
-  const handleUseCurrentLocation = () => {
+  const handleUseCurrentLocation = async () => {
+    gpsAbortControllerRef.current?.abort();
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    gpsAbortControllerRef.current = controller;
+
     setLocationNotice(null);
     setFareError(null);
     setIsLocatingGps(true);
     const reqSeq = ++gpsRequestSeqRef.current;
 
-    const handleGpsError = (err?: GeolocationPositionError | null, customMessage?: string) => {
+    try {
+      const gpsResult = await captureAccurateGpsPosition({
+        signal: controller?.signal,
+      });
       if (gpsRequestSeqRef.current !== reqSeq) return;
-      setIsLocatingGps(false);
+
+      const { lat: latitude, lng: longitude, accuracy, isWeakAccuracy } = gpsResult;
+      bestBackgroundGpsRef.current = { accuracy, time: Date.now() };
+
+      // Sync real captured GPS coordinates, pickupCoords, pin marker, and map zoom-17
+      const immediatePlace = buildImmediateLocalPlace(latitude, longitude, 'gps');
+      setLiveGpsCoords({ lat: latitude, lng: longitude });
+      setPickupCoords({ lat: latitude, lng: longitude });
+      setPickupPlace(immediatePlace);
+      setPickupQuery(immediatePlace.name);
+      setActiveField(null);
       setMapSelectionTarget('pickup');
-      if (customMessage) {
-        setLocationNotice(customMessage);
-        return;
-      }
-      if (err?.code === 1) {
-        setLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
-      } else if (err?.code === 2 || err?.code === 3) {
+      setCustomFare(null);
+      setGpsFocusNonce((n) => n + 1);
+
+      if (!isWithinKafrElSheikh(latitude, longitude)) {
         setLocationNotice(
-          'يرجى تفعيل الـ GPS والسماح بالوصول للموقع (تعذر التقاط إشارة GPS دقيقة حالياً).'
+          'تم تحديد موقعك الفعلي على الخريطة بدقة (تنبيه: موقعك الحالي خارج حدود محافظة كفر الشيخ).'
+        );
+      } else if (isWeakAccuracy) {
+        setLocationNotice(
+          'تم التقاط أقرب إشارة موقع متاحة بدقة محدودة — يمكنك تحريك الدبوس أو لصق رابط Google Maps لضبط مكانك بدقة.'
         );
       } else {
-        setLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
+        setLocationNotice(null);
       }
-    };
 
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      handleGpsError(null, 'يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
-      return;
+      // Reverse-geocode exact coordinates in Arabic (Nominatim zoom=18)
+      const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
+      if (gpsRequestSeqRef.current !== reqSeq) return;
+      const exactPlace: KfsPlaceSuggestion = {
+        ...resolved,
+        lat: latitude,
+        lng: longitude,
+      };
+      setPickupPlace(exactPlace);
+      setPickupCoords({ lat: latitude, lng: longitude });
+      setPickupQuery(exactPlace.name);
+    } catch (err) {
+      if (gpsRequestSeqRef.current !== reqSeq) return;
+      if (err instanceof Error && err.message === 'GPS_ABORTED') return;
+      setMapSelectionTarget('pickup');
+      setLocationNotice(GPS_UNAVAILABLE_MESSAGE);
+    } finally {
+      if (gpsRequestSeqRef.current === reqSeq) {
+        setIsLocatingGps(false);
+      }
     }
+  };
 
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        if (gpsRequestSeqRef.current !== reqSeq) return;
-        const { latitude, longitude } = pos.coords;
-        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-          handleGpsError(null);
-          return;
-        }
+  const handleApplyGoogleMapsLink = async () => {
+    setMapsLinkError(null);
+    setIsResolvingMapsLink(true);
+    const target = mapsLinkTarget;
+    try {
+      const parsed = await resolveGoogleMapsLocationInput(mapsLinkInput);
+      if (!parsed.ok) {
+        setMapsLinkError(
+          parsed.error || 'تعذّر قراءة الإحداثيات من الرابط أو النص المدخل.'
+        );
+        return;
+      }
 
-        // Immediately sync real GPS coordinates, pickupCoords, pin marker, and map zoom-17
-        const immediatePlace = buildImmediateLocalPlace(latitude, longitude, 'gps');
-        setLiveGpsCoords({ lat: latitude, lng: longitude });
-        setPickupCoords({ lat: latitude, lng: longitude });
-        setPickupPlace(immediatePlace);
-        setPickupQuery(immediatePlace.name);
-        setMapSelectionTarget('pickup');
-        setCustomFare(null);
-        setGpsFocusNonce((n) => n + 1);
+      const lat = parsed.lat;
+      const lng = parsed.lng;
+      if (!isValidCoordinatePair(lat, lng)) {
+        setMapsLinkError('الإحداثيات المستخرجة غير صالحة.');
+        return;
+      }
+      gpsAbortControllerRef.current?.abort();
+      const reqSeq = ++gpsRequestSeqRef.current;
 
-        if (!isWithinKafrElSheikh(latitude, longitude)) {
-          setLocationNotice(
-            'تم تحديد موقعك الفعلي على الخريطة بدقة (تنبيه: موقعك الحالي خارج حدود محافظة كفر الشيخ).'
-          );
-        } else {
-          setLocationNotice(null);
-        }
+      const immediate = buildImmediateLocalPlace(lat, lng, 'pin');
+      if (target === 'pickup') {
+        setPickupPlace(immediate);
+        setPickupCoords({ lat, lng });
+        setPickupQuery(immediate.name);
+      } else {
+        setDropoffPlace(immediate);
+        setDropoffQuery(immediate.name);
+      }
 
-        // Reverse-geocode exact coordinates in Arabic (Nominatim zoom=18) + smart village/markaz formatting
-        try {
-          const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
-          if (gpsRequestSeqRef.current !== reqSeq) return;
-          const exactPlace: KfsPlaceSuggestion = {
-            ...resolved,
-            lat: latitude,
-            lng: longitude,
-          };
-          setPickupPlace(exactPlace);
-          setPickupCoords({ lat: latitude, lng: longitude });
-          setPickupQuery(exactPlace.name);
-        } finally {
-          if (gpsRequestSeqRef.current === reqSeq) {
-            setIsLocatingGps(false);
-          }
-        }
-      },
-      (err) => {
-        handleGpsError(err);
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-    );
+      setMapSelectionTarget(target);
+      setMapFocusTarget({
+        lat,
+        lng,
+        nonce: ++searchFocusNonceRef.current,
+        zoom: 17,
+      });
+      setActiveField(null);
+      setCustomFare(null);
+      setFareError(null);
+      setMapsLinkError(null);
+      setMapsLinkInput('');
+      setShowGpsMapsInput(false);
+
+      if (!isWithinKafrElSheikh(lat, lng)) {
+        setLocationNotice(
+          'تم تحديد الموقع من الرابط (تنبيه: هذه الإحداثيات خارج حدود محافظة كفر الشيخ).'
+        );
+      } else {
+        setLocationNotice(null);
+      }
+
+      const resolved = await reverseGeocodeKfs(lat, lng, 'pin');
+      if (gpsRequestSeqRef.current !== reqSeq) return;
+      const exactPlace: KfsPlaceSuggestion = {
+        ...resolved,
+        lat,
+        lng,
+      };
+      if (target === 'pickup') {
+        setPickupPlace(exactPlace);
+        setPickupCoords({ lat, lng });
+        setPickupQuery(exactPlace.name);
+      } else {
+        setDropoffPlace(exactPlace);
+        setDropoffQuery(exactPlace.name);
+      }
+    } finally {
+      setIsResolvingMapsLink(false);
+    }
   };
 
   // Trigger high-precision GPS automatically on first Rider Home Screen open
@@ -580,14 +676,26 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
-  const handleSaveCustomPickupLabel = (customLabel: string) => {
+  const handleSaveCustomPickupLabel = (
+    customLabel: string,
+    centerCoords?: { lat: number; lng: number }
+  ) => {
     const trimmed = customLabel.trim();
     if (!trimmed) return;
-    const base = effectivePickupPlace || buildImmediateLocalPlace(
-      liveGpsCoords?.lat ?? 31.1107,
-      liveGpsCoords?.lng ?? 30.9388,
-      'pin'
-    );
+    const base =
+      effectivePickupPlace ||
+      (centerCoords && isValidCoordinatePair(centerCoords.lat, centerCoords.lng)
+        ? buildImmediateLocalPlace(centerCoords.lat, centerCoords.lng, 'pin')
+        : liveGpsCoords && isValidCoordinatePair(liveGpsCoords.lat, liveGpsCoords.lng)
+        ? buildImmediateLocalPlace(liveGpsCoords.lat, liveGpsCoords.lng, 'pin')
+        : null);
+
+    if (!base) {
+      setPickupQuery(trimmed);
+      setLocationNotice('حرّك الخريطة أو اضغط «موقعي» لتثبيت الإحداثيات بدقة.');
+      return;
+    }
+
     const updated: KfsPlaceSuggestion = {
       ...base,
       name: trimmed,
@@ -600,6 +708,10 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   };
 
   const handleSelectSuggestion = (place: KfsPlaceSuggestion) => {
+    if (blurTimeoutRef.current) {
+      clearTimeout(blurTimeoutRef.current);
+      blurTimeoutRef.current = null;
+    }
     gpsRequestSeqRef.current += 1;
     setMapFocusTarget({
       lat: place.lat,
@@ -610,15 +722,15 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       setPickupPlace(place);
       setPickupCoords({ lat: place.lat, lng: place.lng });
       setPickupQuery(place.name);
-      if (!effectiveDropoffPlace) {
-        setActiveField('dropoff');
+      setActiveField(null);
+      if (!effectiveDropoffPlace && !dropoffQuery.trim()) {
         setTimeout(() => dropoffInputRef.current?.focus(), 20);
-      } else {
-        setActiveField(null);
       }
     } else if (activeField === 'dropoff') {
       setDropoffPlace(place);
       setDropoffQuery(place.name);
+      setActiveField(null);
+    } else {
       setActiveField(null);
     }
     setCustomFare(null);
@@ -627,6 +739,10 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   };
 
   const handleConfirmCustomTypedText = () => {
+    if (blurTimeoutRef.current) {
+      clearTimeout(blurTimeoutRef.current);
+      blurTimeoutRef.current = null;
+    }
     gpsRequestSeqRef.current += 1;
     if (activeField === 'pickup') {
       const resolved = resolveCustomTypedLocation(pickupQuery, {
@@ -642,12 +758,10 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
         lng: resolved.lng,
         nonce: ++searchFocusNonceRef.current,
       });
-      if (!effectiveDropoffPlace) {
-        setActiveField('dropoff');
+      setActiveField(null);
+      if (!effectiveDropoffPlace && !dropoffQuery.trim()) {
         setMapSelectionTarget('dropoff');
         setTimeout(() => dropoffInputRef.current?.focus(), 20);
-      } else {
-        setActiveField(null);
       }
     } else if (activeField === 'dropoff') {
       const resolved = resolveCustomTypedLocation(dropoffQuery, {
@@ -1104,16 +1218,32 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                         : effectiveDropoffPlace?.name || 'حرّك الدبوس فوق وجهتك'}
                     </div>
                   </div>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setMapPickBanner(null);
-                      setShowDestinationSheet(true);
-                    }}
-                    className="h-10 px-4 rounded-xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-xs font-black shrink-0 cursor-pointer"
-                  >
-                    تأكيد النقطة
-                  </button>
+                  <div className="flex items-center gap-1.5 shrink-0">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapsLinkTarget(mapPickBanner);
+                        setMapsLinkError(null);
+                        setShowGpsMapsInput(true);
+                        setMapPickBanner(null);
+                        setShowDestinationSheet(true);
+                      }}
+                      className="h-10 px-3 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0F172A] text-[11px] font-black flex items-center gap-1 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
+                      <span>رابط Google Maps</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapPickBanner(null);
+                        setShowDestinationSheet(true);
+                      }}
+                      className="h-10 px-4 rounded-xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-xs font-black shrink-0 cursor-pointer"
+                    >
+                      تأكيد النقطة
+                    </button>
+                  </div>
                 </div>
               </div>
             </div>
@@ -1127,8 +1257,32 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                 </div>
 
                 {locationNotice && !activeRequest && (
-                  <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] font-bold text-amber-900">
-                    {locationNotice}
+                  <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] font-bold text-amber-900 space-y-1.5">
+                    <div>{locationNotice}</div>
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleUseCurrentLocation}
+                        disabled={isLocatingGps}
+                        className="h-7 px-2.5 rounded-lg bg-amber-200/80 hover:bg-amber-300/80 text-amber-950 text-[10px] font-black flex items-center gap-1 cursor-pointer"
+                      >
+                        <Crosshair className="w-3 h-3" />
+                        <span>إعادة محاولة GPS</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setMapsLinkTarget('pickup');
+                          setMapsLinkError(null);
+                          setShowGpsMapsInput(true);
+                          setShowDestinationSheet(true);
+                        }}
+                        className="h-7 px-2.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-[#0F172A] text-[10px] font-black flex items-center gap-1 cursor-pointer"
+                      >
+                        <Link2 className="w-3 h-3" />
+                        <span>لصق رابط Google Maps</span>
+                      </button>
+                    </div>
                   </div>
                 )}
 
@@ -2227,8 +2381,23 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                     type="text"
                     value={pickupQuery}
                     onFocus={() => {
+                      if (blurTimeoutRef.current) {
+                        clearTimeout(blurTimeoutRef.current);
+                        blurTimeoutRef.current = null;
+                      }
                       setActiveField('pickup');
                       setMapSelectionTarget('pickup');
+                    }}
+                    onBlur={() => {
+                      if (blurTimeoutRef.current) clearTimeout(blurTimeoutRef.current);
+                      blurTimeoutRef.current = setTimeout(() => {
+                        setActiveField((prev) => (prev === 'pickup' ? null : prev));
+                      }, 120);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setActiveField(null);
+                      }
                     }}
                     onChange={(e) => {
                       gpsRequestSeqRef.current += 1;
@@ -2296,8 +2465,23 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                     type="text"
                     value={dropoffQuery}
                     onFocus={() => {
+                      if (blurTimeoutRef.current) {
+                        clearTimeout(blurTimeoutRef.current);
+                        blurTimeoutRef.current = null;
+                      }
                       setActiveField('dropoff');
                       setMapSelectionTarget('dropoff');
+                    }}
+                    onBlur={() => {
+                      if (blurTimeoutRef.current) clearTimeout(blurTimeoutRef.current);
+                      blurTimeoutRef.current = setTimeout(() => {
+                        setActiveField((prev) => (prev === 'dropoff' ? null : prev));
+                      }, 120);
+                    }}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Escape') {
+                        setActiveField(null);
+                      }
                     }}
                     onChange={(e) => {
                       setDropoffQuery(e.target.value);
@@ -2337,60 +2521,186 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                     <span>الخريطة</span>
                   </button>
                 </div>
-              </div>
 
-              {/* Autocomplete Suggestions */}
-              {activeField && (
-                <div className="rounded-2xl border border-slate-200 bg-white shadow-lg overflow-hidden divide-y divide-slate-100 max-h-52 overflow-y-auto">
-                  <div className="px-3 py-1.5 bg-slate-50 flex items-center justify-between text-[11px] font-bold text-slate-600">
-                    <span className="flex items-center gap-1">
-                      <Search className="w-3 h-3" />
+                {locationNotice && (
+                  <div className="rounded-xl bg-amber-50 border border-amber-200 px-3 py-2 text-[11px] font-bold text-amber-900">
+                    {locationNotice}
+                  </div>
+                )}
+
+                {/* Collapsible Google Maps Link / Coordinates Input */}
+                <div className="pt-0.5 space-y-2">
+                  <div className="flex items-center justify-between gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setMapsLinkTarget(activeField || mapSelectionTarget || 'pickup');
+                        setMapsLinkError(null);
+                        setShowGpsMapsInput((v) => !v);
+                      }}
+                      className="text-[11px] font-black text-[#4D7805] hover:text-[#0F172A] flex items-center gap-1 cursor-pointer"
+                    >
+                      <Link2 className="w-3.5 h-3.5" />
                       <span>
-                        {activeQuery.trim()
-                          ? `نتائج البحث لـ "${activeQuery.trim()}"`
-                          : 'أماكن ومعالم شائعة في كفر الشيخ'}
+                        {showGpsMapsInput
+                          ? 'إخفاء لصق رابط Google Maps'
+                          : 'أو الصق رابط Google Maps / إحداثيات (lat,lng)'}
                       </span>
-                    </span>
-                    {isSearchingPhoton && <Loader2 className="w-3 h-3 animate-spin" />}
+                    </button>
                   </div>
 
-                  {activeQuery.trim().length >= 2 && (
+                  {showGpsMapsInput && (
+                    <div className="rounded-2xl bg-[#F4F6F5] border border-slate-200 p-2.5 space-y-2">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-[10px] font-black text-slate-600 shrink-0">
+                          تحديد:
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setMapsLinkTarget('pickup')}
+                          className={`h-7 px-2.5 rounded-lg text-[10px] font-black cursor-pointer transition-colors ${
+                            mapsLinkTarget === 'pickup'
+                              ? 'bg-[#B5F329] text-[#0F172A] border border-[#0F172A]/20'
+                              : 'bg-white text-slate-600 border border-slate-200'
+                          }`}
+                        >
+                          نقطة الانطلاق (من)
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setMapsLinkTarget('dropoff')}
+                          className={`h-7 px-2.5 rounded-lg text-[10px] font-black cursor-pointer transition-colors ${
+                            mapsLinkTarget === 'dropoff'
+                              ? 'bg-[#0F172A] text-[#B5F329]'
+                              : 'bg-white text-slate-600 border border-slate-200'
+                          }`}
+                        >
+                          الوجهة (إلى)
+                        </button>
+                      </div>
+
+                      <div className="flex items-center gap-1.5">
+                        <input
+                          type="text"
+                          dir="ltr"
+                          value={mapsLinkInput}
+                          onChange={(e) => {
+                            setMapsLinkInput(e.target.value);
+                            setMapsLinkError(null);
+                          }}
+                          onKeyDown={(e) => {
+                            if (e.key === 'Enter') {
+                              e.preventDefault();
+                              handleApplyGoogleMapsLink();
+                            }
+                          }}
+                          placeholder="https://maps.google.com/?q=31.1107,30.9388"
+                          className="flex-1 min-w-0 h-9 px-2.5 rounded-xl border border-slate-300 bg-white text-xs font-mono-num text-[#0F172A] placeholder:text-slate-400 focus:outline-none focus:border-[#0F172A]"
+                        />
+                        <button
+                          type="button"
+                          onClick={handleApplyGoogleMapsLink}
+                          disabled={isResolvingMapsLink}
+                          className="h-9 px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#B5F329] text-[11px] font-black flex items-center gap-1 shrink-0 cursor-pointer"
+                        >
+                          {isResolvingMapsLink ? (
+                            <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                          ) : (
+                            <span>تطبيق</span>
+                          )}
+                        </button>
+                      </div>
+
+                      {mapsLinkError && (
+                        <p className="text-[11px] font-bold text-rose-600 leading-snug">
+                          {mapsLinkError}
+                        </p>
+                      )}
+                    </div>
+                  )}
+                </div>
+              </div>
+
+              {/* Autocomplete Suggestions (Hidden by default until user types >= 1 char or focuses a populated field) */}
+              {showSuggestionsDropdown && activeField && (
+                <div
+                  onMouseDown={(e) => e.preventDefault()}
+                  className="rounded-2xl border border-slate-200 bg-white shadow-lg overflow-hidden divide-y divide-slate-100 max-h-52 overflow-y-auto"
+                >
+                  {activeSuggestions.length > 0 ? (
+                    <>
+                      <div className="px-3 py-1.5 bg-slate-50 flex items-center justify-between text-[11px] font-bold text-slate-600">
+                        <span className="flex items-center gap-1">
+                          <Search className="w-3 h-3" />
+                          <span>نتائج البحث لـ «{trimmedActiveQuery}»</span>
+                        </span>
+                        {isSearchingPhoton && <Loader2 className="w-3 h-3 animate-spin" />}
+                      </div>
+
+                      {trimmedActiveQuery.length >= 2 && (
+                        <button
+                          type="button"
+                          onClick={handleConfirmCustomTypedText}
+                          className="w-full px-3 py-2.5 bg-[#B5F329]/20 hover:bg-[#B5F329]/35 text-right flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <span className="w-7 h-7 rounded-lg bg-[#0F172A] text-[#B5F329] flex items-center justify-center shrink-0">
+                            <CheckCircle2 className="w-4 h-4" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-black text-[#0F172A] truncate">
+                              اعتماد العنوان: «{trimmedActiveQuery}»
+                            </div>
+                          </div>
+                        </button>
+                      )}
+
+                      {activeSuggestions.map((item) => (
+                        <button
+                          key={item.id}
+                          type="button"
+                          onClick={() => handleSelectSuggestion(item)}
+                          className="w-full px-3 py-2.5 text-right hover:bg-[#B5F329]/15 flex items-center gap-2.5 cursor-pointer"
+                        >
+                          <span className="w-7 h-7 rounded-lg bg-slate-100 text-[#0F172A] flex items-center justify-center shrink-0">
+                            <MapPin className="w-3.5 h-3.5" />
+                          </span>
+                          <div className="min-w-0 flex-1">
+                            <div className="text-xs font-extrabold text-[#0F172A] truncate">
+                              {item.name}
+                            </div>
+                            <div className="text-[11px] text-slate-500 truncate">
+                              {item.subtitle}
+                            </div>
+                          </div>
+                        </button>
+                      ))}
+                    </>
+                  ) : isSearchingPhoton ? (
+                    <div className="px-3 py-2.5 flex items-center gap-2 text-[11px] font-bold text-slate-500">
+                      <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0F172A] shrink-0" />
+                      <span>جاري البحث عن أماكن مطابقة...</span>
+                    </div>
+                  ) : (
                     <button
                       type="button"
-                      onClick={handleConfirmCustomTypedText}
-                      className="w-full px-3 py-2.5 bg-[#B5F329]/20 hover:bg-[#B5F329]/35 text-right flex items-center gap-2.5 cursor-pointer"
+                      onClick={() => {
+                        const target = activeField;
+                        setActiveField(null);
+                        setMapSelectionTarget(target);
+                        setShowDestinationSheet(false);
+                        setMapPickBanner(target);
+                      }}
+                      className="w-full px-3 py-2.5 text-right hover:bg-slate-50 flex items-center justify-between gap-2 text-[11px] font-bold text-slate-600 cursor-pointer"
                     >
-                      <span className="w-7 h-7 rounded-lg bg-[#0F172A] text-[#B5F329] flex items-center justify-center shrink-0">
-                        <CheckCircle2 className="w-4 h-4" />
+                      <span className="flex items-center gap-1.5">
+                        <MapPin className="w-3.5 h-3.5 text-[#4D7805] shrink-0" />
+                        <span>لا توجد نتائج مطابقة، يمكنك الاختيار من الخريطة</span>
                       </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-black text-[#0F172A] truncate">
-                          اعتماد العنوان: «{activeQuery.trim()}»
-                        </div>
-                      </div>
+                      <span className="text-[10px] font-black text-[#0F172A] underline shrink-0">
+                        فتح الخريطة
+                      </span>
                     </button>
                   )}
-
-                  {activeSuggestions.map((item) => (
-                    <button
-                      key={item.id}
-                      type="button"
-                      onClick={() => handleSelectSuggestion(item)}
-                      className="w-full px-3 py-2.5 text-right hover:bg-[#B5F329]/15 flex items-center gap-2.5 cursor-pointer"
-                    >
-                      <span className="w-7 h-7 rounded-lg bg-slate-100 text-[#0F172A] flex items-center justify-center shrink-0">
-                        <MapPin className="w-3.5 h-3.5" />
-                      </span>
-                      <div className="min-w-0 flex-1">
-                        <div className="text-xs font-extrabold text-[#0F172A] truncate">
-                          {item.name}
-                        </div>
-                        <div className="text-[11px] text-slate-500 truncate">
-                          {item.subtitle}
-                        </div>
-                      </div>
-                    </button>
-                  ))}
                 </div>
               )}
 

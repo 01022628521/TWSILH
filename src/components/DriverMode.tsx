@@ -11,6 +11,7 @@ import {
   EyeOff,
   Headphones,
   KeyRound,
+  Link2,
   Loader2,
   LogOut,
   MapPin,
@@ -48,6 +49,12 @@ import {
   isWithinKafrElSheikh,
   reverseGeocodeKfs,
 } from '../data/kfsPlaces';
+import {
+  GPS_UNAVAILABLE_MESSAGE,
+  captureAccurateGpsPosition,
+  isValidCoordinatePair,
+  resolveGoogleMapsLocationInput,
+} from '../lib/locationUtils';
 import {
   KFS_ADMIN_CENTERS_VECTOR,
   KfsZoneNode,
@@ -226,11 +233,22 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const [showCaptainMapPicker, setShowCaptainMapPicker] = useState(false);
   const [isLocatingCaptainGps, setIsLocatingCaptainGps] = useState(false);
   const [captainGpsFocusNonce, setCaptainGpsFocusNonce] = useState(0);
+  const [captainFocusTarget, setCaptainFocusTarget] = useState<{
+    lat: number;
+    lng: number;
+    nonce: number;
+    zoom?: number;
+  } | null>(null);
+  const captainFocusNonceRef = useRef(0);
   const [liveCaptainGpsCoords, setLiveCaptainGpsCoords] = useState<{
     lat: number;
     lng: number;
   } | null>(null);
   const [captainLocationNotice, setCaptainLocationNotice] = useState<string | null>(null);
+  const [showCaptainMapsInput, setShowCaptainMapsInput] = useState(false);
+  const [captainMapsLinkInput, setCaptainMapsLinkInput] = useState('');
+  const [captainMapsLinkError, setCaptainMapsLinkError] = useState<string | null>(null);
+  const [isResolvingCaptainMapsLink, setIsResolvingCaptainMapsLink] = useState(false);
   const [captainOsrmRoute, setCaptainOsrmRoute] = useState<{
     key: string;
     distanceKm: number;
@@ -243,6 +261,12 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   onUpdateLocationRef.current = onUpdateDriverLocation;
   const currentDriverIdRef = useRef(currentDriver.id);
   currentDriverIdRef.current = currentDriver.id;
+  const captainGpsSeqRef = useRef(0);
+  const captainGpsAbortRef = useRef<AbortController | null>(null);
+  const bestCaptainGpsRef = useRef<{ accuracy: number; time: number }>({
+    accuracy: Infinity,
+    time: 0,
+  });
   const lastGpsSyncRef = useRef<{ time: number; lat: number; lng: number }>({
     time: 0,
     lat: 0,
@@ -256,7 +280,21 @@ export const DriverMode: React.FC<DriverModeProps> = ({
 
     const watchId = navigator.geolocation.watchPosition(
       async (pos) => {
-        const { latitude, longitude } = pos.coords;
+        const { latitude, longitude, accuracy } = pos.coords;
+        if (!isValidCoordinatePair(latitude, longitude)) return;
+
+        const acc =
+          typeof accuracy === 'number' && Number.isFinite(accuracy) && accuracy >= 0
+            ? accuracy
+            : Infinity;
+        const best = bestCaptainGpsRef.current;
+        if (best.accuracy <= 150 && Date.now() - best.time < 120000 && acc > 250) {
+          return;
+        }
+        if (acc <= best.accuracy || Date.now() - best.time >= 120000) {
+          bestCaptainGpsRef.current = { accuracy: acc, time: Date.now() };
+        }
+
         setLiveCaptainGpsCoords({ lat: latitude, lng: longitude });
         if (!isWithinKafrElSheikh(latitude, longitude)) return;
 
@@ -282,13 +320,14 @@ export const DriverMode: React.FC<DriverModeProps> = ({
         );
       },
       () => {
-        // Fallback: captain can use manual "تحديد مكاني على الخريطة" if GPS is disabled
+        // Fallback: captain can use manual "تحديد مكاني على الخريطة" or Google Maps link if GPS is disabled
       },
-      { enableHighAccuracy: true, maximumAge: 5000, timeout: 15000 }
+      { enableHighAccuracy: true, maximumAge: 0, timeout: 15000 }
     );
 
     return () => {
       navigator.geolocation.clearWatch(watchId);
+      captainGpsAbortRef.current?.abort();
     };
   }, [currentDriver.isOnline, currentDriver.id]);
 
@@ -443,58 +482,125 @@ export const DriverMode: React.FC<DriverModeProps> = ({
     }
   };
 
-  const handleCaptainGps = () => {
+  const handleCaptainGps = async () => {
+    captainGpsAbortRef.current?.abort();
+    const controller =
+      typeof AbortController !== 'undefined' ? new AbortController() : null;
+    captainGpsAbortRef.current = controller;
+
     setCaptainLocationNotice(null);
-    if (typeof navigator === 'undefined' || !navigator.geolocation) {
-      setCaptainLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
-      return;
-    }
     setIsLocatingCaptainGps(true);
-    navigator.geolocation.getCurrentPosition(
-      async (pos) => {
-        const { latitude, longitude } = pos.coords;
-        if (!Number.isFinite(latitude) || !Number.isFinite(longitude)) {
-          setIsLocatingCaptainGps(false);
-          setCaptainLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
-          return;
-        }
+    const reqSeq = ++captainGpsSeqRef.current;
 
-        const immediate = buildImmediateLocalPlace(latitude, longitude, 'gps');
-        setLiveCaptainGpsCoords({ lat: latitude, lng: longitude });
-        setCaptainGpsFocusNonce((n) => n + 1);
-        onUpdateDriverLocation(currentDriver.id, {
-          zoneId: immediate.id,
-          zoneName: immediate.name,
-          centerName: immediate.centerName,
-          lat: latitude,
-          lng: longitude,
-        });
+    try {
+      const gpsResult = await captureAccurateGpsPosition({
+        signal: controller?.signal,
+      });
+      if (captainGpsSeqRef.current !== reqSeq) return;
 
-        if (!isWithinKafrElSheikh(latitude, longitude)) {
-          setCaptainLocationNotice(
-            'تم تحديد موقعك الفعلي على الخريطة (تنبيه: موقعك خارج حدود كفر الشيخ).'
-          );
-        }
+      const { lat: latitude, lng: longitude, accuracy, isWeakAccuracy } = gpsResult;
+      bestCaptainGpsRef.current = { accuracy, time: Date.now() };
 
-        try {
-          const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
-          onUpdateDriverLocation(currentDriver.id, {
-            zoneId: resolved.id,
-            zoneName: resolved.name,
-            centerName: resolved.centerName,
-            lat: latitude,
-            lng: longitude,
-          });
-        } finally {
-          setIsLocatingCaptainGps(false);
-        }
-      },
-      () => {
+      const immediate = buildImmediateLocalPlace(latitude, longitude, 'gps');
+      setLiveCaptainGpsCoords({ lat: latitude, lng: longitude });
+      setCaptainGpsFocusNonce((n) => n + 1);
+      onUpdateDriverLocation(currentDriver.id, {
+        zoneId: immediate.id,
+        zoneName: immediate.name,
+        centerName: immediate.centerName,
+        lat: latitude,
+        lng: longitude,
+      });
+
+      if (!isWithinKafrElSheikh(latitude, longitude)) {
+        setCaptainLocationNotice(
+          'تم تحديد موقعك الفعلي على الخريطة (تنبيه: موقعك خارج حدود كفر الشيخ).'
+        );
+      } else if (isWeakAccuracy) {
+        setCaptainLocationNotice(
+          'دقة إشارة الموقع ضعيفة نسبياً — يمكنك تحريك الدبوس أو لصق رابط Google Maps.'
+        );
+      }
+
+      const resolved = await reverseGeocodeKfs(latitude, longitude, 'gps');
+      if (captainGpsSeqRef.current !== reqSeq) return;
+      onUpdateDriverLocation(currentDriver.id, {
+        zoneId: resolved.id,
+        zoneName: resolved.name,
+        centerName: resolved.centerName,
+        lat: latitude,
+        lng: longitude,
+      });
+    } catch (err) {
+      if (captainGpsSeqRef.current !== reqSeq) return;
+      if (err instanceof Error && err.message === 'GPS_ABORTED') return;
+      setCaptainLocationNotice(GPS_UNAVAILABLE_MESSAGE);
+    } finally {
+      if (captainGpsSeqRef.current === reqSeq) {
         setIsLocatingCaptainGps(false);
-        setCaptainLocationNotice('يرجى تفعيل الـ GPS والسماح بالوصول للموقع');
-      },
-      { enableHighAccuracy: true, timeout: 15000, maximumAge: 0 }
-    );
+      }
+    }
+  };
+
+  const handleApplyCaptainGoogleMapsLink = async () => {
+    setCaptainMapsLinkError(null);
+    setIsResolvingCaptainMapsLink(true);
+    try {
+      const parsed = await resolveGoogleMapsLocationInput(captainMapsLinkInput);
+      if (!parsed.ok) {
+        setCaptainMapsLinkError(
+          parsed.error || 'تعذّر قراءة الإحداثيات من الرابط أو النص المدخل.'
+        );
+        return;
+      }
+
+      const lat = parsed.lat;
+      const lng = parsed.lng;
+      if (!isValidCoordinatePair(lat, lng)) {
+        setCaptainMapsLinkError('الإحداثيات المستخرجة غير صالحة.');
+        return;
+      }
+      captainGpsAbortRef.current?.abort();
+      const reqSeq = ++captainGpsSeqRef.current;
+
+      const immediate = buildImmediateLocalPlace(lat, lng, 'pin');
+      onUpdateDriverLocation(currentDriver.id, {
+        zoneId: immediate.id,
+        zoneName: immediate.name,
+        centerName: immediate.centerName,
+        lat,
+        lng,
+      });
+      setCaptainFocusTarget({
+        lat,
+        lng,
+        nonce: ++captainFocusNonceRef.current,
+        zoom: 17,
+      });
+      setCaptainMapsLinkInput('');
+      setCaptainMapsLinkError(null);
+      setShowCaptainMapsInput(false);
+
+      if (!isWithinKafrElSheikh(lat, lng)) {
+        setCaptainLocationNotice(
+          'تم تحديد الموقع من الرابط (تنبيه: هذه الإحداثيات خارج حدود كفر الشيخ).'
+        );
+      } else {
+        setCaptainLocationNotice(null);
+      }
+
+      const resolved = await reverseGeocodeKfs(lat, lng, 'pin');
+      if (captainGpsSeqRef.current !== reqSeq) return;
+      onUpdateDriverLocation(currentDriver.id, {
+        zoneId: resolved.id,
+        zoneName: resolved.name,
+        centerName: resolved.centerName,
+        lat,
+        lng,
+      });
+    } finally {
+      setIsResolvingCaptainMapsLink(false);
+    }
   };
 
   // Active Trip Map Coordinates & OSRM Live Route from Captain Pin to Rider Pickup Pin
@@ -887,6 +993,65 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               </div>
             </div>
 
+            <div className="pt-0.5 space-y-1.5">
+              <button
+                type="button"
+                onClick={() => {
+                  setCaptainMapsLinkError(null);
+                  setShowCaptainMapsInput((v) => !v);
+                }}
+                className="text-[10px] font-bold text-[#A6E22E] hover:text-white flex items-center gap-1 cursor-pointer"
+              >
+                <Link2 className="w-3 h-3" />
+                <span>
+                  {showCaptainMapsInput
+                    ? 'إخفاء لصق رابط Google Maps'
+                    : 'أو الصق رابط Google Maps / إحداثيات (lat,lng)'}
+                </span>
+              </button>
+
+              {showCaptainMapsInput && (
+                <div className="rounded-xl bg-slate-800/90 border border-slate-700 p-2 space-y-1.5">
+                  <div className="flex items-center gap-1.5">
+                    <input
+                      type="text"
+                      dir="ltr"
+                      value={captainMapsLinkInput}
+                      onChange={(e) => {
+                        setCaptainMapsLinkInput(e.target.value);
+                        setCaptainMapsLinkError(null);
+                      }}
+                      onKeyDown={(e) => {
+                        if (e.key === 'Enter') {
+                          e.preventDefault();
+                          handleApplyCaptainGoogleMapsLink();
+                        }
+                      }}
+                      placeholder="https://maps.google.com/?q=31.1107,30.9388"
+                      className="flex-1 min-w-0 h-8 px-2 rounded-lg border border-slate-600 bg-slate-900 text-[11px] font-mono-num text-white placeholder:text-slate-500 focus:outline-none focus:border-[#A6E22E]"
+                    />
+                    <button
+                      type="button"
+                      onClick={handleApplyCaptainGoogleMapsLink}
+                      disabled={isResolvingCaptainMapsLink}
+                      className="h-8 px-2.5 rounded-lg bg-[#A6E22E] text-[#0B0F19] text-[10px] font-black shrink-0 cursor-pointer flex items-center"
+                    >
+                      {isResolvingCaptainMapsLink ? (
+                        <Loader2 className="w-3 h-3 animate-spin" />
+                      ) : (
+                        'تطبيق'
+                      )}
+                    </button>
+                  </div>
+                  {captainMapsLinkError && (
+                    <p className="text-[10px] font-bold text-rose-300 leading-snug">
+                      {captainMapsLinkError}
+                    </p>
+                  )}
+                </div>
+              )}
+            </div>
+
             {captainLocationNotice && (
               <p className="text-[11px] font-bold text-amber-300 leading-snug">
                 {captainLocationNotice}
@@ -916,6 +1081,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 onQuickGps={handleCaptainGps}
                 isLocatingGps={isLocatingCaptainGps}
                 gpsFocusNonce={captainGpsFocusNonce}
+                focusTarget={captainFocusTarget}
               />
             </div>
           )}
@@ -2042,6 +2208,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               onQuickGps={handleCaptainGps}
               isLocatingGps={isLocatingCaptainGps}
               gpsFocusNonce={captainGpsFocusNonce}
+              focusTarget={captainFocusTarget}
             />
 
             <div className="bg-slate-900 text-white rounded-2xl p-5 border border-slate-800 space-y-3">
