@@ -4,6 +4,7 @@ import {
   ArrowDownUp,
   BadgeCheck,
   BellRing,
+  Car,
   Check,
   CheckCircle2,
   Coins,
@@ -16,6 +17,7 @@ import {
   FlaskConical,
   ImagePlus,
   KeyRound,
+  LayoutDashboard,
   Lock,
   LogOut,
   Menu,
@@ -33,6 +35,7 @@ import {
   Trash2,
   TrendingUp,
   Upload,
+  User,
   UserCheck,
   UserPlus,
   Users,
@@ -181,6 +184,8 @@ interface AdminDashboardProps {
   staffList?: StaffRecord[];
   onToggleStaffActive?: (staffId: string) => Promise<{ ok: boolean; error?: string }>;
   onDeleteStaffRecord?: (staffId: string) => Promise<{ ok: boolean; error?: string }>;
+  previewMode?: 'admin' | 'passenger' | 'driver';
+  onChangePreviewMode?: (mode: 'admin' | 'passenger' | 'driver') => void;
   onSignOut?: () => void;
 }
 
@@ -243,6 +248,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   staffList = [],
   onToggleStaffActive,
   onDeleteStaffRecord,
+  previewMode = 'admin',
+  onChangePreviewMode,
   onSignOut,
 }) => {
   const [draftSettings, setDraftSettings] = useState<PlatformSettings>(settings);
@@ -637,6 +644,50 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
 
         <div className="flex items-center gap-2 shrink-0 flex-wrap">
+          {isFullAdmin && onChangePreviewMode && (
+            <div
+              className="flex items-center gap-1 p-1 rounded-xl bg-[#0B0F19] border border-slate-800 shadow-xs"
+              aria-label="معاينة الواجهات للمدير العام"
+            >
+              <button
+                type="button"
+                onClick={() => onChangePreviewMode('admin')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  previewMode === 'admin'
+                    ? 'bg-[#B5F329] text-[#0F172A]'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                <LayoutDashboard className="w-3.5 h-3.5 shrink-0" />
+                <span>لوحة الإدارة</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangePreviewMode('passenger')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  previewMode === 'passenger'
+                    ? 'bg-[#B5F329] text-[#0F172A]'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                <User className="w-3.5 h-3.5 shrink-0" />
+                <span>معاينة الراكب</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => onChangePreviewMode('driver')}
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1.5 ${
+                  previewMode === 'driver'
+                    ? 'bg-[#B5F329] text-[#0F172A]'
+                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                }`}
+              >
+                <Car className="w-3.5 h-3.5 shrink-0" />
+                <span>معاينة الكابتن</span>
+              </button>
+            </div>
+          )}
+
           <div className="flex items-center gap-2 text-xs text-slate-600 bg-white border border-slate-200 px-3.5 py-2 rounded-xl">
             <span className="font-semibold">نموذج الربح النشط:</span>
             <span className="font-extrabold text-slate-900">
@@ -4113,6 +4164,43 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       <span>إعدادات العمولات وأرقام التحويل</span>
                     </span>
                   </a>
+                )}
+
+                {isFullAdmin && onChangePreviewMode && (
+                  <div className="pt-2 mt-2 border-t border-slate-200 space-y-1.5">
+                    <div className="px-1 text-[11px] font-black text-slate-500 flex items-center gap-1.5">
+                      <Eye className="w-3.5 h-3.5 text-[#4D7805]" />
+                      <span>معاينة الواجهات للمدير العام (للقراءة فقط)</span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAdminMenu(false);
+                        onChangePreviewMode('passenger');
+                      }}
+                      className="w-full px-3 py-2.5 rounded-xl bg-[#0B0F19] hover:bg-slate-800 text-[#B5F329] flex items-center justify-between text-xs font-black cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <User className="w-4 h-4" />
+                        <span>معاينة واجهة الراكب</span>
+                      </span>
+                      <Eye className="w-3.5 h-3.5 opacity-80" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setShowAdminMenu(false);
+                        onChangePreviewMode('driver');
+                      }}
+                      className="w-full px-3 py-2.5 rounded-xl bg-[#0B0F19] hover:bg-slate-800 text-[#B5F329] flex items-center justify-between text-xs font-black cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <Car className="w-4 h-4" />
+                        <span>معاينة واجهة الكابتن</span>
+                      </span>
+                      <Eye className="w-3.5 h-3.5 opacity-80" />
+                    </button>
+                  </div>
                 )}
               </div>
             </div>

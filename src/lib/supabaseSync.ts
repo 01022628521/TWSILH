@@ -1,11 +1,5 @@
 import { getCenterById } from '../data/kfsLocations';
-import {
-  INITIAL_COMPLETED_TRIPS,
-  INITIAL_DRIVERS,
-  INITIAL_OPEN_REQUESTS,
-  INITIAL_SETTINGS,
-  INITIAL_TRANSACTIONS,
-} from '../data/seedData';
+import { INITIAL_SETTINGS } from '../data/seedData';
 import {
   AccountStatus,
   CaptainPenaltyLog,
@@ -57,6 +51,7 @@ export interface SupabaseSyncEvent {
   ok: boolean;
   operation: string;
   reason?: string;
+  fatal?: boolean;
 }
 
 type SupabaseSyncListener = (event: SupabaseSyncEvent) => void;
@@ -71,21 +66,38 @@ export function subscribeSupabaseSyncEvents(
   };
 }
 
-function isTransientSupabaseError(err: unknown): boolean {
+export function isDeterministicFatalSupabaseError(err: unknown): boolean {
   if (!err) return false;
+  const rec = err as { code?: string; message?: string; status?: number };
+  const code = rec.code ? String(rec.code) : '';
+  const msg = rec.message ? String(rec.message) : typeof err === 'string' ? err : '';
+  return (
+    code === '42501' ||
+    rec.status === 401 ||
+    rec.status === 403 ||
+    /permission denied|invalid api key|jwt/i.test(msg)
+  );
+}
+
+export function isTransientSupabaseError(err: unknown): boolean {
+  if (!err || isDeterministicFatalSupabaseError(err)) return false;
+  const rec = err as { code?: string; message?: string; name?: string; status?: number };
   const msg =
     typeof err === 'string'
       ? err
-      : typeof (err as { message?: unknown })?.message === 'string'
-      ? String((err as { message?: string }).message)
+      : typeof rec.message === 'string'
+      ? rec.message
       : '';
-  const name =
-    typeof (err as { name?: unknown })?.name === 'string'
-      ? String((err as { name?: string }).name)
-      : '';
+  const name = typeof rec.name === 'string' ? rec.name : '';
+  const status = typeof rec.status === 'number' ? rec.status : 0;
   return (
     name === 'AbortError' ||
-    /AbortError|signal is aborted|timed out/i.test(msg)
+    status === 408 ||
+    status === 429 ||
+    (status >= 500 && status <= 599) ||
+    /AbortError|signal is aborted|timed out|timeout|ECONNRESET|ETIMEDOUT|failed to fetch|networkerror|load failed/i.test(
+      msg
+    )
   );
 }
 
@@ -97,7 +109,7 @@ function formatSupabaseErrorReason(err: unknown): string {
   if (code === '42501' || /permission denied/i.test(msg)) {
     return 'رفض صلاحيات الوصول (RLS 42501)';
   }
-  if (rec.status === 401 || /invalid api key|jwt/i.test(msg)) {
+  if (rec.status === 401 || rec.status === 403 || /invalid api key|jwt/i.test(msg)) {
     return 'مفتاح Supabase غير صالح أو منتهي الصلاحية';
   }
   if (/failed to fetch|networkerror|load failed/i.test(msg)) {
@@ -112,9 +124,10 @@ function notifySupabaseSyncSuccess(operation: string): void {
 
 function notifySupabaseSyncFailure(operation: string, err: unknown): void {
   if (isTransientSupabaseError(err)) return;
+  const fatal = isDeterministicFatalSupabaseError(err);
   const reason = formatSupabaseErrorReason(err);
   syncListeners.forEach((listener) =>
-    listener({ ok: false, operation, reason })
+    listener({ ok: false, operation, reason, fatal })
   );
 }
 
@@ -943,11 +956,11 @@ export function mapRowToRide(row: RowRecord): {
       distanceKm: ride.distanceKm,
       vehicleType: ride.vehicleType,
       passengerName: ride.passengerName,
-      driverId: ride.assignedDriverId || ride.assignedOffer?.driverId || 'sim-driver',
+      driverId: ride.assignedDriverId || ride.assignedOffer?.driverId || '',
       driverName:
         pickStr(row, ['driver_name', 'driverName'], '') ||
         ride.assignedOffer?.driverName ||
-        'كابتن الشريك',
+        'كابتن',
       driverAvatarUrl:
         sanitizeAvatarUrl(
           pickStr(row, ['driver_avatar_url', 'driverAvatarUrl'], '') ||
@@ -1729,29 +1742,51 @@ export async function authenticateStaffFromSupabase(
 export async function authenticateStaffByPhoneFromSupabase(
   phone: string,
   password: string
-): Promise<{ ok: true; staff: StaffRecord } | { ok: false; notFoundOrColumnMissing?: boolean; error?: string }> {
+): Promise<
+  | { ok: true; staff: StaffRecord }
+  | { ok: false; notFoundOrColumnMissing?: boolean; deactivated?: boolean; error?: string }
+> {
   if (!supabase) return { ok: false, notFoundOrColumnMissing: true };
   const normalizedPhone = normalizePhoneInput(phone);
   if (!normalizedPhone || !password) {
     return { ok: false, error: 'يرجى إدخال رقم الموبايل وكلمة المرور.' };
   }
   try {
+    let rowData: RowRecord | null = null;
     const { data, error } = await supabase
       .from('staff')
       .select('*')
       .eq('phone', normalizedPhone)
-      .eq('is_active', true)
       .limit(1)
       .maybeSingle();
+
     if (error) {
       return { ok: false, notFoundOrColumnMissing: true };
     }
-    if (!data) {
+    if (data) {
+      rowData = data as RowRecord;
+    } else {
+      const { data: codeData, error: codeErr } = await supabase
+        .from('staff')
+        .select('*')
+        .eq('staff_code', normalizedPhone)
+        .limit(1)
+        .maybeSingle();
+      if (!codeErr && codeData) {
+        rowData = codeData as RowRecord;
+      }
+    }
+
+    if (!rowData) {
       return { ok: false, notFoundOrColumnMissing: true };
     }
-    const record = mapRowToStaff(data as RowRecord);
+    const record = mapRowToStaff(rowData);
     if (!record.isActive) {
-      return { ok: false, error: 'حساب الموظف موقوف حالياً من الإدارة.' };
+      return {
+        ok: false,
+        deactivated: true,
+        error: 'حساب الموظف موقوف حالياً من الإدارة.',
+      };
     }
     const isValid = await verifyPasswordAgainstRecord(password, {
       passwordSalt: record.passwordSalt,
@@ -2077,49 +2112,6 @@ export async function seedEmptySupabaseTables(hints: SupabaseSchemaHints): Promi
     await supabase
       .from('platform_settings')
       .upsert(mapSettingsToRow(INITIAL_SETTINGS, hints.settingsRowId, hints.settingsCamel));
-
-    await supabase
-      .from('drivers')
-      .upsert(INITIAL_DRIVERS.map((d) => mapDriverToRow(d, hints.driversCamel)));
-
-    const completedRidesPayload = INITIAL_COMPLETED_TRIPS.map((ct) => {
-      const syntheticRide: RideRequest = {
-        id: ct.id,
-        passengerName: ct.passengerName,
-        passengerRating: ct.passengerRating ?? 5,
-        tripScope: ct.tripScope,
-        pickupCenterId: 'kfs_city',
-        pickupDistrict: ct.pickupLabel,
-        pickupLandmark: ct.pickupLandmark,
-        dropoffCenterId: 'desouk',
-        dropoffDistrict: ct.dropoffLabel,
-        dropoffLandmark: ct.dropoffLandmark,
-        vehicleType: ct.vehicleType,
-        distanceKm: ct.distanceKm,
-        estimatedMinutes: 15,
-        fairPrice: ct.finalFare,
-        offeredFare: ct.finalFare,
-        notes: '',
-        status: 'completed',
-        createdAt: ct.dateTime,
-        isFromPassengerMode: false,
-        assignedDriverId: ct.driverId,
-        finalFare: ct.finalFare,
-        chatMessages: [],
-        ratingSubmitted: ct.passengerRating,
-        ratingComment: ct.passengerComment,
-      };
-      return mapRideToRow(syntheticRide, ct, hints.ridesCamel);
-    });
-
-    await supabase.from('rides').upsert([
-      ...INITIAL_OPEN_REQUESTS.map((r) => mapRideToRow(r, undefined, hints.ridesCamel)),
-      ...completedRidesPayload,
-    ]);
-
-    await supabase
-      .from('wallet_transactions')
-      .upsert(INITIAL_TRANSACTIONS.map((tx) => mapTxToRow(tx, hints.txCamel)));
   } catch {
     // non-fatal background sync guard
   }

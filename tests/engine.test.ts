@@ -525,6 +525,48 @@ test('Supabase config resolution trims env values, supports PUBLISHABLE || ANON 
   });
   assert.equal(missingUrl.isConfigured, false);
   assert.match(missingUrl.configError || '', /VITE_SUPABASE_URL/);
+
+  const { resolveSupabaseEnvWithDefaults } = await import('../src/lib/supabaseConfig.ts');
+  const defaults = {
+    url: 'https://hwedfwjupohdkizpopib.supabase.co',
+    publishableKey: 'sb_publishable_cwv-_et8PcNFFU22gg1u0A_AyX_Viu7',
+  };
+
+  const envFirst = resolveSupabaseEnvWithDefaults(
+    {
+      VITE_SUPABASE_URL: 'https://custom.supabase.co/',
+      VITE_SUPABASE_PUBLISHABLE_KEY: 'sb_publishable_custom_1234567890abcdef',
+    },
+    defaults
+  );
+  assert.equal(envFirst.isConfigured, true);
+  assert.equal(envFirst.url, 'https://custom.supabase.co');
+  assert.equal(envFirst.key, 'sb_publishable_custom_1234567890abcdef');
+  assert.equal(envFirst.configError, null);
+
+  const emptyEnvFallback = resolveSupabaseEnvWithDefaults(
+    {
+      VITE_SUPABASE_URL: '',
+      VITE_SUPABASE_PUBLISHABLE_KEY: '',
+    },
+    defaults
+  );
+  assert.equal(emptyEnvFallback.isConfigured, true);
+  assert.equal(emptyEnvFallback.url, defaults.url);
+  assert.equal(emptyEnvFallback.key, defaults.publishableKey);
+  assert.equal(emptyEnvFallback.configError, null);
+
+  const partialUrlOnlyFallback = resolveSupabaseEnvWithDefaults(
+    {
+      VITE_SUPABASE_URL: 'https://hwedfwjupohdkizpopib.supabase.co/',
+      VITE_SUPABASE_PUBLISHABLE_KEY: '',
+    },
+    defaults
+  );
+  assert.equal(partialUrlOnlyFallback.isConfigured, true);
+  assert.equal(partialUrlOnlyFallback.url, defaults.url);
+  assert.equal(partialUrlOnlyFallback.key, defaults.publishableKey);
+  assert.equal(partialUrlOnlyFallback.configError, null);
 });
 
 test('Nominatim reverse geocoding formats concise Arabic locality + abbreviated street ("ش") without governorate/postal/sector/English noise', async () => {
@@ -761,5 +803,64 @@ test('Supabase mappers preserve staff roles (admin/operator/isActive) and transf
   assert.equal(mappedSettings.instapayNumber, '01077778888');
 });
 
+test('Supabase error classifier distinguishes transient timeouts/network jitters from fatal auth/RLS errors', async () => {
+  const { isTransientSupabaseError, isDeterministicFatalSupabaseError } = await import(
+    '../src/lib/supabaseSync.ts'
+  );
 
+  // Transient network/slowness errors MUST NOT flip UI to local fallback
+  assert.equal(isTransientSupabaseError({ name: 'AbortError', message: 'signal is aborted' }), true);
+  assert.equal(isTransientSupabaseError(new Error('Failed to fetch')), true);
+  assert.equal(isTransientSupabaseError({ status: 503, message: 'Service Unavailable' }), true);
+  assert.equal(isTransientSupabaseError({ status: 408, message: 'Request timed out' }), true);
+  assert.equal(isDeterministicFatalSupabaseError(new Error('Failed to fetch')), false);
+
+  // Fatal permission / auth key errors MUST be surfaced immediately
+  assert.equal(
+    isDeterministicFatalSupabaseError({ code: '42501', message: 'permission denied for table rides' }),
+    true
+  );
+  assert.equal(
+    isDeterministicFatalSupabaseError({ status: 401, message: 'Invalid API key' }),
+    true
+  );
+  assert.equal(
+    isTransientSupabaseError({ code: '42501', message: 'permission denied' }),
+    false
+  );
+});
+
+test('Plaintext first-login password verification succeeds and upgrades cleanly to salted PBKDF2', async () => {
+  const { verifyPasswordAgainstRecord, formatPbkdf2Record } = await import(
+    '../src/lib/authSecurity.ts'
+  );
+
+  // 1. First login against legacy plaintext password
+  const legacyPlaintextRecord = { password: 'TwsilaFirstLogin#1' };
+  assert.equal(
+    await verifyPasswordAgainstRecord('TwsilaFirstLogin#1', legacyPlaintextRecord),
+    true
+  );
+  assert.equal(
+    await verifyPasswordAgainstRecord('WrongPass', legacyPlaintextRecord),
+    false
+  );
+
+  // 2. Upgraded PBKDF2 record verifies with both salt/hash fields and encoded string
+  const upgraded = await formatPbkdf2Record('TwsilaFirstLogin#1');
+  assert.ok(upgraded.encoded.startsWith('pbkdf2$'));
+  assert.equal(
+    await verifyPasswordAgainstRecord('TwsilaFirstLogin#1', {
+      passwordSalt: upgraded.salt,
+      passwordHash: upgraded.hash,
+    }),
+    true
+  );
+  assert.equal(
+    await verifyPasswordAgainstRecord('TwsilaFirstLogin#1', {
+      password: upgraded.encoded,
+    }),
+    true
+  );
+});
 

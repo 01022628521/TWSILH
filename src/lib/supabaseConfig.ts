@@ -33,18 +33,26 @@ function isUsablePublicKey(value: string): boolean {
   return value.length >= 20 && !isForbiddenSecretKey(value);
 }
 
-export function resolveSupabaseConfig(env: SupabaseEnvInput): ResolvedSupabaseConfig {
-  const rawUrl = env.VITE_SUPABASE_URL?.trim() ?? '';
-  const rawPublishableKey = env.VITE_SUPABASE_PUBLISHABLE_KEY?.trim() ?? '';
-  const rawAnonKey = env.VITE_SUPABASE_ANON_KEY?.trim() ?? '';
-  const rawKey = (
-    rawPublishableKey ||
-    rawAnonKey ||
-    env.COMBINED_KEY?.trim() ||
-    ''
-  ).trim();
+function sanitizeEnvValue(value?: string): string {
+  const trimmed = value?.trim() ?? '';
+  if (!trimmed || trimmed === 'undefined' || trimmed === 'null') {
+    return '';
+  }
+  return trimmed;
+}
 
-  const url = isValidSupabaseUrl(rawUrl) ? rawUrl : '';
+function normalizeSupabaseUrl(value: string): string {
+  return value.replace(/\/+$/, '');
+}
+
+export function resolveSupabaseConfig(env: SupabaseEnvInput): ResolvedSupabaseConfig {
+  const rawUrl = sanitizeEnvValue(env.VITE_SUPABASE_URL);
+  const rawPublishableKey = sanitizeEnvValue(env.VITE_SUPABASE_PUBLISHABLE_KEY);
+  const rawAnonKey = sanitizeEnvValue(env.VITE_SUPABASE_ANON_KEY);
+  const rawCombinedKey = sanitizeEnvValue(env.COMBINED_KEY);
+  const rawKey = (rawPublishableKey || rawAnonKey || rawCombinedKey).trim();
+
+  const url = isValidSupabaseUrl(rawUrl) ? normalizeSupabaseUrl(rawUrl) : '';
   const key = isUsablePublicKey(rawPublishableKey)
     ? rawPublishableKey
     : isUsablePublicKey(rawAnonKey)
@@ -76,4 +84,42 @@ export function resolveSupabaseConfig(env: SupabaseEnvInput): ResolvedSupabaseCo
     isConfigured: Boolean(url && key),
     configError,
   };
+}
+
+export function resolveSupabaseEnvWithDefaults(
+  env: SupabaseEnvInput,
+  defaults: { url: string; publishableKey: string }
+): ResolvedSupabaseConfig {
+  const rawPublishableKey = sanitizeEnvValue(env.VITE_SUPABASE_PUBLISHABLE_KEY);
+  const rawAnonKey = sanitizeEnvValue(env.VITE_SUPABASE_ANON_KEY);
+  const rawCombinedKey = sanitizeEnvValue(env.COMBINED_KEY);
+
+  if (
+    isForbiddenSecretKey(rawPublishableKey) ||
+    isForbiddenSecretKey(rawAnonKey) ||
+    isForbiddenSecretKey(rawCombinedKey)
+  ) {
+    return resolveSupabaseConfig(env);
+  }
+
+  const rawUrl = sanitizeEnvValue(env.VITE_SUPABASE_URL);
+  const effectiveUrl = isValidSupabaseUrl(rawUrl)
+    ? normalizeSupabaseUrl(rawUrl)
+    : normalizeSupabaseUrl(sanitizeEnvValue(defaults.url));
+
+  const envKey = isUsablePublicKey(rawPublishableKey)
+    ? rawPublishableKey
+    : isUsablePublicKey(rawAnonKey)
+    ? rawAnonKey
+    : isUsablePublicKey(rawCombinedKey)
+    ? rawCombinedKey
+    : '';
+  const effectiveKey = envKey || sanitizeEnvValue(defaults.publishableKey);
+
+  return resolveSupabaseConfig({
+    VITE_SUPABASE_URL: effectiveUrl,
+    VITE_SUPABASE_PUBLISHABLE_KEY: effectiveKey,
+    VITE_SUPABASE_ANON_KEY: rawAnonKey,
+    COMBINED_KEY: effectiveKey,
+  });
 }

@@ -983,7 +983,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     (mapPickBanner !== null || (!effectiveDropoffPlace && !showDestinationSheet));
 
   return (
-    <div dir="rtl" className="relative w-full min-h-[100dvh] h-[100dvh] overflow-hidden bg-slate-100">
+    <div dir="rtl" className="relative w-full flex-1 min-h-0 h-full overflow-hidden bg-slate-100">
       {/* =====================================================================
           TAB 1 ("الرحلة"): FULL-SCREEN inDrive RIDER MAP + BOTTOM WHITE CARD
          ===================================================================== */}
