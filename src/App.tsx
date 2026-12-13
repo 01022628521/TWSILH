@@ -6840,14 +6840,14 @@ export default function App() {
       dir="rtl"
       className={
         effectiveViewRole === 'passenger'
-          ? 'h-[100dvh] bg-slate-100 text-slate-950 flex flex-col overflow-hidden'
-          : 'min-h-screen bg-slate-100 text-slate-950 flex flex-col'
+          ? 'h-[100dvh] w-full max-w-full bg-slate-100 text-slate-950 flex flex-col overflow-hidden'
+          : 'min-h-screen w-full max-w-full overflow-x-clip bg-slate-100 text-slate-950 flex flex-col'
       }
     >
       {isAdminPreviewActive && (
-        <div className="sticky top-0 z-50 bg-[#0B0F19] text-white border-b-2 border-[#B5F329] shadow-lg">
-          <div className="max-w-7xl mx-auto px-3 sm:px-6 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-            <div className="flex items-center gap-2 text-xs">
+        <div className="sticky top-0 z-50 w-full bg-[#0B0F19] text-white border-b-2 border-[#B5F329] shadow-lg">
+          <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
+            <div className="flex items-center gap-2 text-xs flex-wrap min-w-0">
               <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#B5F329] text-[#0F172A] font-black shrink-0">
                 <Eye className="w-3.5 h-3.5" />
                 <span>
@@ -6856,12 +6856,12 @@ export default function App() {
                     : 'وضع معاينة واجهة الكابتن'}
                 </span>
               </span>
-              <span className="text-[11px] font-bold text-slate-300">
+              <span className="text-[11px] font-bold text-slate-300 leading-snug">
                 للقراءة فقط — جلسة المدير العام محفوظة ولن يتم تعديل أي بيانات حقيقية في Supabase
               </span>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0 flex-wrap">
+            <div className="flex items-center gap-1.5 shrink-0 flex-wrap w-full sm:w-auto">
               <button
                 type="button"
                 onClick={() => setAdminPreviewMode('passenger')}
@@ -6945,7 +6945,7 @@ export default function App() {
         <div
           className={`fixed ${
             effectiveViewRole === 'passenger' ? 'bottom-24' : 'bottom-5'
-          } left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-950 text-[#B5F329] text-xs font-bold shadow-xl border border-slate-700 whitespace-nowrap`}
+          } left-1/2 -translate-x-1/2 z-50 max-w-[calc(100vw-2rem)] px-4 py-2.5 rounded-xl bg-slate-950 text-[#B5F329] text-xs font-bold shadow-xl border border-slate-700 text-center break-words`}
         >
           {toastMsg}
         </div>
@@ -6988,7 +6988,9 @@ export default function App() {
 
       <main
         className={
-          effectiveViewRole === 'passenger' ? 'flex-1 min-h-0 flex flex-col' : 'flex-1'
+          effectiveViewRole === 'passenger'
+            ? 'flex-1 min-h-0 flex flex-col w-full min-w-0'
+            : 'flex-1 w-full min-w-0'
         }
       >
         {effectiveViewRole === 'passenger' && (

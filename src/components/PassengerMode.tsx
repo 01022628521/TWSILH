@@ -1070,7 +1070,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const connectionBadge =
     realtimeStatus === 'connected'
       ? {
-          label: 'متصل بـ Supabase',
+          label: 'متصل',
           dotClass: 'bg-[#B5F329]',
           badgeClass: 'bg-[#0F172A]/95 text-[#B5F329] border-[#B5F329]/40',
         }

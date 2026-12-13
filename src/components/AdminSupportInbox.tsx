@@ -211,18 +211,18 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
   return (
     <section
       id="admin-support-inbox"
-      className="bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs"
+      className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden shadow-xs"
       dir="rtl"
     >
       {/* Top Header */}
       <div className="p-4 sm:p-5 bg-[#0F172A] text-white flex flex-col lg:flex-row lg:items-center justify-between gap-3">
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3 min-w-0">
           <div className="w-10 h-10 rounded-xl bg-[#A6E22E] text-[#0F172A] flex items-center justify-center shrink-0">
             <Headphones className="w-5 h-5" />
           </div>
-          <div>
+          <div className="min-w-0">
             <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="text-base font-black text-white">
+              <h2 className="text-sm sm:text-base font-black text-white">
                 رسائل الإدارة — الركاب والكباتن
               </h2>
               {totalUnreadForAdmin > 0 && (
@@ -234,15 +234,15 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
                 {openThreadsCount} مفتوحة
               </span>
             </div>
-            <p className="text-xs text-slate-400 mt-0.5">
+            <p className="text-xs text-slate-400 mt-0.5 leading-relaxed">
               تواصل فوري مباشر مع الركاب والكباتن ومتابعة المشاوير والشكاوى والمحافظ لحظياً
             </p>
           </div>
         </div>
 
         {/* Role & Status Filters */}
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-xl border border-slate-800">
+        <div className="flex flex-wrap items-center gap-2 max-w-full">
+          <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-xl border border-slate-800 flex-wrap">
             {(
               [
                 { id: 'all', label: 'الكل' },
@@ -254,7 +254,7 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setRoleFilter(tab.id)}
-                className={`min-h-[34px] px-3 rounded-lg text-xs font-black transition-colors cursor-pointer ${
+                className={`min-h-[34px] px-2.5 sm:px-3 rounded-lg text-xs font-black transition-colors cursor-pointer ${
                   roleFilter === tab.id
                     ? 'bg-[#A6E22E] text-[#0F172A]'
                     : 'text-slate-300 hover:text-white'
@@ -265,7 +265,7 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
             ))}
           </div>
 
-          <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-xl border border-slate-800">
+          <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-xl border border-slate-800 flex-wrap">
             {(
               [
                 { id: 'open', label: 'مفتوحة' },
@@ -277,7 +277,7 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
                 key={tab.id}
                 type="button"
                 onClick={() => setStatusFilter(tab.id)}
-                className={`min-h-[34px] px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                className={`min-h-[34px] px-2.5 sm:px-3 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
                   statusFilter === tab.id
                     ? 'bg-white text-[#0F172A]'
                     : 'text-slate-300 hover:text-white'
@@ -293,7 +293,7 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
       {/* Main Split Inbox */}
       <div className="grid grid-cols-1 lg:grid-cols-12 min-h-[460px]">
         {/* Left / Thread List */}
-        <div className="lg:col-span-5 border-b lg:border-b-0 lg:border-l border-slate-200 flex flex-col bg-slate-50/70">
+        <div className="lg:col-span-5 min-w-0 border-b lg:border-b-0 lg:border-l border-slate-200 flex flex-col bg-slate-50/70">
           <div className="p-3 border-b border-slate-200 bg-white">
             <div className="relative">
               <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
@@ -414,7 +414,7 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
         </div>
 
         {/* Right / Active Conversation */}
-        <div className="lg:col-span-7 flex flex-col bg-white">
+        <div className="lg:col-span-7 min-w-0 flex flex-col bg-white">
           {!activeThread ? (
             <div className="flex-1 flex flex-col items-center justify-center p-8 text-center text-slate-500 space-y-2">
               <Headphones className="w-10 h-10 text-slate-300" />
@@ -608,7 +608,7 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
                   e.preventDefault();
                   void handleSend();
                 }}
-                className="p-3 border-t border-slate-200 bg-white flex items-center gap-2"
+                className="p-2.5 sm:p-3 border-t border-slate-200 bg-white flex items-center gap-1.5 sm:gap-2 min-w-0"
               >
                 <input
                   ref={fileInputRef}
@@ -630,12 +630,12 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
                   value={replyText}
                   onChange={(e) => setReplyText(e.target.value)}
                   placeholder="اكتب رد الإدارة للراكب أو الكابتن..."
-                  className="flex-1 h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0F172A]"
+                  className="flex-1 min-w-0 h-10 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none focus:border-[#0F172A]"
                 />
                 <button
                   type="submit"
                   disabled={isSending || (!replyText.trim() && !attachmentPreviewUrl)}
-                  className="min-h-[40px] px-4 rounded-xl bg-[#0F172A] hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 text-[#A6E22E] text-xs font-black flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
+                  className="min-h-[40px] px-3 sm:px-4 rounded-xl bg-[#0F172A] hover:bg-slate-800 disabled:bg-slate-200 disabled:text-slate-400 text-[#A6E22E] text-xs font-black flex items-center gap-1.5 cursor-pointer transition-colors shrink-0"
                 >
                   {isSending ? (
                     <Loader2 className="w-4 h-4 animate-spin" />

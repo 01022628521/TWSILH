@@ -503,19 +503,21 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
               </div>
             </div>
 
-            <div className="p-4 rounded-[20px] bg-[#0F172A] shadow-[0_14px_28px_-6px_rgba(11,18,32,0.34)] flex items-start gap-3.5">
-              <div className="w-11 h-11 rounded-xl bg-[#1E293B] border border-slate-700/70 text-[#B5F329] shadow-[0_4px_12px_rgba(0,0,0,0.24)] flex items-center justify-center shrink-0">
-                <Wallet className="w-5 h-5" />
-              </div>
-              <div className="min-w-0">
-                <div className="text-sm font-black text-white">
-                  رصيد ترحيبي {settings.welcomeBonus || 20} ج.م للكابتن الجديد
+            {roleTab === 'captain' && (
+              <div className="p-4 rounded-[20px] bg-[#0F172A] shadow-[0_14px_28px_-6px_rgba(11,18,32,0.34)] flex items-start gap-3.5">
+                <div className="w-11 h-11 rounded-xl bg-[#1E293B] border border-slate-700/70 text-[#B5F329] shadow-[0_4px_12px_rgba(0,0,0,0.24)] flex items-center justify-center shrink-0">
+                  <Wallet className="w-5 h-5" />
                 </div>
-                <div className="text-slate-300 mt-1 leading-relaxed">
-                  استقبل طلبات منطقتك، قدّم سعرك المناسب، وابدأ فور توثيق رخصتك من الإدارة.
+                <div className="min-w-0">
+                  <div className="text-sm font-black text-white">
+                    رصيد ترحيبي {settings.welcomeBonus || 20} ج.م للكابتن الجديد
+                  </div>
+                  <div className="text-slate-300 mt-1 leading-relaxed">
+                    استقبل طلبات منطقتك، قدّم سعرك المناسب.
+                  </div>
                 </div>
               </div>
-            </div>
+            )}
           </div>
         </section>
 

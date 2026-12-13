@@ -56,18 +56,18 @@ export const AdminPortalAuth: React.FC<AdminPortalAuthProps> = ({
   return (
     <div
       dir="rtl"
-      className="min-h-screen bg-[#0B0F19] text-white flex flex-col justify-between px-4 py-8"
+      className="min-h-screen w-full max-w-full overflow-x-clip bg-[#0B0F19] text-white flex flex-col justify-between px-3 sm:px-4 py-6 sm:py-8"
     >
-      <div className="max-w-md w-full mx-auto my-auto space-y-5">
+      <div className="max-w-md w-full mx-auto my-auto space-y-5 min-w-0">
         <div className="flex flex-col items-center text-center space-y-3">
           <BrandLogo logoUrl={settings.brandLogoUrl} size="lg" theme="dark" />
-          <div className="inline-flex items-center gap-1.5 text-xs font-black text-[#A6E22E]">
-            <ShieldCheck className="w-4 h-4" />
+          <div className="inline-flex items-center gap-1.5 text-xs font-black text-[#A6E22E] text-center flex-wrap justify-center">
+            <ShieldCheck className="w-4 h-4 shrink-0" />
             <span>بوابة الإدارة الخاصة — وصول مقيّد للمالك والمشرفين المعتمدين</span>
           </div>
         </div>
 
-        <div className="bg-white text-[#0F172A] rounded-3xl p-6 shadow-2xl border border-slate-200 space-y-4">
+        <div className="bg-white text-[#0F172A] rounded-3xl p-4 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
           <form onSubmit={handleLoginSubmit} className="space-y-3.5">
               <div className="border-b border-slate-100 pb-3">
                 <h1 className="text-lg font-black text-[#0F172A]">
