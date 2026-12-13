@@ -284,11 +284,11 @@ test('Kafr El-Sheikh Smart Search fuzzy Arabic matching & strict Motorcycle < Tu
     assert.ok(!/unnamed/i.test(arimounGps.name), 'Must never emit Unnamed Road');
     assert.ok(!/31\.138/.test(arimounGps.name), 'Must never leak raw coordinates');
 
-    // Al-Hamoul village GPS accuracy (must resolve to Hamoul, NEVER default to Kafr El Sheikh city)
+    // Al-Hamoul village GPS accuracy (must resolve to Hamoul village, NEVER Kafr El Sheikh city or admin boilerplate)
     const hamoulArabGps = await reverseGeocodeKfs(31.2985, 31.138, 'gps');
     assert.equal(hamoulArabGps.centerId, 'hamoul');
-    assert.match(hamoulArabGps.name, /الحامول/);
-    assert.match(hamoulArabGps.name, /حامول العرب/);
+    assert.equal(hamoulArabGps.name, 'حامول العرب');
+    assert.ok(!/مركز|محافظة|مصر/.test(hamoulArabGps.name));
 
     const fallbackRoute = await fetchOsrmRoute(uniMatches[0], baltimMatches[0]);
     assert.equal(fallbackRoute.source, 'haversine');
@@ -527,30 +527,34 @@ test('Supabase config resolution trims env values, supports PUBLISHABLE || ANON 
   assert.match(missingUrl.configError || '', /VITE_SUPABASE_URL/);
 });
 
-test('Nominatim reverse geocoding formats street + main village + markaz cleanly without Plus Codes or random sub-hamlets', async () => {
-  const { reverseGeocodeKfs } = await import('../src/data/kfsPlaces.ts');
+test('Nominatim reverse geocoding formats concise Arabic locality + abbreviated street ("ش") without governorate/postal/sector/English noise', async () => {
+  const { reverseGeocodeKfs, searchFreeLiveKfsPlaces } = await import('../src/data/kfsPlaces.ts');
   const originalFetch = globalThis.fetch;
 
   try {
-    // Case 1: Full street + main village + random sub-hamlet + county
+    // Case 1: Locality first + "شارع" abbreviated to "ش", strips governorate/country/postal/sector
     globalThis.fetch = (async () =>
       new Response(
         JSON.stringify({
           address: {
-            road: 'شارع عبد المنعم رياض',
+            road: 'شارع علي بن أبي طالب',
             hamlet: 'عزبة أبو شادي',
             village: 'حامول العرب',
-            county: 'الحامول',
+            county: 'مركز الحامول',
+            state: 'محافظة كفر الشيخ',
+            postcode: '33711',
+            country: 'مصر',
           },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       )) as typeof fetch;
 
     const res1 = await reverseGeocodeKfs(31.2985, 31.138, 'gps');
-    assert.equal(res1.name, 'شارع عبد المنعم رياض، حامول العرب، مركز الحامول');
+    assert.equal(res1.name, 'حامول العرب، ش علي بن أبي طالب');
     assert.equal(res1.centerId, 'hamoul');
+    assert.ok(!/محافظة|مصر|33711|مركز/.test(res1.name));
 
-    // Case 2: Plus Code in neighbourhood + random ezba + main village
+    // Case 2: Plus Code + random ezba + sector number -> village only, Arabic only
     globalThis.fetch = (async () =>
       new Response(
         JSON.stringify({
@@ -558,19 +562,204 @@ test('Nominatim reverse geocoding formats street + main village + markaz cleanly
             neighbourhood: '7G84+9X',
             hamlet: 'عزبة الكفراوي',
             village: 'حامول العرب',
-            state_district: 'مركز الحامول',
+            state_district: 'القطاع الأول مركز الحامول',
           },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } }
       )) as typeof fetch;
 
     const res2 = await reverseGeocodeKfs(31.2986, 31.1381, 'gps');
-    assert.equal(res2.name, 'حامول العرب، مركز الحامول');
+    assert.equal(res2.name, 'حامول العرب');
     assert.ok(!res2.name.includes('عزبة'));
     assert.ok(!res2.name.includes('+'));
+    assert.ok(!/[A-Za-z]/.test(res2.name));
+
+    // Case 3: English OSM strings must never leak to UI
+    globalThis.fetch = (async () =>
+      new Response(
+        JSON.stringify({
+          address: {
+            road: 'El Geish Street',
+            city: 'Kafr El Sheikh',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      )) as typeof fetch;
+
+    const res3 = await reverseGeocodeKfs(31.2986, 31.1381, 'gps');
+    assert.equal(res3.name, 'حامول العرب');
+    assert.ok(!/[A-Za-z]/.test(res3.name));
+
+    // Case 4: Bounded Kafr El-Sheikh Nominatim live search in Arabic
+    let requestedUrl = '';
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      requestedUrl = String(input);
+      return new Response(
+        JSON.stringify([
+          {
+            place_id: 99123,
+            lat: '31.2988',
+            lon: '31.1384',
+            name: 'شارع علي بن أبي طالب',
+            address: {
+              road: 'شارع علي بن أبي طالب',
+              village: 'حامول العرب',
+              county: 'مركز الحامول',
+              state: 'محافظة كفر الشيخ',
+            },
+          },
+        ]),
+        { status: 200, headers: { 'Content-Type': 'application/json' } }
+      );
+    }) as typeof fetch;
+
+    const searchHits = await searchFreeLiveKfsPlaces('علي بن ابي طالب');
+    assert.match(requestedUrl, /nominatim\.openstreetmap\.org\/search/);
+    assert.match(requestedUrl, /accept-language=ar/);
+    assert.match(requestedUrl, /countrycodes=eg/);
+    assert.match(requestedUrl, /bounded=1/);
+    assert.match(requestedUrl, /viewbox=/);
+    const liveHit = searchHits.find((h) => h.source === 'nominatim');
+    assert.ok(liveHit, 'Expected live Nominatim Arabic suggestion');
+    assert.equal(liveHit.name, 'ش علي بن أبي طالب');
+    assert.equal(liveHit.subtitle, 'حامول العرب · مركز الحامول');
+    assert.ok(!/محافظة|مصر/.test(liveHit.subtitle));
   } finally {
     globalThis.fetch = originalFetch;
   }
 });
+
+test('Auth security: PBKDF2 password hashing, verification, and session storage persistence', async () => {
+  const {
+    formatPbkdf2Record,
+    verifyPasswordAgainstRecord,
+    saveAuthSessionToStorage,
+    loadAuthSessionFromStorage,
+    clearAuthSessionStorage,
+  } = await import('../src/lib/authSecurity.ts');
+
+  const record = await formatPbkdf2Record('Pass@2026');
+  assert.ok(record.salt.length >= 16);
+  assert.ok(record.hash.length >= 32);
+  assert.ok(record.encoded.startsWith('pbkdf2$'));
+
+  assert.equal(
+    await verifyPasswordAgainstRecord('Pass@2026', {
+      passwordSalt: record.salt,
+      passwordHash: record.hash,
+    }),
+    true
+  );
+  assert.equal(
+    await verifyPasswordAgainstRecord('Pass@2026', {
+      password: record.encoded,
+    }),
+    true
+  );
+  assert.equal(
+    await verifyPasswordAgainstRecord('WrongPassword', {
+      passwordSalt: record.salt,
+      passwordHash: record.hash,
+    }),
+    false
+  );
+  assert.equal(
+    await verifyPasswordAgainstRecord('', {
+      passwordSalt: record.salt,
+      passwordHash: record.hash,
+    }),
+    false
+  );
+
+  // Mock browser localStorage in Node test runner
+  const store = new Map<string, string>();
+  const prevStorage = (globalThis as { localStorage?: Storage }).localStorage;
+  Object.defineProperty(globalThis, 'localStorage', {
+    configurable: true,
+    value: {
+      getItem: (k: string) => (store.has(k) ? store.get(k)! : null),
+      setItem: (k: string, v: string) => {
+        store.set(k, String(v));
+      },
+      removeItem: (k: string) => {
+        store.delete(k);
+      },
+      clear: () => store.clear(),
+      key: () => null,
+      length: 0,
+    },
+  });
+
+  try {
+    const sampleSession = {
+      isAuthenticated: true,
+      role: 'admin' as const,
+      accountId: 'STF-10',
+      accountStatus: 'approved' as const,
+      staff: {
+        id: 'STF-10',
+        name: 'أحمد عبدالحميد',
+        codeOrEmail: '01022628521',
+        permission: 'full_admin' as const,
+        staffRole: 'admin' as const,
+        createdAt: '2026-01-01',
+        isOwner: true,
+      },
+    };
+    saveAuthSessionToStorage(sampleSession);
+    const loaded = loadAuthSessionFromStorage();
+    assert.ok(loaded);
+    assert.equal(loaded?.isAuthenticated, true);
+    assert.equal(loaded?.staff?.staffRole, 'admin');
+    clearAuthSessionStorage();
+    assert.equal(loadAuthSessionFromStorage(), null);
+  } finally {
+    Object.defineProperty(globalThis, 'localStorage', {
+      configurable: true,
+      value: prevStorage,
+    });
+  }
+});
+
+test('Supabase mappers preserve staff roles (admin/operator/isActive) and transfer numbers in settings', async () => {
+  const { mapRowToStaff, mapRowToSettings } = await import('../src/lib/supabaseSync.ts');
+
+  const operatorRow = mapRowToStaff({
+    id: 'stf-op-1',
+    staff_code: '01099887766',
+    phone: '01099887766',
+    name: 'موظف تشغيل',
+    role: 'operator',
+    permission: 'orders_and_wallets',
+    is_active: true,
+    created_at: '2026-01-01T00:00:00.000Z',
+  });
+  assert.equal(operatorRow.role, 'operator');
+  assert.equal(operatorRow.permission, 'orders_and_wallets');
+  assert.equal(operatorRow.phone, '01099887766');
+  assert.equal(operatorRow.isActive, true);
+
+  const inactiveAdmin = mapRowToStaff({
+    id: 'stf-adm-1',
+    phone: '01011223344',
+    name: 'مدير موقوف',
+    role: 'admin',
+    permission: 'full_admin',
+    is_active: false,
+  });
+  assert.equal(inactiveAdmin.role, 'admin');
+  assert.equal(inactiveAdmin.isActive, false);
+
+  const mappedSettings = mapRowToSettings({
+    revenue_model: 'percentage',
+    commission_rate: 12,
+    vodafone_cash_number: '01055556666',
+    instapay_number: '01077778888',
+  });
+  assert.equal(mappedSettings.commissionRate, 12);
+  assert.equal(mappedSettings.vodafoneCashNumber, '01055556666');
+  assert.equal(mappedSettings.instapayNumber, '01077778888');
+});
+
 
 
