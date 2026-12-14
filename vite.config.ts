@@ -5,9 +5,13 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
+export default defineConfig(({command}) => {
+  const rawBase =
+    process.env.VITE_BASE_PATH || (command === 'build' ? '/TWSILH/' : '/');
+  const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
+
   return {
-    base: '/',
+    base,
     plugins: [
       {
         name: 'twsilh-dev-pwa-hmr-guard',
@@ -48,6 +52,7 @@ self.addEventListener('activate', async () => {
       react(),
       tailwindcss(),
       VitePWA({
+        base,
         registerType: 'autoUpdate',
         includeAssets: [
           'favicon.ico',
@@ -57,7 +62,7 @@ self.addEventListener('activate', async () => {
           'pwa-maskable-512x512.png',
         ],
         manifest: {
-          id: '/',
+          id: base,
           name: 'Twsilh — مشاوير كفر الشيخ',
           short_name: 'Twsilh',
           description:
@@ -67,23 +72,23 @@ self.addEventListener('activate', async () => {
           display: 'standalone',
           dir: 'rtl',
           lang: 'ar',
-          start_url: '/',
-          scope: '/',
+          start_url: base,
+          scope: base,
           icons: [
             {
-              src: 'pwa-192x192.png',
+              src: `${base}pwa-192x192.png`,
               sizes: '192x192',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: 'pwa-512x512.png',
+              src: `${base}pwa-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'any',
             },
             {
-              src: 'pwa-maskable-512x512.png',
+              src: `${base}pwa-maskable-512x512.png`,
               sizes: '512x512',
               type: 'image/png',
               purpose: 'maskable',
