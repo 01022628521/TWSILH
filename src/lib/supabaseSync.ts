@@ -1,4 +1,5 @@
 import { getCenterById } from '../data/kfsLocations';
+import { resolveCenterIdFromName } from '../data/kfsVectorZones';
 import { INITIAL_SETTINGS } from '../data/seedData';
 import {
   AccountStatus,
@@ -66,6 +67,18 @@ export function subscribeSupabaseSyncEvents(
   };
 }
 
+export function isMissingTableSupabaseError(err: unknown): boolean {
+  if (!err) return false;
+  const rec = err as { code?: string; message?: string; status?: number };
+  const code = rec.code ? String(rec.code) : '';
+  const msg = rec.message ? String(rec.message) : typeof err === 'string' ? err : '';
+  return (
+    code === 'PGRST205' ||
+    code === '42P01' ||
+    /could not find the table|relation .* does not exist/i.test(msg)
+  );
+}
+
 export function isDeterministicFatalSupabaseError(err: unknown): boolean {
   if (!err) return false;
   const rec = err as { code?: string; message?: string; status?: number };
@@ -73,9 +86,18 @@ export function isDeterministicFatalSupabaseError(err: unknown): boolean {
   const msg = rec.message ? String(rec.message) : typeof err === 'string' ? err : '';
   return (
     code === '42501' ||
+    code === '23514' ||
+    code === '23503' ||
+    code === '23505' ||
+    code === '22P02' ||
+    code === '42703' ||
+    code === 'PGRST204' ||
+    code === 'PGRST205' ||
     rec.status === 401 ||
     rec.status === 403 ||
-    /permission denied|invalid api key|jwt/i.test(msg)
+    /permission denied|invalid api key|jwt|violates check constraint|violates foreign key|duplicate key/i.test(
+      msg
+    )
   );
 }
 
@@ -101,16 +123,28 @@ export function isTransientSupabaseError(err: unknown): boolean {
   );
 }
 
-function formatSupabaseErrorReason(err: unknown): string {
+export function formatSupabaseErrorReason(err: unknown): string {
   if (!err) return 'خطأ غير معروف';
-  const rec = err as { code?: string; message?: string; status?: number };
+  const rec = err as { code?: string; message?: string; details?: string; status?: number };
   const code = rec.code ? String(rec.code) : '';
   const msg = rec.message ? String(rec.message) : String(err);
   if (code === '42501' || /permission denied/i.test(msg)) {
-    return 'رفض صلاحيات الوصول (RLS 42501)';
+    return 'رفض صلاحيات الوصول لقاعدة البيانات (RLS 42501)';
   }
   if (rec.status === 401 || rec.status === 403 || /invalid api key|jwt/i.test(msg)) {
     return 'مفتاح Supabase غير صالح أو منتهي الصلاحية';
+  }
+  if (code === '23514') {
+    return `قيمة غير مطابقة لقيود قاعدة البيانات (${msg})`;
+  }
+  if (code === '23503') {
+    return `بيانات مرتبطة غير موجودة في الجدول المرجعي (${msg})`;
+  }
+  if (code === '23505') {
+    return 'البيانات مسجلة مسبقاً (تكرار مفتاح فريد 23505)';
+  }
+  if (code === '22P02') {
+    return `صيغة معرّف أو حقل غير متوافقة (${msg})`;
   }
   if (/failed to fetch|networkerror|load failed/i.test(msg)) {
     return 'تعذر الاتصال بخادم Supabase (فشل الشبكة)';
@@ -537,17 +571,179 @@ function parseJsonField<T>(val: unknown): T | undefined {
   return undefined;
 }
 
+const UUID_REGEX =
+  /^[0-9a-f]{8}-[0-9a-f]{4}-[1-5][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(val?: string | null): boolean {
+  return Boolean(val && UUID_REGEX.test(val.trim()));
+}
+
+export function toIsoTimestamp(raw?: string | null): string {
+  if (!raw) return new Date().toISOString();
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'الآن') return new Date().toISOString();
+  if (/^\d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+    const today = new Date().toISOString().slice(0, 10);
+    const parsed = Date.parse(`${today}T${trimmed.length === 5 ? `${trimmed}:00` : trimmed}`);
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  }
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(trimmed)) {
+    const isoCandidate = trimmed.replace(' ', 'T');
+    const parsed = Date.parse(isoCandidate.length === 16 ? `${isoCandidate}:00` : isoCandidate);
+    if (Number.isFinite(parsed)) return new Date(parsed).toISOString();
+  }
+  const ms = Date.parse(trimmed);
+  if (Number.isFinite(ms)) return new Date(ms).toISOString();
+  return new Date().toISOString();
+}
+
+function formatDisplayDateTime(raw?: string | null): string {
+  if (!raw) return 'الآن';
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === 'الآن') return 'الآن';
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$/.test(trimmed)) return trimmed;
+  const ms = Date.parse(trimmed);
+  if (!Number.isFinite(ms)) return trimmed;
+  const d = new Date(ms);
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, '0');
+  const day = String(d.getDate()).padStart(2, '0');
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${y}-${m}-${day} ${hh}:${mm}`;
+}
+
+function unpackPasswordFields(row: RowRecord): {
+  passwordSalt: string;
+  passwordHash: string;
+  password?: string;
+} {
+  const rawSalt = pickStr(row, ['password_salt', 'passwordSalt'], '');
+  const rawHash = pickStr(row, ['password_hash', 'passwordHash'], '');
+  const rawPassword = pickStr(row, ['password'], '');
+
+  if (rawSalt && rawHash) {
+    return {
+      passwordSalt: rawSalt,
+      passwordHash: rawHash,
+      password: rawPassword || `pbkdf2$${rawSalt}$${rawHash}`,
+    };
+  }
+  if (rawPassword.startsWith('pbkdf2$')) {
+    const parts = rawPassword.split('$');
+    if (parts.length === 3 && parts[1] && parts[2]) {
+      return {
+        passwordSalt: parts[1],
+        passwordHash: parts[2],
+        password: rawPassword,
+      };
+    }
+  }
+  return {
+    passwordSalt: '',
+    passwordHash: '',
+    password: rawPassword || undefined,
+  };
+}
+
+function encodePasswordForDb(fields: {
+  passwordSalt?: string;
+  passwordHash?: string;
+  password?: string;
+}): string | null {
+  if (fields.passwordSalt && fields.passwordHash) {
+    return `pbkdf2$${fields.passwordSalt}$${fields.passwordHash}`;
+  }
+  if (fields.password && fields.password.trim().length > 0) {
+    return fields.password.trim();
+  }
+  return null;
+}
+
+export function toDbVehicleType(vehicleType: VehicleType): 'توكتوك' | 'موتوسيكل' | 'سيارة' {
+  if (vehicleType === 'motorcycle') return 'موتوسيكل';
+  if (vehicleType === 'car') return 'سيارة';
+  return 'توكتوك';
+}
+
+export function fromDbVehicleType(raw?: string | null): VehicleType {
+  const val = (raw || '').trim();
+  if (val === 'motorcycle' || val === 'موتوسيكل') return 'motorcycle';
+  if (val === 'car' || val === 'سيارة' || val === 'سيارة ملاكي') return 'car';
+  return 'toktok';
+}
+
+export function toDbRideStatus(
+  status: TripStatus
+): 'pending' | 'accepted' | 'arrived' | 'in_progress' | 'completed' | 'cancelled' {
+  switch (status) {
+    case 'bidding':
+      return 'pending';
+    case 'driver_assigned':
+    case 'arrived_pickup':
+      return 'accepted';
+    case 'arrived':
+    case 'arrived_dropoff':
+      return 'arrived';
+    case 'in_progress':
+    case 'picked_up':
+    case 'in_transit':
+    case 'failed_delivery':
+      return 'in_progress';
+    case 'completed':
+    case 'delivered':
+    case 'returned':
+      return 'completed';
+    case 'cancelled':
+      return 'cancelled';
+    default:
+      return 'pending';
+  }
+}
+
+export function fromDbRideStatus(raw?: string | null): TripStatus {
+  const val = (raw || '').trim();
+  if (val === 'pending') return 'bidding';
+  if (val === 'accepted') return 'driver_assigned';
+  if (val === 'arrived') return 'arrived';
+  if (val === 'in_progress') return 'in_progress';
+  if (val === 'completed') return 'completed';
+  if (val === 'cancelled') return 'cancelled';
+
+  const validAppStatuses: TripStatus[] = [
+    'bidding',
+    'driver_assigned',
+    'arrived',
+    'in_progress',
+    'completed',
+    'arrived_pickup',
+    'picked_up',
+    'in_transit',
+    'arrived_dropoff',
+    'delivered',
+    'failed_delivery',
+    'returned',
+    'cancelled',
+  ];
+  return validAppStatuses.includes(val as TripStatus) ? (val as TripStatus) : 'bidding';
+}
+
 export function mapRowToDriver(row: RowRecord): Driver {
-  const vRaw = pickStr(row, ['vehicle_type', 'vehicleType'], 'toktok');
-  const vehicleType: VehicleType =
-    vRaw === 'toktok' || vRaw === 'motorcycle' || vRaw === 'car' ? vRaw : 'car';
+  const vRaw = pickStr(row, ['vehicle_type', 'vehicleType'], 'توكتوك');
+  const vehicleType: VehicleType = fromDbVehicleType(vRaw);
   const statusRaw = pickStr(row, ['status'], 'active');
   const status: DriverAccountStatus = statusRaw === 'suspended' ? 'suspended' : 'active';
+  const pwd = unpackPasswordFields(row);
+  const hasExplicitVerified =
+    row.is_verified != null ||
+    row.isVerified != null ||
+    row.doc_status != null ||
+    row.docStatus != null;
 
   return {
     id: pickStr(row, ['id'], `drv-${Date.now()}`),
     name: pickStr(row, ['name'], 'كابتن'),
-    phone: pickStr(row, ['phone'], ''),
+    phone: normalizePhoneInput(pickStr(row, ['phone'], '')),
     centerName: pickStr(row, ['center_name', 'centerName'], 'مدينة كفر الشيخ (العاصمة)'),
     vehicleType,
     carModel: pickStr(row, ['car_model', 'carModel'], ''),
@@ -555,7 +751,7 @@ export function mapRowToDriver(row: RowRecord): Driver {
     carColor: pickStr(row, ['car_color', 'carColor'], 'أبيض'),
     rating: pickNum(row, ['rating'], 5.0),
     ratingCount: pickNum(row, ['rating_count', 'ratingCount'], 1),
-    completedTrips: pickNum(row, ['completed_trips', 'completedTrips'], 0),
+    completedTrips: pickNum(row, ['total_trips', 'completed_trips', 'completedTrips'], 0),
     walletBalance: Math.round(pickNum(row, ['wallet_balance', 'walletBalance'], 0) * 100) / 100,
     codCashHeld:
       row.cod_cash_held != null || row.codCashHeld != null
@@ -603,12 +799,13 @@ export function mapRowToDriver(row: RowRecord): Driver {
           ? 'verified'
           : 'pending_review';
       }
-      return 'verified';
+      return status === 'suspended' ? 'rejected' : 'verified';
     })(),
-    isVerified:
-      row.is_verified != null || row.isVerified != null
+    isVerified: hasExplicitVerified
+      ? row.is_verified != null || row.isVerified != null
         ? pickBool(row, ['is_verified', 'isVerified'], true)
-        : pickStr(row, ['doc_status', 'docStatus'], 'verified') === 'verified',
+        : pickStr(row, ['doc_status', 'docStatus'], 'verified') === 'verified'
+      : status !== 'suspended',
     penaltyPoints:
       row.penalty_points != null || row.penaltyPoints != null
         ? pickNum(row, ['penalty_points', 'penaltyPoints'], 0)
@@ -618,95 +815,54 @@ export function mapRowToDriver(row: RowRecord): Driver {
         ? pickNum(row, ['reliability_score', 'reliabilityScore'], 100)
         : 100,
     accountStatus: (() => {
-      const a = pickStr(row, ['account_status', 'accountStatus'], 'active');
+      const a = pickStr(row, ['account_status', 'accountStatus'], '');
       if (a === 'warning' || a === 'suspended_review') return a as CaptainReliabilityStatus;
-      return 'active';
+      return status === 'suspended' ? 'suspended_review' : 'active';
     })(),
     complaintsCount:
       row.complaints_count != null || row.complaintsCount != null
         ? pickNum(row, ['complaints_count', 'complaintsCount'], 0)
         : 0,
     needsAdminReview: pickBool(row, ['needs_admin_review', 'needsAdminReview'], false),
-    passwordSalt: pickStr(row, ['password_salt', 'passwordSalt'], '') || undefined,
-    passwordHash: pickStr(row, ['password_hash', 'passwordHash'], '') || undefined,
-    password: pickStr(row, ['password'], '') || undefined,
+    passwordSalt: pwd.passwordSalt || undefined,
+    passwordHash: pwd.passwordHash || undefined,
+    password: pwd.password,
   };
 }
 
-export function mapDriverToRow(driver: Driver, camelCase = false, includeExtended = true): RowRecord {
-  const resolvedLicenseUrl =
-    sanitizeAvatarUrl(driver.licenseDocUrl || driver.licenseImageDataUrl || '') || null;
-  const resolvedVerified =
-    typeof driver.isVerified === 'boolean'
-      ? driver.isVerified
-      : (driver.docStatus ?? 'verified') === 'verified';
-
+export function mapDriverToRow(driver: Driver, camelCase = false, _includeExtended = true): RowRecord {
   if (camelCase) {
-    if (includeExtended) {
-      return {
-        ...driver,
-        licenseDocUrl: resolvedLicenseUrl ?? undefined,
-        isVerified: resolvedVerified,
-      };
-    }
-    const {
-      current_zone_id: _z,
-      currentZoneName: _zn,
-      currentLat: _lat,
-      currentLng: _lng,
-      searchRadiusKm: _sr,
-      avatarUrl: _av,
-      licenseDocUrl: _ldu,
-      licenseImageDataUrl: _lid,
-      licenseFileName: _lfn,
-      docStatus: _ds,
-      isVerified: _iv,
-      penaltyPoints: _pp,
-      reliabilityScore: _rs,
-      accountStatus: _as,
-      complaintsCount: _cc,
-      needsAdminReview: _nar,
-      passwordSalt: _ps,
-      passwordHash: _ph,
-      password: _pw,
-      ...base
-    } = driver;
-    return base;
+    return {
+      id: driver.id,
+      name: driver.name,
+      phone: normalizePhoneInput(driver.phone),
+      vehicleType: toDbVehicleType(driver.vehicleType),
+      carModel: driver.carModel,
+      plateNumber: driver.plateNumber,
+      rating: driver.rating,
+      totalTrips: driver.completedTrips,
+      walletBalance: driver.walletBalance,
+      isOnline: driver.isOnline,
+      status: driver.status === 'suspended' ? 'suspended' : 'active',
+    };
   }
-  const baseRow: RowRecord = {
-    id: driver.id,
-    name: driver.name,
-    phone: driver.phone,
-    center_name: driver.centerName,
-    vehicle_type: driver.vehicleType,
-    car_model: driver.carModel,
-    plate_number: driver.plateNumber,
-    car_color: driver.carColor,
-    rating: driver.rating,
-    rating_count: driver.ratingCount,
-    completed_trips: driver.completedTrips,
-    wallet_balance: driver.walletBalance,
-    status: driver.status,
-    is_online: driver.isOnline,
-  };
-  if (!includeExtended) return baseRow;
   return {
-    ...baseRow,
-    avatar_url: driver.avatarUrl ?? null,
-    license_doc_url: resolvedLicenseUrl,
-    is_verified: resolvedVerified,
-    current_zone_id: driver.current_zone_id ?? null,
-    current_zone_name: driver.currentZoneName ?? null,
-    current_lat: driver.currentLat ?? null,
-    current_lng: driver.currentLng ?? null,
-    search_radius_km: driver.searchRadiusKm ?? null,
-    penalty_points: driver.penaltyPoints ?? 0,
-    reliability_score: driver.reliabilityScore ?? 100,
-    account_status: driver.accountStatus ?? 'active',
-    complaints_count: driver.complaintsCount ?? 0,
-    needs_admin_review: driver.needsAdminReview ?? false,
-    ...(driver.passwordSalt ? { password_salt: driver.passwordSalt } : {}),
-    ...(driver.passwordHash ? { password_hash: driver.passwordHash } : {}),
+    id: driver.id,
+    name: driver.name.trim(),
+    phone: normalizePhoneInput(driver.phone),
+    vehicle_type: toDbVehicleType(driver.vehicleType),
+    car_model: driver.carModel || null,
+    plate_number: driver.plateNumber || null,
+    rating: Number.isFinite(driver.rating) ? driver.rating : 5,
+    total_trips: Math.max(0, Math.round(Number(driver.completedTrips) || 0)),
+    wallet_balance: Math.round((Number(driver.walletBalance) || 0) * 100) / 100,
+    is_online: Boolean(driver.isOnline),
+    status: driver.status === 'suspended' ? 'suspended' : 'active',
+    password: encodePasswordForDb({
+      passwordSalt: driver.passwordSalt,
+      passwordHash: driver.passwordHash,
+      password: driver.password,
+    }),
   };
 }
 
@@ -719,7 +875,7 @@ export function mapRowToOffer(row: RowRecord): DriverOffer {
 
   return {
     id: pickStr(row, ['id'], `OFF-${Date.now()}`),
-    requestId: pickStr(row, ['request_id', 'ride_id', 'requestId'], ''),
+    requestId: pickStr(row, ['ride_id', 'request_id', 'requestId'], ''),
     driverId: pickStr(row, ['driver_id', 'driverId'], ''),
     driverName: pickStr(row, ['driver_name', 'driverName'], 'كابتن'),
     avatarUrl:
@@ -727,13 +883,13 @@ export function mapRowToOffer(row: RowRecord): DriverOffer {
     carModel: pickStr(row, ['car_model', 'carModel'], ''),
     plateNumber: pickStr(row, ['plate_number', 'plateNumber'], ''),
     carColor: pickStr(row, ['car_color', 'carColor'], ''),
-    rating: pickNum(row, ['rating'], 4.9),
+    rating: pickNum(row, ['driver_rating', 'rating'], 4.9),
     totalTrips: pickNum(row, ['total_trips', 'totalTrips'], 0),
     etaMinutes: pickNum(row, ['eta_minutes', 'etaMinutes'], 3),
-    proposedFare: pickNum(row, ['proposed_fare', 'proposedFare'], 15),
+    proposedFare: pickNum(row, ['proposed_price', 'proposed_fare', 'proposedFare'], 15),
     isPassengerPrice: pickBool(row, ['is_passenger_price', 'isPassengerPrice'], false),
     status,
-    createdAt: pickStr(row, ['created_at', 'createdAt'], 'الآن'),
+    createdAt: formatDisplayDateTime(pickStr(row, ['created_at', 'createdAt'], '')),
     source,
   };
 }
@@ -741,34 +897,59 @@ export function mapRowToOffer(row: RowRecord): DriverOffer {
 export function mapOfferToRow(
   offer: DriverOffer,
   camelCase = false,
-  includeExtended = true
+  _includeExtended = true,
+  vehicleType: VehicleType = 'toktok'
 ): RowRecord {
   if (camelCase) {
-    if (includeExtended) return { ...offer };
-    const { avatarUrl: _av, ...core } = offer;
-    return core;
+    return {
+      id: offer.id,
+      rideId: offer.requestId,
+      driverId: offer.driverId,
+      driverName: offer.driverName,
+      vehicleType: toDbVehicleType(vehicleType),
+      carModel: offer.carModel || null,
+      plateNumber: offer.plateNumber || null,
+      driverRating: offer.rating,
+      etaMinutes: Math.max(1, Math.round(offer.etaMinutes || 3)),
+      proposedPrice: Math.max(10, Number(offer.proposedFare) || 10),
+      status: offer.status,
+      createdAt: toIsoTimestamp(offer.createdAt),
+    };
   }
-  const base: RowRecord = {
+  return {
     id: offer.id,
-    request_id: offer.requestId,
+    ride_id: offer.requestId,
     driver_id: offer.driverId,
     driver_name: offer.driverName,
-    car_model: offer.carModel,
-    plate_number: offer.plateNumber,
-    car_color: offer.carColor,
-    rating: offer.rating,
-    total_trips: offer.totalTrips,
-    eta_minutes: offer.etaMinutes,
-    proposed_fare: offer.proposedFare,
-    is_passenger_price: offer.isPassengerPrice,
-    status: offer.status,
-    created_at: offer.createdAt,
-    source: offer.source,
+    vehicle_type: toDbVehicleType(vehicleType),
+    car_model: offer.carModel || null,
+    plate_number: offer.plateNumber || null,
+    driver_rating: Number.isFinite(offer.rating) ? offer.rating : 5,
+    eta_minutes: Math.max(1, Math.round(offer.etaMinutes || 3)),
+    proposed_price: Math.max(10, Number(offer.proposedFare) || 10),
+    status:
+      offer.status === 'accepted' || offer.status === 'rejected'
+        ? offer.status
+        : 'pending',
+    created_at: toIsoTimestamp(offer.createdAt),
   };
-  if (!includeExtended) return base;
+}
+
+function splitAreaLabel(rawArea: string): { centerId: string; district: string } {
+  const clean = rawArea.trim();
+  if (!clean) return { centerId: 'kfs_city', district: 'كفر الشيخ' };
+  const sep = clean.includes(' · ') ? ' · ' : clean.includes(' - ') ? ' - ' : null;
+  if (sep) {
+    const [centerPart, ...rest] = clean.split(sep);
+    const district = rest.join(sep).trim() || centerPart.trim();
+    return {
+      centerId: resolveCenterIdFromName(centerPart),
+      district,
+    };
+  }
   return {
-    ...base,
-    avatar_url: offer.avatarUrl ?? null,
+    centerId: resolveCenterIdFromName(clean),
+    district: clean,
   };
 }
 
@@ -776,41 +957,45 @@ export function mapRowToRide(row: RowRecord): {
   ride: RideRequest;
   completedTrip?: CompletedTrip;
 } {
-  const scopeRaw = pickStr(row, ['trip_scope', 'tripScope'], 'internal');
-  const tripScope: TripScope = scopeRaw === 'intercity' ? 'intercity' : 'internal';
+  const scopeRaw = pickStr(row, ['trip_scope', 'tripScope'], '');
   const serviceRaw = pickStr(row, ['service_type', 'serviceType'], 'ride');
   const serviceType: ServiceType = serviceRaw === 'delivery' ? 'delivery' : 'ride';
-  const vRaw = pickStr(row, ['vehicle_type', 'vehicleType'], 'toktok');
-  const vehicleType: VehicleType =
-    vRaw === 'toktok' || vRaw === 'motorcycle' || vRaw === 'car' ? vRaw : 'toktok';
-  const statusRaw = pickStr(row, ['status'], 'bidding');
-  const validStatuses: TripStatus[] = [
-    'bidding',
-    'driver_assigned',
-    'arrived',
-    'in_progress',
-    'completed',
-    'arrived_pickup',
-    'picked_up',
-    'in_transit',
-    'arrived_dropoff',
-    'delivered',
-    'failed_delivery',
-    'returned',
-    'cancelled',
-  ];
-  const status: TripStatus = validStatuses.includes(statusRaw as TripStatus)
-    ? (statusRaw as TripStatus)
-    : 'bidding';
+  const vRaw = pickStr(row, ['vehicle_type', 'vehicleType'], 'توكتوك');
+  const vehicleType: VehicleType = fromDbVehicleType(vRaw);
+  const statusRaw = pickStr(row, ['status'], 'pending');
+  const status: TripStatus = fromDbRideStatus(statusRaw);
+
+  const pickupAreaRaw = pickStr(row, ['pickup_area', 'pickupArea'], '');
+  const dropoffAreaRaw = pickStr(row, ['dropoff_area', 'dropoffArea'], '');
+  const parsedPickup = splitAreaLabel(pickupAreaRaw);
+  const parsedDropoff = splitAreaLabel(dropoffAreaRaw);
+
+  const pickupCenterId =
+    pickStr(row, ['pickup_center_id', 'pickupCenterId'], '') || parsedPickup.centerId;
+  const pickupDistrict =
+    pickStr(row, ['pickup_district', 'pickupDistrict'], '') || parsedPickup.district;
+  const dropoffCenterId =
+    pickStr(row, ['dropoff_center_id', 'dropoffCenterId'], '') || parsedDropoff.centerId;
+  const dropoffDistrict =
+    pickStr(row, ['dropoff_district', 'dropoffDistrict'], '') || parsedDropoff.district;
+
+  const tripScope: TripScope =
+    scopeRaw === 'intercity' || scopeRaw === 'internal'
+      ? (scopeRaw as TripScope)
+      : pickupCenterId !== dropoffCenterId
+      ? 'intercity'
+      : 'internal';
 
   const assignedOfferRaw = parseJsonField<RowRecord>(row.assigned_offer ?? row.assignedOffer);
   const assignedOffer = assignedOfferRaw ? mapRowToOffer(assignedOfferRaw) : undefined;
   const chatMessages =
     parseJsonField<ChatMessage[]>(row.chat_messages ?? row.chatMessages) ?? [];
 
-  const finalFareRaw = row.final_fare ?? row.finalFare;
+  const finalFareRaw = row.final_price ?? row.final_fare ?? row.finalFare;
   const finalFare =
-    finalFareRaw != null ? pickNum(row, ['final_fare', 'finalFare'], 0) : undefined;
+    finalFareRaw != null
+      ? pickNum(row, ['final_price', 'final_fare', 'finalFare'], 0)
+      : undefined;
 
   const feePayerRaw = pickStr(row, ['fee_payer', 'feePayer'], 'sender');
   const feePayer: FeePayer = feePayerRaw === 'recipient' ? 'recipient' : 'sender';
@@ -820,6 +1005,17 @@ export function mapRowToRide(row: RowRecord): {
       ? pickNum(row, ['cod_amount', 'codAmount'], 0)
       : undefined;
 
+  const passengerPhone =
+    normalizePhoneInput(pickStr(row, ['passenger_phone', 'passengerPhone'], '')) ||
+    undefined;
+  const distanceKm = pickNum(
+    row,
+    ['estimated_distance_km', 'distance_km', 'distanceKm'],
+    2.5
+  );
+  const offeredFare = pickNum(row, ['offered_price', 'offered_fare', 'offeredFare'], 15);
+  const fairPrice = pickNum(row, ['fair_price', 'fairPrice'], offeredFare);
+
   const ride: RideRequest = {
     id: pickStr(row, ['id'], `REQ-${Date.now()}`),
     serviceType,
@@ -828,15 +1024,15 @@ export function mapRowToRide(row: RowRecord): {
         ? pickNum(row, ['state_version', 'stateVersion'], 1)
         : 1,
     passengerName: pickStr(row, ['passenger_name', 'passengerName'], 'راكب'),
-    passengerPhone: pickStr(row, ['passenger_phone', 'passengerPhone'], '') || undefined,
+    passengerPhone,
     hidePhoneNumber:
       row.hide_phone_number != null || row.hidePhoneNumber != null
         ? pickBool(row, ['hide_phone_number', 'hidePhoneNumber'], true)
-        : undefined,
+        : true,
     passengerRating: pickNum(row, ['passenger_rating', 'passengerRating'], 4.9),
     tripScope,
-    pickupCenterId: pickStr(row, ['pickup_center_id', 'pickupCenterId'], 'kfs_city'),
-    pickupDistrict: pickStr(row, ['pickup_district', 'pickupDistrict'], ''),
+    pickupCenterId,
+    pickupDistrict,
     pickupLandmark: pickStr(row, ['pickup_landmark', 'pickupLandmark'], ''),
     pickupZoneId: pickStr(row, ['pickup_zone_id', 'pickupZoneId'], '') || undefined,
     pickupLat:
@@ -847,8 +1043,8 @@ export function mapRowToRide(row: RowRecord): {
       row.pickup_lng != null || row.pickupLng != null
         ? pickNum(row, ['pickup_lng', 'pickupLng'], 0)
         : undefined,
-    dropoffCenterId: pickStr(row, ['dropoff_center_id', 'dropoffCenterId'], 'kfs_city'),
-    dropoffDistrict: pickStr(row, ['dropoff_district', 'dropoffDistrict'], ''),
+    dropoffCenterId,
+    dropoffDistrict,
     dropoffLandmark: pickStr(row, ['dropoff_landmark', 'dropoffLandmark'], ''),
     dropoffZoneId: pickStr(row, ['dropoff_zone_id', 'dropoffZoneId'], '') || undefined,
     dropoffLat:
@@ -860,20 +1056,44 @@ export function mapRowToRide(row: RowRecord): {
         ? pickNum(row, ['dropoff_lng', 'dropoffLng'], 0)
         : undefined,
     vehicleType,
-    distanceKm: pickNum(row, ['distance_km', 'distanceKm'], 2.5),
-    estimatedMinutes: pickNum(row, ['estimated_minutes', 'estimatedMinutes'], 8),
-    fairPrice: pickNum(row, ['fair_price', 'fairPrice'], 15),
-    offeredFare: pickNum(row, ['offered_fare', 'offeredFare'], 15),
+    distanceKm,
+    estimatedMinutes: pickNum(
+      row,
+      ['estimated_minutes', 'estimatedMinutes'],
+      Math.max(8, Math.round(distanceKm * 3))
+    ),
+    fairPrice,
+    offeredFare,
     notes: pickStr(row, ['notes'], ''),
     status,
-    createdAt: pickStr(row, ['created_at', 'createdAt'], 'الآن'),
-    isFromPassengerMode: pickBool(
-      row,
-      ['is_from_passenger_mode', 'isFromPassengerMode'],
-      false
-    ),
+    createdAt: formatDisplayDateTime(pickStr(row, ['created_at', 'createdAt'], '')),
+    isFromPassengerMode:
+      row.is_from_passenger_mode != null || row.isFromPassengerMode != null
+        ? pickBool(row, ['is_from_passenger_mode', 'isFromPassengerMode'], true)
+        : Boolean(passengerPhone),
     assignedDriverId: pickStr(row, ['assigned_driver_id', 'assignedDriverId'], '') || undefined,
-    assignedOffer,
+    assignedOffer:
+      assignedOffer ||
+      (pickStr(row, ['assigned_driver_id', 'assignedDriverId'], '') &&
+      pickStr(row, ['assigned_driver_name', 'assignedDriverName'], '')
+        ? {
+            id: `OFF-${pickStr(row, ['id'], '0')}`,
+            requestId: pickStr(row, ['id'], ''),
+            driverId: pickStr(row, ['assigned_driver_id', 'assignedDriverId'], ''),
+            driverName: pickStr(row, ['assigned_driver_name', 'assignedDriverName'], 'كابتن'),
+            carModel: '',
+            plateNumber: '',
+            carColor: '',
+            rating: 5,
+            totalTrips: 0,
+            etaMinutes: 3,
+            proposedFare: finalFare ?? offeredFare,
+            isPassengerPrice: true,
+            status: 'accepted',
+            createdAt: formatDisplayDateTime(pickStr(row, ['created_at', 'createdAt'], '')),
+            source: 'live_driver',
+          }
+        : undefined),
     finalFare,
     chatMessages: Array.isArray(chatMessages) ? chatMessages : [],
     ratingSubmitted:
@@ -905,7 +1125,9 @@ export function mapRowToRide(row: RowRecord): {
     })(),
     paymentMethod: (() => {
       const pm = pickStr(row, ['payment_method', 'paymentMethod'], 'cash');
-      return pm === 'instapay_vodafone' ? ('instapay_vodafone' as OrderPaymentMethod) : ('cash' as OrderPaymentMethod);
+      return pm === 'instapay_vodafone'
+        ? ('instapay_vodafone' as OrderPaymentMethod)
+        : ('cash' as OrderPaymentMethod);
     })(),
     cashChangePreference: (() => {
       const cp = pickStr(row, ['cash_change_preference', 'cashChangePreference'], '');
@@ -914,7 +1136,8 @@ export function mapRowToRide(row: RowRecord): {
     })(),
     tripPin: pickStr(row, ['trip_pin', 'tripPin'], '') || undefined,
     assignedAt: pickStr(row, ['assigned_at', 'assignedAt'], '') || undefined,
-    autoReopenedReason: pickStr(row, ['auto_reopened_reason', 'autoReopenedReason'], '') || undefined,
+    autoReopenedReason:
+      pickStr(row, ['auto_reopened_reason', 'autoReopenedReason'], '') || undefined,
   };
 
   let completedTrip: CompletedTrip | undefined;
@@ -924,10 +1147,24 @@ export function mapRowToRide(row: RowRecord): {
     const revRaw = pickStr(row, ['revenue_model', 'revenueModel'], 'percentage');
     const revenueModel: RevenueModel = revRaw === 'subscription' ? 'subscription' : 'percentage';
     const fare = finalFare ?? ride.offeredFare;
-    const rate = pickNum(row, ['commission_rate', 'commissionRate'], revenueModel === 'percentage' ? 10 : 0);
-    const profit =
-      row.platform_profit != null || row.platformProfit != null
+    const dbCommission =
+      row.commission_amount != null
+        ? pickNum(row, ['commission_amount'], 0)
+        : row.platform_profit != null || row.platformProfit != null
         ? pickNum(row, ['platform_profit', 'platformProfit'], 0)
+        : undefined;
+    const rate = pickNum(
+      row,
+      ['commission_rate', 'commissionRate'],
+      dbCommission != null && fare > 0
+        ? Math.round((dbCommission / fare) * 100)
+        : revenueModel === 'percentage'
+        ? 10
+        : 0
+    );
+    const profit =
+      dbCommission != null
+        ? dbCommission
         : revenueModel === 'percentage'
         ? Math.round(((fare * rate) / 100) * 100) / 100
         : 0;
@@ -939,7 +1176,9 @@ export function mapRowToRide(row: RowRecord): {
     completedTrip = {
       id: pickStr(row, ['trip_code', 'tripCode', 'id'], ride.id),
       serviceType,
-      dateTime: pickStr(row, ['completed_at', 'date_time', 'dateTime', 'created_at'], 'الآن'),
+      dateTime: formatDisplayDateTime(
+        pickStr(row, ['completed_at', 'date_time', 'dateTime', 'created_at'], '')
+      ),
       tripScope: ride.tripScope,
       pickupLabel: pickStr(
         row,
@@ -958,7 +1197,7 @@ export function mapRowToRide(row: RowRecord): {
       passengerName: ride.passengerName,
       driverId: ride.assignedDriverId || ride.assignedOffer?.driverId || '',
       driverName:
-        pickStr(row, ['driver_name', 'driverName'], '') ||
+        pickStr(row, ['assigned_driver_name', 'driver_name', 'driverName'], '') ||
         ride.assignedOffer?.driverName ||
         'كابتن',
       driverAvatarUrl:
@@ -997,164 +1236,166 @@ export function mapRideToRow(
   ride: RideRequest,
   extraCompleted?: CompletedTrip,
   camelCase = false,
-  includeExtended = true
+  _includeExtended = true
 ): RowRecord {
+  const pickupCenterName = getCenterById(ride.pickupCenterId).name;
+  const dropoffCenterName = getCenterById(ride.dropoffCenterId).name;
+  const pickupArea = `${pickupCenterName} · ${ride.pickupDistrict}`.trim();
+  const dropoffArea = `${dropoffCenterName} · ${ride.dropoffDistrict}`.trim();
+  const dbStatus = toDbRideStatus(ride.status);
+  const isTerminalDone = dbStatus === 'completed';
+
   if (camelCase) {
-    const base = {
-      ...ride,
-      ...(extraCompleted
-        ? {
-            tripCode: extraCompleted.id,
-            dateTime: extraCompleted.dateTime,
-            pickupLabel: extraCompleted.pickupLabel,
-            dropoffLabel: extraCompleted.dropoffLabel,
-            driverName: extraCompleted.driverName,
-            revenueModel: extraCompleted.revenueModel,
-            commissionRate: extraCompleted.commissionRate,
-            platformProfit: extraCompleted.platformProfit,
-            driverNetProfit: extraCompleted.driverNetProfit,
-          }
-        : {}),
+    return {
+      id: ride.id,
+      passengerName: ride.passengerName,
+      passengerPhone: ride.passengerPhone ? normalizePhoneInput(ride.passengerPhone) : null,
+      vehicleType: toDbVehicleType(ride.vehicleType),
+      pickupArea,
+      pickupLandmark: ride.pickupLandmark || null,
+      dropoffArea,
+      dropoffLandmark: ride.dropoffLandmark || null,
+      estimatedDistanceKm: Number.isFinite(ride.distanceKm) ? ride.distanceKm : 2,
+      fairPrice: Number.isFinite(ride.fairPrice) ? ride.fairPrice : ride.offeredFare,
+      offeredPrice: Number.isFinite(ride.offeredFare) ? ride.offeredFare : 15,
+      finalPrice: ride.finalFare ?? extraCompleted?.finalFare ?? null,
+      commissionAmount: extraCompleted?.platformProfit ?? 0,
+      notes: ride.notes || null,
+      status: dbStatus,
+      assignedDriverId: ride.assignedDriverId || null,
+      assignedDriverName:
+        extraCompleted?.driverName || ride.assignedOffer?.driverName || null,
+      createdAt: toIsoTimestamp(ride.createdAt),
+      completedAt: isTerminalDone
+        ? toIsoTimestamp(extraCompleted?.dateTime)
+        : null,
     };
-    if (includeExtended) return base;
-    const {
-      pickupZoneId: _pz,
-      pickupLat: _plat,
-      pickupLng: _plng,
-      dropoffZoneId: _dz,
-      dropoffLat: _dlat,
-      dropoffLng: _dlng,
-      serviceType: _st,
-      stateVersion: _sv,
-      hidePhoneNumber: _hp,
-      tripPreferences: _tp,
-      paymentMethod: _pm,
-      cashChangePreference: _cp,
-      tripPin: _tpin,
-      assignedAt: _aa,
-      assignedCaptainLat: _acl,
-      assignedCaptainLng: _acln,
-      captainEnRouteConfirmed: _cec,
-      noMovementWarned: _nmw,
-      noMovementWarningAt: _nmwa,
-      autoReopenedReason: _arr,
-      ...core
-    } = base;
-    return core;
   }
 
-  const baseRow: RowRecord = {
-    id: ride.id,
-    passenger_name: ride.passengerName,
-    passenger_rating: ride.passengerRating,
-    trip_scope: ride.tripScope,
-    pickup_center_id: ride.pickupCenterId,
-    pickup_district: ride.pickupDistrict,
-    pickup_landmark: ride.pickupLandmark,
-    dropoff_center_id: ride.dropoffCenterId,
-    dropoff_district: ride.dropoffDistrict,
-    dropoff_landmark: ride.dropoffLandmark,
-    vehicle_type: ride.vehicleType,
-    distance_km: ride.distanceKm,
-    estimated_minutes: ride.estimatedMinutes,
-    fair_price: ride.fairPrice,
-    offered_fare: ride.offeredFare,
-    notes: ride.notes,
-    status: ride.status,
-    created_at: ride.createdAt,
-    is_from_passenger_mode: ride.isFromPassengerMode,
-    assigned_driver_id: ride.assignedDriverId ?? null,
-    assigned_offer: ride.assignedOffer ?? null,
-    final_fare: ride.finalFare ?? null,
-    chat_messages: ride.chatMessages,
-    rating_submitted: ride.ratingSubmitted ?? null,
-    rating_comment: ride.ratingComment ?? null,
-    ...(extraCompleted
-      ? {
-          trip_code: extraCompleted.id,
-          completed_at: extraCompleted.dateTime,
-          driver_name: extraCompleted.driverName,
-          revenue_model: extraCompleted.revenueModel,
-          commission_rate: extraCompleted.commissionRate,
-          platform_profit: extraCompleted.platformProfit,
-          driver_net_profit: extraCompleted.driverNetProfit,
-        }
-      : {}),
-  };
-  if (!includeExtended) return baseRow;
   return {
-    ...baseRow,
-    service_type: ride.serviceType ?? 'ride',
-    state_version: ride.stateVersion ?? 1,
-    hide_phone_number: ride.hidePhoneNumber ?? true,
-    pickup_zone_id: ride.pickupZoneId ?? null,
-    pickup_lat: ride.pickupLat ?? null,
-    pickup_lng: ride.pickupLng ?? null,
-    dropoff_zone_id: ride.dropoffZoneId ?? null,
-    dropoff_lat: ride.dropoffLat ?? null,
-    dropoff_lng: ride.dropoffLng ?? null,
-    trip_preferences: ride.tripPreferences ?? [],
-    payment_method: ride.paymentMethod ?? 'cash',
-    cash_change_preference: ride.cashChangePreference ?? null,
-    trip_pin: ride.tripPin ?? null,
-    assigned_at: ride.assignedAt ?? null,
-    auto_reopened_reason: ride.autoReopenedReason ?? null,
+    id: ride.id,
+    passenger_name: ride.passengerName.trim() || 'راكب',
+    passenger_phone: ride.passengerPhone ? normalizePhoneInput(ride.passengerPhone) : null,
+    vehicle_type: toDbVehicleType(ride.vehicleType),
+    pickup_area: pickupArea,
+    pickup_landmark: ride.pickupLandmark || null,
+    dropoff_area: dropoffArea,
+    dropoff_landmark: ride.dropoffLandmark || null,
+    estimated_distance_km: Number.isFinite(ride.distanceKm) ? ride.distanceKm : 2,
+    fair_price: Number.isFinite(ride.fairPrice) ? ride.fairPrice : ride.offeredFare,
+    offered_price: Number.isFinite(ride.offeredFare) ? ride.offeredFare : 15,
+    final_price: ride.finalFare ?? extraCompleted?.finalFare ?? null,
+    commission_amount: extraCompleted?.platformProfit ?? 0,
+    notes: ride.notes || null,
+    status: dbStatus,
+    assigned_driver_id: ride.assignedDriverId || null,
+    assigned_driver_name:
+      extraCompleted?.driverName || ride.assignedOffer?.driverName || null,
+    created_at: toIsoTimestamp(ride.createdAt),
+    completed_at: isTerminalDone
+      ? toIsoTimestamp(extraCompleted?.dateTime)
+      : null,
   };
 }
 
 export function mapRowToTx(row: RowRecord): WalletTransaction {
+  const noteText = pickStr(row, ['note'], '');
   const tRaw = pickStr(row, ['type'], 'wallet_topup');
+  const isSubscription =
+    tRaw === 'subscription_fee' || noteText.startsWith('[اشتراك]');
   const validTypes: WalletTransaction['type'][] = [
     'commission_deduction',
     'wallet_topup',
     'subscription_fee',
     'welcome_bonus',
   ];
-  const type: WalletTransaction['type'] = validTypes.includes(tRaw as WalletTransaction['type'])
+  const type: WalletTransaction['type'] = isSubscription
+    ? 'subscription_fee'
+    : validTypes.includes(tRaw as WalletTransaction['type'])
     ? (tRaw as WalletTransaction['type'])
     : 'wallet_topup';
 
+  const defaultLabel =
+    type === 'commission_deduction'
+      ? 'خصم عمولة رحلة'
+      : type === 'welcome_bonus'
+      ? 'رصيد ترحيبي للكابتن'
+      : type === 'subscription_fee'
+      ? 'رسوم اشتراك الكابتن'
+      : 'شحن محفظة الكابتن';
+
   return {
     id: pickStr(row, ['id'], `TX-${Date.now()}`),
-    dateTime: pickStr(row, ['date_time', 'dateTime', 'created_at'], 'الآن'),
+    dateTime: formatDisplayDateTime(
+      pickStr(row, ['date_time', 'dateTime', 'created_at'], '')
+    ),
     driverId: pickStr(row, ['driver_id', 'driverId'], ''),
     driverName: pickStr(row, ['driver_name', 'driverName'], 'كابتن'),
     type,
-    label: pickStr(row, ['label'], 'حركة مالية'),
+    label: pickStr(row, ['label'], '') || noteText || defaultLabel,
     amount: pickNum(row, ['amount'], 0),
     balanceAfter: pickNum(row, ['balance_after', 'balanceAfter'], 0),
-    methodOrRef: pickStr(row, ['method_or_ref', 'methodOrRef'], ''),
-    note: pickStr(row, ['note'], '') || undefined,
+    methodOrRef: pickStr(row, ['ride_id', 'method_or_ref', 'methodOrRef'], ''),
+    note: noteText || undefined,
   };
 }
 
 export function mapTxToRow(tx: WalletTransaction, camelCase = false): RowRecord {
+  const dbType: 'commission_deduction' | 'wallet_topup' | 'welcome_bonus' =
+    tx.type === 'wallet_topup'
+      ? 'wallet_topup'
+      : tx.type === 'welcome_bonus'
+      ? 'welcome_bonus'
+      : 'commission_deduction';
+  const noteWithSubTag =
+    tx.type === 'subscription_fee' && !(tx.note || '').startsWith('[اشتراك]')
+      ? `[اشتراك] ${tx.note || tx.label || ''}`.trim()
+      : tx.note || tx.label || null;
+
   if (camelCase) {
-    return { ...tx };
+    return {
+      id: tx.id,
+      driverId: tx.driverId,
+      driverName: tx.driverName,
+      rideId: tx.methodOrRef || null,
+      type: dbType,
+      amount: tx.amount,
+      balanceAfter: tx.balanceAfter,
+      note: noteWithSubTag,
+      createdAt: toIsoTimestamp(tx.dateTime),
+    };
   }
   return {
     id: tx.id,
-    date_time: tx.dateTime,
     driver_id: tx.driverId,
     driver_name: tx.driverName,
-    type: tx.type,
-    label: tx.label,
-    amount: tx.amount,
-    balance_after: tx.balanceAfter,
-    method_or_ref: tx.methodOrRef,
-    note: tx.note ?? null,
+    ride_id: tx.methodOrRef || null,
+    type: dbType,
+    amount: Math.round((Number(tx.amount) || 0) * 100) / 100,
+    balance_after: Math.round((Number(tx.balanceAfter) || 0) * 100) / 100,
+    note: noteWithSubTag,
+    created_at: toIsoTimestamp(tx.dateTime),
   };
 }
 
 export function mapRowToSettings(row: RowRecord): PlatformSettings {
-  const revRaw = pickStr(row, ['revenue_model', 'revenueModel'], 'percentage');
+  const revRaw = pickStr(row, ['revenue_model', 'revenueModel'], 'commission');
   const revenueModel: RevenueModel = revRaw === 'subscription' ? 'subscription' : 'percentage';
   const cadRaw = pickStr(row, ['subscription_cadence', 'subscriptionCadence'], 'daily');
   const subscriptionCadence: SubscriptionCadence = cadRaw === 'monthly' ? 'monthly' : 'daily';
+  const collectionPhone = pickStr(
+    row,
+    ['collection_phone', 'collectionPhone', 'vodafone_cash_number', 'vodafoneCashNumber'],
+    INITIAL_SETTINGS.vodafoneCashNumber || '01022628521'
+  );
 
   return {
     revenueModel,
-    commissionRate: pickNum(row, ['commission_rate', 'commissionRate'], INITIAL_SETTINGS.commissionRate),
+    commissionRate: pickNum(
+      row,
+      ['commission_percent', 'commission_rate', 'commissionRate'],
+      INITIAL_SETTINGS.commissionRate
+    ),
     minWalletLimit: pickNum(row, ['min_wallet_limit', 'minWalletLimit'], INITIAL_SETTINGS.minWalletLimit),
     welcomeBonus: pickNum(row, ['welcome_bonus', 'welcomeBonus'], INITIAL_SETTINGS.welcomeBonus),
     subscriptionCadence,
@@ -1199,58 +1440,50 @@ export function mapRowToSettings(row: RowRecord): PlatformSettings {
     ),
     vodafoneCashNumber: pickStr(
       row,
-      ['vodafone_cash_number', 'vodafoneCashNumber'],
-      INITIAL_SETTINGS.vodafoneCashNumber || '01022628521'
+      ['vodafone_cash_number', 'vodafoneCashNumber', 'collection_phone'],
+      collectionPhone
     ),
     instapayNumber: pickStr(
       row,
-      ['instapay_number', 'instapayNumber'],
-      INITIAL_SETTINGS.instapayNumber || '01022628521'
+      ['instapay_number', 'instapayNumber', 'collection_phone'],
+      collectionPhone
     ),
   };
 }
 
 export function mapSettingsToRow(
   settings: PlatformSettings,
-  id: string | number = 'platform_config',
+  id: string | number = 'default',
   camelCase = false,
-  includeExtended = true
+  _includeExtended = true
 ): RowRecord {
-  const safeLogoUrl = sanitizeBrandLogoUrl(settings.brandLogoUrl) || null;
+  const resolvedId = !id || id === 'platform_config' ? 'default' : String(id);
+  const dbModel = settings.revenueModel === 'subscription' ? 'subscription' : 'commission';
+  const collectionPhone = (
+    settings.vodafoneCashNumber ||
+    settings.instapayNumber ||
+    '01022628521'
+  ).trim();
+
   if (camelCase) {
-    if (includeExtended) return { id, ...settings, logoUrl: safeLogoUrl ?? undefined };
-    const {
-      unjustifiedCancelPenaltyPoints: _u,
-      complaintPenaltyPoints: _c,
-      penaltySuspendThreshold: _p,
-      complaintSuspendCountThreshold: _cs,
-      brandLogoUrl: _bl,
-      vodafoneCashNumber: _vc,
-      instapayNumber: _ip,
-      ...base
-    } = settings;
-    return { id, ...base };
+    return {
+      id: resolvedId,
+      revenueModel: dbModel,
+      commissionPercent: Number(settings.commissionRate) || 0,
+      welcomeBonus: Number(settings.welcomeBonus) || 0,
+      minWalletLimit: Number(settings.minWalletLimit) || 0,
+      collectionPhone,
+      updatedAt: new Date().toISOString(),
+    };
   }
-  const baseRow: RowRecord = {
-    id,
-    revenue_model: settings.revenueModel,
-    commission_rate: settings.commissionRate,
-    min_wallet_limit: settings.minWalletLimit,
-    welcome_bonus: settings.welcomeBonus,
-    subscription_cadence: settings.subscriptionCadence,
-    subscription_daily_fee: settings.subscriptionDailyFee,
-    subscription_monthly_fee: settings.subscriptionMonthlyFee,
-  };
-  if (!includeExtended) return baseRow;
   return {
-    ...baseRow,
-    logo_url: safeLogoUrl,
-    unjustified_cancel_penalty_points: settings.unjustifiedCancelPenaltyPoints ?? 10,
-    complaint_penalty_points: settings.complaintPenaltyPoints ?? 15,
-    penalty_suspend_threshold: settings.penaltySuspendThreshold ?? 50,
-    complaint_suspend_count_threshold: settings.complaintSuspendCountThreshold ?? 3,
-    vodafone_cash_number: settings.vodafoneCashNumber || '01022628521',
-    instapay_number: settings.instapayNumber || '01022628521',
+    id: resolvedId,
+    revenue_model: dbModel,
+    commission_percent: Math.max(0, Number(settings.commissionRate) || 0),
+    welcome_bonus: Math.max(0, Number(settings.welcomeBonus) || 0),
+    min_wallet_limit: Math.max(0, Number(settings.minWalletLimit) || 0),
+    collection_phone: collectionPhone,
+    updated_at: new Date().toISOString(),
   };
 }
 
@@ -1469,53 +1702,57 @@ export function mapRowToUserAccount(row: RowRecord): RegisteredAccount {
     roleRaw === 'owner' || roleRaw === 'admin' || roleRaw === 'captain'
       ? roleRaw
       : 'rider';
-  const statusRaw = pickStr(row, ['status'], 'pending_approval');
+  const statusRaw = pickStr(row, ['status'], 'approved');
   const status: AccountStatus =
-    statusRaw === 'approved' || statusRaw === 'suspended' || statusRaw === 'rejected'
+    statusRaw === 'pending_approval' ||
+    statusRaw === 'suspended' ||
+    statusRaw === 'rejected'
       ? statusRaw
-      : 'pending_approval';
+      : 'approved';
   const permRaw = pickStr(row, ['permission'], '');
   const permission: StaffPermission | undefined =
     permRaw === 'review_drivers' || permRaw === 'orders_and_wallets' || permRaw === 'full_admin'
       ? permRaw
+      : role === 'owner' || role === 'admin'
+      ? 'full_admin'
       : undefined;
+  const pwd = unpackPasswordFields(row);
+  const createdAt = formatDisplayDateTime(pickStr(row, ['created_at', 'createdAt'], ''));
 
   return {
     id: pickStr(row, ['id'], `ACC-${Date.now()}`),
     role,
     status,
-    fullName: pickStr(row, ['full_name', 'fullName'], 'مستخدم توصيلة'),
+    fullName: pickStr(row, ['name', 'full_name', 'fullName'], 'مستخدم توصيلة'),
     phone: normalizePhoneInput(pickStr(row, ['phone'], '')),
-    centerName: pickStr(row, ['center_name', 'centerName'], '') || undefined,
+    centerName: pickStr(row, ['center_name', 'centerName', 'area'], '') || undefined,
     permission,
-    passwordSalt: pickStr(row, ['password_salt', 'passwordSalt'], ''),
-    passwordHash: pickStr(row, ['password_hash', 'passwordHash'], ''),
+    passwordSalt: pwd.passwordSalt,
+    passwordHash: pwd.passwordHash,
     driverId: pickStr(row, ['driver_id', 'driverId'], '') || undefined,
     approvalRequestId: pickStr(row, ['approval_request_id', 'approvalRequestId'], '') || undefined,
     rejectionReason: pickStr(row, ['rejection_reason', 'rejectionReason'], '') || undefined,
     suspensionReason: pickStr(row, ['suspension_reason', 'suspensionReason'], '') || undefined,
-    createdAt: pickStr(row, ['created_at', 'createdAt'], new Date().toISOString()),
-    updatedAt: pickStr(row, ['updated_at', 'updatedAt'], new Date().toISOString()),
+    createdAt,
+    updatedAt: formatDisplayDateTime(pickStr(row, ['updated_at', 'updatedAt'], '')) || createdAt,
   };
 }
 
-export function mapUserAccountToRow(acc: RegisteredAccount): RowRecord {
+export function mapUserAccountToRow(
+  acc: RegisteredAccount,
+  includeIdIfUuid = true
+): RowRecord {
+  const encodedPassword = encodePasswordForDb({
+    passwordSalt: acc.passwordSalt,
+    passwordHash: acc.passwordHash,
+  });
   return {
-    id: acc.id,
-    full_name: acc.fullName,
+    ...(includeIdIfUuid && isValidUuid(acc.id) ? { id: acc.id } : {}),
+    name: acc.fullName.trim(),
     phone: normalizePhoneInput(acc.phone),
     role: acc.role,
-    status: acc.status,
-    permission: acc.permission ?? (acc.role === 'owner' ? 'full_admin' : null),
-    center_name: acc.centerName ?? null,
-    password_salt: acc.passwordSalt,
-    password_hash: acc.passwordHash,
-    driver_id: acc.driverId ?? null,
-    approval_request_id: acc.approvalRequestId ?? null,
-    rejection_reason: acc.rejectionReason ?? null,
-    suspension_reason: acc.suspensionReason ?? null,
-    created_at: acc.createdAt,
-    updated_at: acc.updatedAt,
+    password: encodedPassword,
+    created_at: toIsoTimestamp(acc.createdAt),
   };
 }
 
@@ -1527,64 +1764,124 @@ export async function fetchUserAccountByPhoneFromSupabase(
   if (!normalized) return null;
   try {
     const { data, error } = await supabase
-      .from('user_accounts')
+      .from('accounts')
       .select('*')
       .eq('phone', normalized)
       .limit(1)
       .maybeSingle();
-    if (error || !data) return null;
+    if (error) {
+      notifySupabaseSyncFailure('قراءة بيانات الحساب', error);
+      return null;
+    }
+    if (!data) return null;
     return mapRowToUserAccount(data as RowRecord);
-  } catch {
+  } catch (err) {
+    notifySupabaseSyncFailure('قراءة بيانات الحساب', err);
     return null;
   }
 }
 
 export async function syncUpsertUserAccount(
   acc: RegisteredAccount
-): Promise<{ ok: boolean; error?: string }> {
-  if (!supabase) return { ok: false, error: 'Supabase not configured' };
+): Promise<{ ok: boolean; error?: string; account?: RegisteredAccount }> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
+  const normalizedPhone = normalizePhoneInput(acc.phone);
   try {
-    const { error } = await supabase
-      .from('user_accounts')
-      .upsert(mapUserAccountToRow(acc), { onConflict: 'phone' });
-    if (error) {
-      notifySupabaseSyncFailure('حفظ بيانات الحساب', error);
-      return { ok: false, error: error.message };
+    let existingId: string | null = isValidUuid(acc.id) ? acc.id : null;
+    if (normalizedPhone) {
+      const { data: existingByPhone, error: lookupErr } = await supabase
+        .from('accounts')
+        .select('id')
+        .eq('phone', normalizedPhone)
+        .limit(1)
+        .maybeSingle();
+      if (lookupErr) {
+        notifySupabaseSyncFailure('حفظ بيانات الحساب', lookupErr);
+        return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
+      }
+      if (existingByPhone && typeof existingByPhone.id === 'string') {
+        existingId = existingByPhone.id;
+      }
+    }
+
+    const rowPayload = mapUserAccountToRow(acc, false);
+    const result = existingId
+      ? await supabase
+          .from('accounts')
+          .update({
+            name: rowPayload.name,
+            phone: rowPayload.phone,
+            role: rowPayload.role,
+            ...(rowPayload.password ? { password: rowPayload.password } : {}),
+          })
+          .eq('id', existingId)
+          .select('*')
+          .single()
+      : await supabase
+          .from('accounts')
+          .insert(mapUserAccountToRow(acc, true))
+          .select('*')
+          .single();
+
+    if (result.error) {
+      notifySupabaseSyncFailure('حفظ بيانات الحساب', result.error);
+      return { ok: false, error: formatSupabaseErrorReason(result.error) };
     }
     notifySupabaseSyncSuccess('حفظ بيانات الحساب');
-    return { ok: true };
+    return {
+      ok: true,
+      account: result.data ? mapRowToUserAccount(result.data as RowRecord) : acc,
+    };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ بيانات الحساب', err);
     return {
       ok: false,
-      error: err instanceof Error ? err.message : 'Sync failed',
+      error: formatSupabaseErrorReason(err),
     };
   }
 }
 
 export async function syncDeleteUserAccount(
-  accountId: string
+  accountId: string,
+  phone?: string
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!supabase || !accountId) return { ok: false };
+  if (!supabase || (!accountId && !phone)) return { ok: false, error: 'بيانات الحذف غير مكتملة' };
   try {
-    const { error } = await supabase.from('user_accounts').delete().eq('id', accountId);
-    if (error) return { ok: false, error: error.message };
+    if (isValidUuid(accountId)) {
+      const { error } = await supabase.from('accounts').delete().eq('id', accountId);
+      if (error) {
+        notifySupabaseSyncFailure('حذف بيانات الحساب', error);
+        return { ok: false, error: formatSupabaseErrorReason(error) };
+      }
+      return { ok: true };
+    }
+    const normPhone = phone ? normalizePhoneInput(phone) : '';
+    if (normPhone) {
+      const { error } = await supabase.from('accounts').delete().eq('phone', normPhone);
+      if (error) {
+        notifySupabaseSyncFailure('حذف بيانات الحساب', error);
+        return { ok: false, error: formatSupabaseErrorReason(error) };
+      }
+      return { ok: true };
+    }
     return { ok: true };
-  } catch {
-    return { ok: false };
+  } catch (err) {
+    notifySupabaseSyncFailure('حذف بيانات الحساب', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
 export function mapRowToRider(row: RowRecord): RiderRecord {
+  const pwd = unpackPasswordFields(row);
   return {
     id: pickStr(row, ['id'], `RDR-${Date.now()}`),
     name: pickStr(row, ['name', 'full_name', 'fullName'], 'راكب'),
     phone: normalizePhoneInput(pickStr(row, ['phone'], '')),
-    centerName: pickStr(row, ['center_name', 'centerName'], '') || undefined,
+    centerName: pickStr(row, ['area', 'center_name', 'centerName'], '') || undefined,
     rating: row.rating != null ? pickNum(row, ['rating'], 5.0) : 5.0,
-    passwordSalt: pickStr(row, ['password_salt', 'passwordSalt'], '') || undefined,
-    passwordHash: pickStr(row, ['password_hash', 'passwordHash'], '') || undefined,
-    password: pickStr(row, ['password'], '') || undefined,
+    passwordSalt: pwd.passwordSalt || undefined,
+    passwordHash: pwd.passwordHash || undefined,
+    password: pwd.password,
     createdAt: pickStr(row, ['created_at', 'createdAt'], new Date().toISOString()),
     updatedAt: pickStr(row, ['updated_at', 'updatedAt'], '') || undefined,
   };
@@ -1592,19 +1889,20 @@ export function mapRowToRider(row: RowRecord): RiderRecord {
 
 export function mapRiderToRow(rider: RiderRecord, includeAuth = true): RowRecord {
   const base: RowRecord = {
-    id: rider.id,
-    name: rider.name,
+    ...(isValidUuid(rider.id) ? { id: rider.id } : {}),
+    name: rider.name.trim(),
     phone: normalizePhoneInput(rider.phone),
-    center_name: rider.centerName ?? null,
-    rating: rider.rating ?? 5.0,
-    created_at: rider.createdAt,
-    updated_at: rider.updatedAt ?? new Date().toISOString(),
+    area: rider.centerName || 'مدينة كفر الشيخ (العاصمة)',
+    created_at: toIsoTimestamp(rider.createdAt),
   };
   if (!includeAuth) return base;
   return {
     ...base,
-    ...(rider.passwordSalt ? { password_salt: rider.passwordSalt } : {}),
-    ...(rider.passwordHash ? { password_hash: rider.passwordHash } : {}),
+    password: encodePasswordForDb({
+      passwordSalt: rider.passwordSalt,
+      passwordHash: rider.passwordHash,
+      password: rider.password,
+    }),
   };
 }
 
@@ -1621,93 +1919,125 @@ export async function fetchRiderByPhoneFromSupabase(
       .eq('phone', normalized)
       .limit(1)
       .maybeSingle();
-    if (error || !data) return null;
+    if (error) {
+      notifySupabaseSyncFailure('قراءة بيانات الراكب', error);
+      return null;
+    }
+    if (!data) return null;
     return mapRowToRider(data as RowRecord);
-  } catch {
+  } catch (err) {
+    notifySupabaseSyncFailure('قراءة بيانات الراكب', err);
     return null;
   }
 }
 
 export async function syncUpsertRider(
   rider: RiderRecord
-): Promise<{ ok: boolean; error?: string }> {
-  if (!supabase) return { ok: false, error: 'Supabase not configured' };
+): Promise<{ ok: boolean; error?: string; rider?: RiderRecord }> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
+  const normalizedPhone = normalizePhoneInput(rider.phone);
   try {
-    const { error } = await supabase
+    const { data: existing, error: lookupErr } = await supabase
       .from('riders')
-      .upsert(mapRiderToRow(rider, true), { onConflict: 'phone' });
-    if (error) {
-      const { error: fallbackErr } = await supabase
-        .from('riders')
-        .upsert(mapRiderToRow(rider, false), { onConflict: 'phone' });
-      if (fallbackErr) {
-        notifySupabaseSyncFailure('حفظ بيانات الراكب', fallbackErr);
-        return { ok: false, error: fallbackErr.message };
-      }
+      .select('id')
+      .eq('phone', normalizedPhone)
+      .limit(1)
+      .maybeSingle();
+    if (lookupErr) {
+      notifySupabaseSyncFailure('حفظ بيانات الراكب', lookupErr);
+      return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
+    }
+
+    const payload = mapRiderToRow(rider, true);
+    const result = existing?.id
+      ? await supabase
+          .from('riders')
+          .update({
+            name: payload.name,
+            phone: payload.phone,
+            area: payload.area,
+            ...(payload.password ? { password: payload.password } : {}),
+          })
+          .eq('id', existing.id)
+          .select('*')
+          .single()
+      : await supabase.from('riders').insert(payload).select('*').single();
+
+    if (result.error) {
+      notifySupabaseSyncFailure('حفظ بيانات الراكب', result.error);
+      return { ok: false, error: formatSupabaseErrorReason(result.error) };
     }
     notifySupabaseSyncSuccess('حفظ بيانات الراكب');
-    return { ok: true };
+    return {
+      ok: true,
+      rider: result.data ? mapRowToRider(result.data as RowRecord) : rider,
+    };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ بيانات الراكب', err);
-    return { ok: false, error: err instanceof Error ? err.message : 'Sync failed' };
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
 export function mapRowToStaff(row: RowRecord): StaffRecord {
   const permRaw = pickStr(row, ['permission'], '');
+  const pinCodeRaw = pickStr(row, ['pin_code', 'pinCode'], '');
   const roleRaw = pickStr(row, ['role'], '').toLowerCase();
   const role: StaffRole =
     roleRaw === 'admin' || roleRaw === 'owner'
       ? 'admin'
       : roleRaw === 'operator'
       ? 'operator'
-      : permRaw === 'full_admin'
+      : permRaw === 'full_admin' || pinCodeRaw === 'full_admin'
       ? 'admin'
       : 'operator';
+
+  const resolvedPermRaw = permRaw || pinCodeRaw;
   const permission: StaffPermission =
-    permRaw === 'review_drivers' || permRaw === 'orders_and_wallets' || permRaw === 'full_admin'
-      ? permRaw
+    resolvedPermRaw === 'review_drivers' ||
+    resolvedPermRaw === 'orders_and_wallets' ||
+    resolvedPermRaw === 'full_admin'
+      ? resolvedPermRaw
       : role === 'admin'
       ? 'full_admin'
       : 'review_drivers';
+
+  const pwd = unpackPasswordFields(row);
+  const phone = normalizePhoneInput(pickStr(row, ['phone'], '')) || undefined;
+  const staffCode =
+    pickStr(row, ['staff_code', 'staffCode', 'code'], '').trim() ||
+    phone ||
+    pinCodeRaw ||
+    pickStr(row, ['id'], '');
+
   return {
     id: pickStr(row, ['id'], `STF-${Date.now()}`),
-    staffCode: pickStr(row, ['staff_code', 'staffCode', 'code'], '').trim(),
-    phone: normalizePhoneInput(pickStr(row, ['phone'], '')) || undefined,
+    staffCode,
+    phone,
     name: pickStr(row, ['name', 'full_name'], 'موظف'),
     role,
     permission,
-    password: pickStr(row, ['password'], '') || undefined,
-    passwordSalt: pickStr(row, ['password_salt', 'passwordSalt'], '') || undefined,
-    passwordHash: pickStr(row, ['password_hash', 'passwordHash'], '') || undefined,
+    password: pwd.password,
+    passwordSalt: pwd.passwordSalt || undefined,
+    passwordHash: pwd.passwordHash || undefined,
     isActive: pickBool(row, ['is_active', 'isActive'], true),
     createdAt: pickStr(row, ['created_at', 'createdAt'], new Date().toISOString()),
   };
 }
 
-export function mapStaffToRow(staff: StaffRecord, includeExtended = true): RowRecord {
-  const base: RowRecord = {
-    id: staff.id,
-    staff_code: staff.staffCode.trim() || staff.phone || staff.id,
-    name: staff.name.trim(),
-    permission: staff.permission,
-    is_active: staff.isActive,
-    created_at: staff.createdAt,
-  };
-  if (!includeExtended) return base;
+export function mapStaffToRow(staff: StaffRecord, _includeExtended = true): RowRecord {
   return {
-    ...base,
+    ...(isValidUuid(staff.id) ? { id: staff.id } : {}),
+    name: staff.name.trim(),
     phone: staff.phone ? normalizePhoneInput(staff.phone) : null,
     role: staff.role,
-    ...(staff.passwordSalt && staff.passwordHash
-      ? {
-          password: `pbkdf2$${staff.passwordSalt}$${staff.passwordHash}`,
-          password_salt: staff.passwordSalt,
-          password_hash: staff.passwordHash,
-        }
-      : staff.password
-      ? { password: staff.password }
-      : {}),
+    pin_code: staff.permission || staff.staffCode.trim() || null,
+    is_active: Boolean(staff.isActive),
+    created_at: toIsoTimestamp(staff.createdAt),
+    password: encodePasswordForDb({
+      passwordSalt: staff.passwordSalt,
+      passwordHash: staff.passwordHash,
+      password: staff.password,
+    }),
   };
 }
 
@@ -1720,10 +2050,11 @@ export async function authenticateStaffFromSupabase(
   const cleanName = name.trim().replace(/\s+/g, ' ');
   if (!cleanCode || !cleanName) return null;
   try {
+    const normalized = normalizePhoneInput(cleanCode);
     const { data, error } = await supabase
       .from('staff')
       .select('*')
-      .eq('staff_code', cleanCode)
+      .eq('phone', normalized || cleanCode)
       .eq('is_active', true)
       .limit(1)
       .maybeSingle();
@@ -1752,7 +2083,6 @@ export async function authenticateStaffByPhoneFromSupabase(
     return { ok: false, error: 'يرجى إدخال رقم الموبايل وكلمة المرور.' };
   }
   try {
-    let rowData: RowRecord | null = null;
     const { data, error } = await supabase
       .from('staff')
       .select('*')
@@ -1761,26 +2091,13 @@ export async function authenticateStaffByPhoneFromSupabase(
       .maybeSingle();
 
     if (error) {
+      notifySupabaseSyncFailure('التحقق من حساب الموظف', error);
+      return { ok: false, error: formatSupabaseErrorReason(error) };
+    }
+    if (!data) {
       return { ok: false, notFoundOrColumnMissing: true };
     }
-    if (data) {
-      rowData = data as RowRecord;
-    } else {
-      const { data: codeData, error: codeErr } = await supabase
-        .from('staff')
-        .select('*')
-        .eq('staff_code', normalizedPhone)
-        .limit(1)
-        .maybeSingle();
-      if (!codeErr && codeData) {
-        rowData = codeData as RowRecord;
-      }
-    }
-
-    if (!rowData) {
-      return { ok: false, notFoundOrColumnMissing: true };
-    }
-    const record = mapRowToStaff(rowData);
+    const record = mapRowToStaff(data as RowRecord);
     if (!record.isActive) {
       return {
         ok: false,
@@ -1797,42 +2114,94 @@ export async function authenticateStaffByPhoneFromSupabase(
       return { ok: false, error: 'رقم الموبايل أو كلمة المرور غير صحيحة.' };
     }
     return { ok: true, staff: record };
-  } catch {
-    return { ok: false, notFoundOrColumnMissing: true };
+  } catch (err) {
+    notifySupabaseSyncFailure('التحقق من حساب الموظف', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
 export async function syncUpsertStaff(
   staff: StaffRecord
-): Promise<{ ok: boolean; error?: string }> {
-  if (!supabase) return { ok: false, error: 'Supabase not configured' };
+): Promise<{ ok: boolean; error?: string; staff?: StaffRecord }> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
+  const normalizedPhone = staff.phone ? normalizePhoneInput(staff.phone) : '';
   try {
-    const { error } = await supabase
-      .from('staff')
-      .upsert(mapStaffToRow(staff, true), { onConflict: 'id' });
-    if (error) {
-      const { error: fallbackErr } = await supabase
+    let existingId: string | null = isValidUuid(staff.id) ? staff.id : null;
+    if (normalizedPhone) {
+      const { data: existingByPhone, error: lookupErr } = await supabase
         .from('staff')
-        .upsert(mapStaffToRow(staff, false), { onConflict: 'staff_code' });
-      if (fallbackErr) {
-        notifySupabaseSyncFailure('حفظ بيانات الموظف', fallbackErr);
-        return { ok: false, error: fallbackErr.message };
+        .select('id')
+        .eq('phone', normalizedPhone)
+        .limit(1)
+        .maybeSingle();
+      if (lookupErr) {
+        notifySupabaseSyncFailure('حفظ بيانات الموظف', lookupErr);
+        return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
+      }
+      if (existingByPhone?.id) {
+        existingId = String(existingByPhone.id);
       }
     }
+
+    const payload = mapStaffToRow(staff, true);
+    const result = existingId
+      ? await supabase
+          .from('staff')
+          .update({
+            name: payload.name,
+            phone: payload.phone,
+            role: payload.role,
+            pin_code: payload.pin_code,
+            is_active: payload.is_active,
+            ...(payload.password ? { password: payload.password } : {}),
+          })
+          .eq('id', existingId)
+          .select('*')
+          .single()
+      : await supabase.from('staff').insert(payload).select('*').single();
+
+    if (result.error) {
+      notifySupabaseSyncFailure('حفظ بيانات الموظف', result.error);
+      return { ok: false, error: formatSupabaseErrorReason(result.error) };
+    }
     notifySupabaseSyncSuccess('حفظ بيانات الموظف');
-    return { ok: true };
+    return {
+      ok: true,
+      staff: result.data ? mapRowToStaff(result.data as RowRecord) : staff,
+    };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ بيانات الموظف', err);
-    return { ok: false, error: err instanceof Error ? err.message : 'Sync failed' };
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
-export async function syncDeleteStaff(staffId: string): Promise<void> {
-  if (!supabase || !staffId) return;
+export async function syncDeleteStaff(
+  staffId: string,
+  phone?: string
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase || (!staffId && !phone)) return { ok: false, error: 'بيانات الحذف غير مكتملة' };
   try {
-    await supabase.from('staff').delete().eq('id', staffId);
-  } catch {
-    // ignore
+    if (isValidUuid(staffId)) {
+      const { error } = await supabase.from('staff').delete().eq('id', staffId);
+      if (error) {
+        notifySupabaseSyncFailure('حذف الموظف', error);
+        return { ok: false, error: formatSupabaseErrorReason(error) };
+      }
+      return { ok: true };
+    }
+    const normPhone = phone ? normalizePhoneInput(phone) : '';
+    if (normPhone) {
+      const { error } = await supabase.from('staff').delete().eq('phone', normPhone);
+      if (error) {
+        notifySupabaseSyncFailure('حذف الموظف', error);
+        return { ok: false, error: formatSupabaseErrorReason(error) };
+      }
+      return { ok: true };
+    }
+    return { ok: true };
+  } catch (err) {
+    notifySupabaseSyncFailure('حذف الموظف', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
@@ -1849,9 +2218,14 @@ export async function fetchDriverByPhoneFromSupabase(
       .eq('phone', normalized)
       .limit(1)
       .maybeSingle();
-    if (error || !data) return null;
+    if (error) {
+      notifySupabaseSyncFailure('قراءة بيانات الكابتن', error);
+      return null;
+    }
+    if (!data) return null;
     return mapRowToDriver(data as RowRecord);
-  } catch {
+  } catch (err) {
+    notifySupabaseSyncFailure('قراءة بيانات الكابتن', err);
     return null;
   }
 }
@@ -1867,6 +2241,7 @@ export interface SupabaseFetchResult {
   openRequests: RideRequest[];
   passengerActiveRequest: RideRequest | null;
   completedTrips: CompletedTrip[];
+  allRides: RideRequest[];
   offers: DriverOffer[];
   orderMessages: OrderMessage[];
   transactions: WalletTransaction[];
@@ -1886,13 +2261,14 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     orderMessagesCamel: false,
     txCamel: false,
     settingsCamel: false,
-    settingsRowId: 'platform_config',
+    settingsRowId: 'default',
   };
 
   if (!supabase) {
     return {
       ok: false,
       permissionDenied: false,
+      errorReason: 'عميل Supabase غير مهيأ',
       riders: [],
       staffList: [],
       userAccounts: [],
@@ -1900,6 +2276,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       openRequests: [],
       passengerActiveRequest: null,
       completedTrips: [],
+      allRides: [],
       offers: [],
       orderMessages: [],
       transactions: [],
@@ -1919,44 +2296,47 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       offersRes,
       txRes,
       settingsRes,
+      accountsRes,
+      ridersRes,
+      staffRes,
       orderMsgsRes,
       penaltyRes,
       complaintsRes,
       supportThreadsRes,
       supportMessagesRes,
-      userAccountsRes,
-      ridersRes,
-      staffRes,
     ] = await Promise.all([
-      supabase.from('drivers').select('*'),
-      supabase.from('rides').select('*'),
-      supabase.from('ride_offers').select('*'),
-      supabase.from('wallet_transactions').select('*'),
+      supabase.from('drivers').select('*').order('created_at', { ascending: false }),
+      supabase.from('rides').select('*').order('created_at', { ascending: false }),
+      supabase.from('ride_offers').select('*').order('created_at', { ascending: false }),
+      supabase.from('wallet_transactions').select('*').order('created_at', { ascending: false }),
       supabase.from('platform_settings').select('*').limit(1),
+      supabase.from('accounts').select('*').order('created_at', { ascending: false }),
+      supabase.from('riders').select('*').order('created_at', { ascending: false }),
+      supabase.from('staff').select('*').order('created_at', { ascending: false }),
       supabase.from('order_messages').select('*').order('created_at', { ascending: true }),
       supabase.from('captain_penalty_logs').select('*').order('created_at', { ascending: false }),
       supabase.from('rider_complaints').select('*').order('created_at', { ascending: false }),
       supabase.from('support_threads').select('*').order('last_message_at', { ascending: false }),
       supabase.from('support_messages').select('*').order('created_at', { ascending: true }),
-      supabase.from('user_accounts').select('*'),
-      supabase.from('riders').select('*'),
-      supabase.from('staff').select('*'),
     ]);
 
-    const errors = [
+    const coreErrors = [
       driversRes.error,
       ridesRes.error,
       offersRes.error,
       txRes.error,
       settingsRes.error,
+      accountsRes.error,
+      ridersRes.error,
+      staffRes.error,
     ].filter(Boolean);
 
-    const permissionDenied = errors.some(
+    const permissionDenied = coreErrors.some(
       (err) => err?.code === '42501' || err?.message?.includes('permission denied')
     );
 
-    if (permissionDenied || errors.length === 5) {
-      const firstErr = errors[0];
+    if (coreErrors.length > 0) {
+      const firstErr = coreErrors[0];
       const errorReason = permissionDenied
         ? 'تم رفض صلاحيات القراءة (RLS 42501) لجداول Supabase الأساسية'
         : formatSupabaseErrorReason(firstErr);
@@ -1971,6 +2351,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
         openRequests: [],
         passengerActiveRequest: null,
         completedTrips: [],
+        allRides: [],
         offers: [],
         orderMessages: [],
         transactions: [],
@@ -1983,15 +2364,13 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       };
     }
 
-    const ridersRows = (!ridersRes.error && ridersRes.data ? ridersRes.data : []) as RowRecord[];
+    const ridersRows = (ridersRes.data || []) as RowRecord[];
     const riders = ridersRows.map(mapRowToRider);
 
-    const staffRows = (!staffRes.error && staffRes.data ? staffRes.data : []) as RowRecord[];
+    const staffRows = (staffRes.data || []) as RowRecord[];
     const staffList = staffRows.map(mapRowToStaff);
 
-    const userAccountRows = (!userAccountsRes.error && userAccountsRes.data
-      ? userAccountsRes.data
-      : []) as RowRecord[];
+    const userAccountRows = (accountsRes.data || []) as RowRecord[];
     const userAccounts = userAccountRows.map(mapRowToUserAccount);
 
     const driverRows = (driversRes.data || []) as RowRecord[];
@@ -2003,10 +2382,11 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
 
     const openRequests: RideRequest[] = [];
     const completedTrips: CompletedTrip[] = [];
-    let passengerActiveRequest: RideRequest | null = null;
+    const allRides: RideRequest[] = [];
 
     for (const r of rideRows) {
       const { ride, completedTrip } = mapRowToRide(r);
+      allRides.push(ride);
       if (
         ride.status === 'completed' ||
         ride.status === 'delivered' ||
@@ -2014,11 +2394,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       ) {
         if (completedTrip) completedTrips.push(completedTrip);
       } else if (ride.status !== 'cancelled') {
-        if (ride.isFromPassengerMode && !passengerActiveRequest) {
-          passengerActiveRequest = ride;
-        } else {
-          openRequests.push(ride);
-        }
+        openRequests.push(ride);
       }
     }
 
@@ -2026,7 +2402,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     if (offerRows[0] && 'proposedFare' in offerRows[0]) hints.offersCamel = true;
     const offers = offerRows.map(mapRowToOffer);
 
-    const msgRows = (!orderMsgsRes.error && orderMsgsRes.data ? orderMsgsRes.data : []) as RowRecord[];
+    const msgRows = (
+      !orderMsgsRes.error && orderMsgsRes.data ? orderMsgsRes.data : []
+    ) as RowRecord[];
     if (msgRows[0] && 'messageText' in msgRows[0]) hints.orderMessagesCamel = true;
     const orderMessages = msgRows.map(mapRowToOrderMessage);
 
@@ -2034,20 +2412,24 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     if (txRows[0] && 'balanceAfter' in txRows[0]) hints.txCamel = true;
     const transactions = txRows.map(mapRowToTx);
 
-    const penaltyRows = (!penaltyRes.error && penaltyRes.data ? penaltyRes.data : []) as RowRecord[];
+    const penaltyRows = (
+      !penaltyRes.error && penaltyRes.data ? penaltyRes.data : []
+    ) as RowRecord[];
     const penaltyLogs = penaltyRows.map(mapRowToPenaltyLog);
 
-    const complaintRows = (!complaintsRes.error && complaintsRes.data ? complaintsRes.data : []) as RowRecord[];
+    const complaintRows = (
+      !complaintsRes.error && complaintsRes.data ? complaintsRes.data : []
+    ) as RowRecord[];
     const riderComplaints = complaintRows.map(mapRowToComplaint);
 
-    const supportThreadRows = (!supportThreadsRes.error && supportThreadsRes.data
-      ? supportThreadsRes.data
-      : []) as RowRecord[];
+    const supportThreadRows = (
+      !supportThreadsRes.error && supportThreadsRes.data ? supportThreadsRes.data : []
+    ) as RowRecord[];
     const supportThreads = supportThreadRows.map(mapRowToSupportThread);
 
-    const supportMessageRows = (!supportMessagesRes.error && supportMessagesRes.data
-      ? supportMessagesRes.data
-      : []) as RowRecord[];
+    const supportMessageRows = (
+      !supportMessagesRes.error && supportMessagesRes.data ? supportMessagesRes.data : []
+    ) as RowRecord[];
     const supportMessages = supportMessageRows.map(mapRowToSupportMessage);
 
     const settingsRows = (settingsRes.data || []) as RowRecord[];
@@ -2069,8 +2451,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       userAccounts,
       drivers,
       openRequests,
-      passengerActiveRequest,
+      passengerActiveRequest: null,
       completedTrips,
+      allRides,
       offers,
       orderMessages,
       transactions,
@@ -2093,6 +2476,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       openRequests: [],
       passengerActiveRequest: null,
       completedTrips: [],
+      allRides: [],
       offers: [],
       orderMessages: [],
       transactions: [],
@@ -2109,32 +2493,88 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
 export async function seedEmptySupabaseTables(hints: SupabaseSchemaHints): Promise<void> {
   if (!supabase) return;
   try {
-    await supabase
+    const row = mapSettingsToRow(INITIAL_SETTINGS, hints.settingsRowId || 'default', hints.settingsCamel);
+    const { data: existing } = await supabase
       .from('platform_settings')
-      .upsert(mapSettingsToRow(INITIAL_SETTINGS, hints.settingsRowId, hints.settingsCamel));
+      .select('id')
+      .eq('id', row.id)
+      .maybeSingle();
+    if (!existing) {
+      await supabase.from('platform_settings').insert(row);
+    }
   } catch {
     // non-fatal background sync guard
   }
 }
 
-export async function syncUpsertDriver(driver: Driver, camel = false): Promise<void> {
-  if (!supabase) return;
+export async function syncUpsertDriver(
+  driver: Driver,
+  camel = false
+): Promise<{ ok: boolean; error?: string; driver?: Driver }> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
+  const normalizedPhone = normalizePhoneInput(driver.phone);
   try {
-    const { error } = await supabase
+    const { data: existingById, error: byIdErr } = await supabase
       .from('drivers')
-      .upsert(mapDriverToRow(driver, camel, true));
-    if (error) {
-      const { error: fallbackErr } = await supabase
+      .select('id')
+      .eq('id', driver.id)
+      .maybeSingle();
+    if (byIdErr) {
+      notifySupabaseSyncFailure('حفظ بيانات الكابتن', byIdErr);
+      return { ok: false, error: formatSupabaseErrorReason(byIdErr) };
+    }
+
+    let targetId: string | null = existingById?.id ? String(existingById.id) : null;
+    if (!targetId && normalizedPhone) {
+      const { data: existingByPhone, error: byPhoneErr } = await supabase
         .from('drivers')
-        .upsert(mapDriverToRow(driver, camel, false));
-      if (fallbackErr) {
-        notifySupabaseSyncFailure('حفظ بيانات الكابتن', fallbackErr);
-        return;
+        .select('id')
+        .eq('phone', normalizedPhone)
+        .limit(1)
+        .maybeSingle();
+      if (byPhoneErr) {
+        notifySupabaseSyncFailure('حفظ بيانات الكابتن', byPhoneErr);
+        return { ok: false, error: formatSupabaseErrorReason(byPhoneErr) };
+      }
+      if (existingByPhone?.id) {
+        targetId = String(existingByPhone.id);
       }
     }
+
+    const row = mapDriverToRow(driver, camel, true);
+    const result = targetId
+      ? await supabase
+          .from('drivers')
+          .update({
+            name: row.name,
+            phone: row.phone,
+            vehicle_type: row.vehicle_type,
+            car_model: row.car_model,
+            plate_number: row.plate_number,
+            rating: row.rating,
+            total_trips: row.total_trips,
+            wallet_balance: row.wallet_balance,
+            is_online: row.is_online,
+            status: row.status,
+            ...(row.password ? { password: row.password } : {}),
+          })
+          .eq('id', targetId)
+          .select('*')
+          .single()
+      : await supabase.from('drivers').insert(row).select('*').single();
+
+    if (result.error) {
+      notifySupabaseSyncFailure('حفظ بيانات الكابتن', result.error);
+      return { ok: false, error: formatSupabaseErrorReason(result.error) };
+    }
     notifySupabaseSyncSuccess('حفظ بيانات الكابتن');
+    return {
+      ok: true,
+      driver: result.data ? mapRowToDriver(result.data as RowRecord) : driver,
+    };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ بيانات الكابتن', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
@@ -2142,45 +2582,81 @@ export async function syncUpsertRide(
   ride: RideRequest,
   completed?: CompletedTrip,
   camel = false
-): Promise<void> {
-  if (!supabase) return;
+): Promise<{ ok: boolean; error?: string; ride?: RideRequest }> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
   try {
-    const { error } = await supabase
+    const row = mapRideToRow(ride, completed, camel, true);
+    const { data: existing, error: lookupErr } = await supabase
       .from('rides')
-      .upsert(mapRideToRow(ride, completed, camel, true));
-    if (error) {
-      const { error: fallbackErr } = await supabase
-        .from('rides')
-        .upsert(mapRideToRow(ride, completed, camel, false));
-      if (fallbackErr) {
-        notifySupabaseSyncFailure('حفظ بيانات الرحلة', fallbackErr);
-        return;
-      }
+      .select('id')
+      .eq('id', ride.id)
+      .maybeSingle();
+    if (lookupErr) {
+      notifySupabaseSyncFailure('حفظ بيانات الرحلة', lookupErr);
+      return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
+    }
+
+    const result = existing?.id
+      ? await supabase
+          .from('rides')
+          .update({
+            passenger_name: row.passenger_name,
+            passenger_phone: row.passenger_phone,
+            vehicle_type: row.vehicle_type,
+            pickup_area: row.pickup_area,
+            pickup_landmark: row.pickup_landmark,
+            dropoff_area: row.dropoff_area,
+            dropoff_landmark: row.dropoff_landmark,
+            estimated_distance_km: row.estimated_distance_km,
+            fair_price: row.fair_price,
+            offered_price: row.offered_price,
+            final_price: row.final_price,
+            commission_amount: row.commission_amount,
+            notes: row.notes,
+            status: row.status,
+            assigned_driver_id: row.assigned_driver_id,
+            assigned_driver_name: row.assigned_driver_name,
+            completed_at: row.completed_at,
+          })
+          .eq('id', ride.id)
+          .select('*')
+          .single()
+      : await supabase.from('rides').insert(row).select('*').single();
+
+    if (result.error) {
+      notifySupabaseSyncFailure('حفظ بيانات الرحلة', result.error);
+      return { ok: false, error: formatSupabaseErrorReason(result.error) };
     }
     notifySupabaseSyncSuccess('حفظ بيانات الرحلة');
+    return {
+      ok: true,
+      ride: result.data ? mapRowToRide(result.data as RowRecord).ride : ride,
+    };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ بيانات الرحلة', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
-export async function syncUpsertOffers(offers: DriverOffer[], camel = false): Promise<void> {
-  if (!supabase || offers.length === 0) return;
+export async function syncUpsertOffers(
+  offers: DriverOffer[],
+  camel = false,
+  vehicleType: VehicleType = 'toktok'
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
+  if (offers.length === 0) return { ok: true };
   try {
-    const { error } = await supabase
-      .from('ride_offers')
-      .upsert(offers.map((o) => mapOfferToRow(o, camel, true)));
+    const rows = offers.map((o) => mapOfferToRow(o, camel, true, vehicleType));
+    const { error } = await supabase.from('ride_offers').upsert(rows, { onConflict: 'id' });
     if (error) {
-      const { error: fallbackErr } = await supabase
-        .from('ride_offers')
-        .upsert(offers.map((o) => mapOfferToRow(o, camel, false)));
-      if (fallbackErr) {
-        notifySupabaseSyncFailure('حفظ عروض الأسعار', fallbackErr);
-        return;
-      }
+      notifySupabaseSyncFailure('حفظ عروض الأسعار', error);
+      return { ok: false, error: formatSupabaseErrorReason(error) };
     }
     notifySupabaseSyncSuccess('حفظ عروض الأسعار');
+    return { ok: true };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ عروض الأسعار', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
@@ -2193,7 +2669,7 @@ export async function syncUpsertRegistrationRequest(
       sanitizeAvatarUrl(
         req.avatar_url || req.submitted_documents_or_details.avatarUrl || ''
       ) || null;
-    await supabase.from('registration_requests').upsert({
+    const { error } = await supabase.from('registration_requests').upsert({
       approval_request_id: req.approval_request_id,
       applicant_id: req.applicant_id,
       requested_role: req.requested_role,
@@ -2211,67 +2687,104 @@ export async function syncUpsertRegistrationRequest(
       reviewed_by: req.reviewed_by ?? null,
       rejection_reason: req.rejection_reason ?? null,
     });
+    if (error && !isMissingTableSupabaseError(error)) {
+      notifySupabaseSyncFailure('حفظ طلب التسجيل', error);
+    }
   } catch {
-    // non-fatal if registration_requests table is not provisioned yet
+    // non-fatal if optional registration_requests table is not provisioned yet
   }
 }
 
-export async function syncUpsertTransaction(tx: WalletTransaction, camel = false): Promise<void> {
-  if (!supabase) return;
+export async function syncUpsertTransaction(
+  tx: WalletTransaction,
+  camel = false
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
   try {
     const { error } = await supabase
       .from('wallet_transactions')
-      .upsert(mapTxToRow(tx, camel));
+      .upsert(mapTxToRow(tx, camel), { onConflict: 'id' });
     if (error) {
       notifySupabaseSyncFailure('حفظ حركة المحفظة', error);
-      return;
+      return { ok: false, error: formatSupabaseErrorReason(error) };
     }
     notifySupabaseSyncSuccess('حفظ حركة المحفظة');
+    return { ok: true };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ حركة المحفظة', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
 export async function syncUpsertSettings(
   settings: PlatformSettings,
-  rowId: string | number = 'platform_config',
+  rowId: string | number = 'default',
   camel = false
-): Promise<void> {
-  if (!supabase) return;
+): Promise<{ ok: boolean; error?: string }> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
   try {
-    const { error } = await supabase
+    const row = mapSettingsToRow(settings, rowId, camel, true);
+    const { data: existing, error: lookupErr } = await supabase
       .from('platform_settings')
-      .upsert(mapSettingsToRow(settings, rowId, camel, true));
-    if (error) {
-      const { error: fallbackErr } = await supabase
-        .from('platform_settings')
-        .upsert(mapSettingsToRow(settings, rowId, camel, false));
-      if (fallbackErr) {
-        notifySupabaseSyncFailure('حفظ إعدادات المنصة', fallbackErr);
-        return;
-      }
+      .select('id')
+      .eq('id', row.id)
+      .maybeSingle();
+    if (lookupErr) {
+      notifySupabaseSyncFailure('حفظ إعدادات المنصة', lookupErr);
+      return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
+    }
+
+    const result = existing?.id
+      ? await supabase
+          .from('platform_settings')
+          .update({
+            revenue_model: row.revenue_model,
+            commission_percent: row.commission_percent,
+            welcome_bonus: row.welcome_bonus,
+            min_wallet_limit: row.min_wallet_limit,
+            collection_phone: row.collection_phone,
+            updated_at: row.updated_at,
+          })
+          .eq('id', row.id)
+      : await supabase.from('platform_settings').insert(row);
+
+    if (result.error) {
+      notifySupabaseSyncFailure('حفظ إعدادات المنصة', result.error);
+      return { ok: false, error: formatSupabaseErrorReason(result.error) };
     }
     notifySupabaseSyncSuccess('حفظ إعدادات المنصة');
+    return { ok: true };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ إعدادات المنصة', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
 
 export async function syncInsertPenaltyLog(log: CaptainPenaltyLog): Promise<void> {
   if (!supabase) return;
   try {
-    await supabase.from('captain_penalty_logs').upsert(mapPenaltyLogToRow(log));
+    const { error } = await supabase
+      .from('captain_penalty_logs')
+      .upsert(mapPenaltyLogToRow(log));
+    if (error && !isMissingTableSupabaseError(error)) {
+      notifySupabaseSyncFailure('حفظ سجل الجزاء', error);
+    }
   } catch {
-    // non-fatal if captain_penalty_logs table is not provisioned yet
+    // non-fatal if optional table is not provisioned yet
   }
 }
 
 export async function syncUpsertRiderComplaint(complaint: RiderComplaint): Promise<void> {
   if (!supabase) return;
   try {
-    await supabase.from('rider_complaints').upsert(mapComplaintToRow(complaint));
+    const { error } = await supabase
+      .from('rider_complaints')
+      .upsert(mapComplaintToRow(complaint));
+    if (error && !isMissingTableSupabaseError(error)) {
+      notifySupabaseSyncFailure('حفظ الشكوى', error);
+    }
   } catch {
-    // non-fatal if rider_complaints table is not provisioned yet
+    // non-fatal if optional table is not provisioned yet
   }
 }
 
@@ -2281,11 +2794,14 @@ export async function syncInsertOrderMessage(
 ): Promise<void> {
   if (!supabase) return;
   try {
-    await supabase
+    const { error } = await supabase
       .from('order_messages')
       .upsert(mapOrderMessageToRow(msg, camel));
+    if (error && !isMissingTableSupabaseError(error)) {
+      notifySupabaseSyncFailure('حفظ رسالة الطلب', error);
+    }
   } catch {
-    // non-fatal when offline or order_messages table not provisioned yet
+    // non-fatal if optional table is not provisioned yet
   }
 }
 
@@ -2313,25 +2829,35 @@ export async function syncMarkOrderMessagesRead(
         .eq('is_read', false);
     }
   } catch {
-    // ignore when offline / table missing
+    // ignore when offline / optional table missing
   }
 }
 
 export async function syncUpsertSupportThread(thread: SupportThread): Promise<void> {
   if (!supabase) return;
   try {
-    await supabase.from('support_threads').upsert(mapSupportThreadToRow(thread));
+    const { error } = await supabase
+      .from('support_threads')
+      .upsert(mapSupportThreadToRow(thread));
+    if (error && !isMissingTableSupabaseError(error)) {
+      notifySupabaseSyncFailure('حفظ محادثة الدعم', error);
+    }
   } catch {
-    // non-fatal if support_threads table is not provisioned yet
+    // non-fatal if optional table is not provisioned yet
   }
 }
 
 export async function syncInsertSupportMessage(msg: SupportMessage): Promise<void> {
   if (!supabase) return;
   try {
-    await supabase.from('support_messages').upsert(mapSupportMessageToRow(msg));
+    const { error } = await supabase
+      .from('support_messages')
+      .upsert(mapSupportMessageToRow(msg));
+    if (error && !isMissingTableSupabaseError(error)) {
+      notifySupabaseSyncFailure('حفظ رسالة الدعم', error);
+    }
   } catch {
-    // non-fatal if support_messages table is not provisioned yet
+    // non-fatal if optional table is not provisioned yet
   }
 }
 
@@ -2369,7 +2895,7 @@ export async function syncMarkSupportMessagesRead(
       ]);
     }
   } catch {
-    // non-fatal when offline / table missing
+    // non-fatal when offline / optional table missing
   }
 }
 

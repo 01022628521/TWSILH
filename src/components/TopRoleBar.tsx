@@ -50,20 +50,14 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
         }
       : realtimeStatus === 'connecting'
       ? {
-          label: 'جاري الربط بـ Supabase...',
+          label: 'جاري الربط...',
           dotClass: 'bg-sky-400 animate-pulse',
           pillClass: 'bg-sky-500/15 text-sky-300 border-sky-500/30',
         }
-      : hasGsheetsConnected
-      ? {
-          label: 'متصل بـ Google Sheets',
-          dotClass: 'bg-lime-400',
-          pillClass: 'bg-lime-400/15 text-lime-300 border-lime-400/30',
-        }
       : {
-          label: 'حفظ محلي احتياطي',
-          dotClass: 'bg-amber-400',
-          pillClass: 'bg-slate-800 text-slate-300 border-slate-700',
+          label: 'غير متصل',
+          dotClass: 'bg-rose-400',
+          pillClass: 'bg-rose-500/15 text-rose-300 border-rose-500/30',
         };
 
   const roleBadge = ROLE_LOCK_BADGE[activeRole];
@@ -77,7 +71,7 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
           <BrandLogo logoUrl={brandLogoUrl} size="sm" theme="dark" />
           <span
             title={
-              realtimeStatus === 'error' && !hasGsheetsConnected && supabaseFallbackReason
+              realtimeStatus === 'error' && supabaseFallbackReason
                 ? supabaseFallbackReason
                 : undefined
             }
@@ -86,10 +80,10 @@ export const TopRoleBar: React.FC<TopRoleBarProps> = ({
             <span className={`w-2 h-2 rounded-full shrink-0 ${connectionBadge.dotClass}`} />
             <span className="truncate">{connectionBadge.label}</span>
           </span>
-          {realtimeStatus === 'error' && !hasGsheetsConnected && supabaseFallbackReason && (
+          {realtimeStatus === 'error' && supabaseFallbackReason && (
             <span
               title={supabaseFallbackReason}
-              className="hidden lg:inline-block text-[10px] font-bold text-amber-300/90 max-w-[180px] truncate"
+              className="hidden lg:inline-block text-[10px] font-bold text-rose-300/90 max-w-[180px] truncate"
             >
               {supabaseFallbackReason}
             </span>

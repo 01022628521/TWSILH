@@ -7,7 +7,7 @@ import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(() => {
   return {
-    base: '/TWSILH/',
+    base: '/',
     plugins: [
       {
         name: 'twsilh-dev-pwa-hmr-guard',
@@ -57,7 +57,7 @@ self.addEventListener('activate', async () => {
           'pwa-maskable-512x512.png',
         ],
         manifest: {
-          id: '/TWSILH/',
+          id: '/',
           name: 'Twsilh — مشاوير كفر الشيخ',
           short_name: 'Twsilh',
           description:
@@ -67,8 +67,8 @@ self.addEventListener('activate', async () => {
           display: 'standalone',
           dir: 'rtl',
           lang: 'ar',
-          start_url: '/TWSILH/',
-          scope: '/TWSILH/',
+          start_url: '/',
+          scope: '/',
           icons: [
             {
               src: 'pwa-192x192.png',

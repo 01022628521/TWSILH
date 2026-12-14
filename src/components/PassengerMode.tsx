@@ -133,7 +133,7 @@ interface PassengerModeProps {
     tripPreferences?: TripPreferenceTag[];
     paymentMethod?: OrderPaymentMethod;
     cashChangePreference?: CashChangePreference;
-  }) => void;
+  }) => Promise<{ ok: boolean; error?: string } | void> | void;
   onUpdateOfferedFare: (newFare: number) => void;
   onCancelRequest: () => void;
   onAcceptOffer: (offer: DriverOffer) => void;
@@ -232,6 +232,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const [showDestinationSheet, setShowDestinationSheet] = useState(false);
   const [mapPickBanner, setMapPickBanner] = useState<'pickup' | 'dropoff' | null>(null);
   const [showSupportChat, setShowSupportChat] = useState(false);
+  const [isSubmittingRide, setIsSubmittingRide] = useState(false);
 
   // Booking & Vehicle State
   const [serviceType, setServiceType] = useState<ServiceType>('ride');
@@ -853,8 +854,10 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     }, 60);
   };
 
-  const handleSubmitRide = (e: React.FormEvent) => {
+  const handleSubmitRide = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isSubmittingRide) return;
+
     const finalPickup = effectivePickupPlace;
     const finalDropoff = effectiveDropoffPlace;
 
@@ -896,52 +899,64 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     const tripScope: TripScope =
       finalPickup.centerId === finalDropoff.centerId ? 'internal' : 'intercity';
 
-    onCreateRequest({
-      serviceType,
-      tripScope,
-      pickupCenterId: finalPickup.centerId,
-      pickupDistrict: finalPickup.name,
-      pickupLandmark: finalPickup.subtitle,
-      pickupZoneId: finalPickup.id,
-      pickupLat: finalPickup.lat,
-      pickupLng: finalPickup.lng,
-      dropoffCenterId: finalDropoff.centerId,
-      dropoffDistrict: finalDropoff.name,
-      dropoffLandmark: finalDropoff.subtitle,
-      dropoffZoneId: finalDropoff.id,
-      dropoffLat: finalDropoff.lat,
-      dropoffLng: finalDropoff.lng,
-      vehicleType,
-      offeredFare: Math.round(effectiveFare),
-      notes:
-        notes.trim() ||
-        (paymentMethod === 'instapay_vodafone'
-          ? 'الدفع إنستاباي / فودافون كاش'
-          : cashChangePreference === 'needs_change'
-          ? 'الدفع كاش · محتاج فكة (100/200)'
-          : 'الدفع كاش · معايا فكة'),
-      distanceKm: routeEstimate.distanceKm,
-      estimatedMinutes: routeEstimate.estimatedMinutes,
-      fairPrice: recommendedFare,
-      hidePhoneNumber,
-      tripPreferences,
-      paymentMethod,
-      cashChangePreference: paymentMethod === 'cash' ? cashChangePreference : undefined,
-      ...(serviceType === 'delivery'
-        ? {
-            parcelSummary: parcelSummary.trim(),
-            recipientName: recipientName.trim(),
-            recipientPhone: recipientPhone.trim() || undefined,
-            codEnabled,
-            codAmount: codEnabled ? Math.round(codAmount) : 0,
-            feePayer,
-          }
-        : {}),
-    });
+    setIsSubmittingRide(true);
+    try {
+      const res = await onCreateRequest({
+        serviceType,
+        tripScope,
+        pickupCenterId: finalPickup.centerId,
+        pickupDistrict: finalPickup.name,
+        pickupLandmark: finalPickup.subtitle,
+        pickupZoneId: finalPickup.id,
+        pickupLat: finalPickup.lat,
+        pickupLng: finalPickup.lng,
+        dropoffCenterId: finalDropoff.centerId,
+        dropoffDistrict: finalDropoff.name,
+        dropoffLandmark: finalDropoff.subtitle,
+        dropoffZoneId: finalDropoff.id,
+        dropoffLat: finalDropoff.lat,
+        dropoffLng: finalDropoff.lng,
+        vehicleType,
+        offeredFare: Math.round(effectiveFare),
+        notes:
+          notes.trim() ||
+          (paymentMethod === 'instapay_vodafone'
+            ? 'الدفع إنستاباي / فودافون كاش'
+            : cashChangePreference === 'needs_change'
+            ? 'الدفع كاش · محتاج فكة (100/200)'
+            : 'الدفع كاش · معايا فكة'),
+        distanceKm: routeEstimate.distanceKm,
+        estimatedMinutes: routeEstimate.estimatedMinutes,
+        fairPrice: recommendedFare,
+        hidePhoneNumber,
+        tripPreferences,
+        paymentMethod,
+        cashChangePreference: paymentMethod === 'cash' ? cashChangePreference : undefined,
+        ...(serviceType === 'delivery'
+          ? {
+              parcelSummary: parcelSummary.trim(),
+              recipientName: recipientName.trim(),
+              recipientPhone: recipientPhone.trim() || undefined,
+              codEnabled,
+              codAmount: codEnabled ? Math.round(codAmount) : 0,
+              feePayer,
+            }
+          : {}),
+      });
 
-    setShowDestinationSheet(false);
-    setMapPickBanner(null);
-    setRiderTab('orders');
+      if (res && typeof res === 'object' && 'ok' in res && res.ok === false) {
+        setFareError(
+          res.error || 'تعذر حفظ الطلب في قاعدة البيانات — تأكد من الاتصال وحاول مرة أخرى.'
+        );
+        return;
+      }
+
+      setShowDestinationSheet(false);
+      setMapPickBanner(null);
+      setRiderTab('orders');
+    } finally {
+      setIsSubmittingRide(false);
+    }
   };
 
   const isBidding = Boolean(activeRequest && activeRequest.status === 'bidding');
@@ -1076,20 +1091,14 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
         }
       : realtimeStatus === 'connecting'
       ? {
-          label: 'جاري الربط بـ Supabase...',
+          label: 'جاري الربط...',
           dotClass: 'bg-sky-400 animate-pulse',
           badgeClass: 'bg-[#0F172A]/95 text-sky-300 border-sky-500/40',
         }
-      : hasGsheetsConnected
-      ? {
-          label: 'متصل بـ Google Sheets',
-          dotClass: 'bg-[#B5F329]',
-          badgeClass: 'bg-[#0F172A]/95 text-[#B5F329] border-[#B5F329]/40',
-        }
       : {
-          label: 'حفظ محلي احتياطي',
-          dotClass: 'bg-amber-400',
-          badgeClass: 'bg-[#0F172A]/95 text-amber-300 border-amber-500/40',
+          label: 'غير متصل',
+          dotClass: 'bg-rose-400',
+          badgeClass: 'bg-[#0F172A]/95 text-rose-300 border-rose-500/40',
         };
 
   const allowCenterPinDrag =
@@ -1977,7 +1986,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       activeTimelineSteps[currentStepIdx]?.label || 'الرحلة نشطة';
                     const fareDisplay =
                       activeRequest.finalFare ?? activeRequest.assignedOffer.proposedFare;
-                    const basePath = import.meta.env.BASE_URL || '/TWSILH/';
+                    const basePath = import.meta.env.BASE_URL || '/';
                     const tripLink =
                       typeof window !== 'undefined'
                         ? `${window.location.origin}${basePath}?trip=${encodeURIComponent(activeRequest.id)}`
@@ -2972,17 +2981,29 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
             </div>
 
             {/* Modal Footer CTA */}
-            <div className="p-4 border-t border-slate-100 bg-white shrink-0">
+            <div className="p-4 border-t border-slate-100 bg-white shrink-0 space-y-2">
+              {fareError && (
+                <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-bold flex items-center gap-1.5">
+                  <AlertTriangle className="w-4 h-4 shrink-0" />
+                  <span>{fareError}</span>
+                </div>
+              )}
               <button
                 type="submit"
-                className={`w-full h-13 rounded-2xl font-black text-sm sm:text-base transition-all flex items-center justify-center gap-2 cursor-pointer ${
-                  bothLocationsSelected
-                    ? 'bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] shadow-lg shadow-[#B5F329]/30'
-                    : 'bg-[#0F172A] hover:bg-slate-800 text-[#B5F329]'
+                disabled={isSubmittingRide}
+                className={`w-full h-13 rounded-2xl font-black text-sm sm:text-base transition-all flex items-center justify-center gap-2 ${
+                  isSubmittingRide
+                    ? 'bg-slate-200 text-slate-500 cursor-wait'
+                    : bothLocationsSelected
+                    ? 'bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] shadow-lg shadow-[#B5F329]/30 cursor-pointer'
+                    : 'bg-[#0F172A] hover:bg-slate-800 text-[#B5F329] cursor-pointer'
                 }`}
               >
+                {isSubmittingRide && <Loader2 className="w-4 h-4 animate-spin" />}
                 <span>
-                  {bothLocationsSelected
+                  {isSubmittingRide
+                    ? 'جاري إرسال وحفظ الطلب...'
+                    : bothLocationsSelected
                     ? serviceType === 'delivery'
                       ? `إرسال طلب التوصيل (${Math.round(effectiveFare)} ج.م)`
                       : `اطلب ${getVehicleOption(vehicleType).shortName} الآن (${Math.round(

@@ -341,34 +341,79 @@ export async function authenticateOwnerPortal(params: {
     }
   }
 
-  // 2. Check Supabase user_accounts table for Owner/Admin phone login
+  // 2. Check Supabase accounts & staff tables for Owner/Admin phone login
   if (supabase && normalizedPhone) {
     try {
-      const { data } = await supabase
-        .from('user_accounts')
+      const { data: accData } = await supabase
+        .from('accounts')
         .select('*')
         .eq('phone', normalizedPhone)
         .limit(1)
         .maybeSingle();
-      if (data && typeof data === 'object') {
-        const row = data as Record<string, unknown>;
-        const role = String(row.role || '');
-        const status = String(row.status || '');
-        const salt = String(row.password_salt || '');
-        const hash = String(row.password_hash || '');
-        if ((role === 'owner' || role === 'admin') && status === 'approved' && salt && hash) {
-          const valid = await verifySecret(password, salt, hash);
+
+      if (accData && typeof accData === 'object') {
+        const row = accData as Record<string, unknown>;
+        const role = String(row.role || '').toLowerCase();
+        if (role === 'owner' || role === 'admin') {
+          const valid = await verifyPasswordAgainstRecord(password, {
+            passwordSalt: typeof row.password_salt === 'string' ? row.password_salt : undefined,
+            passwordHash: typeof row.password_hash === 'string' ? row.password_hash : undefined,
+            password: typeof row.password === 'string' ? row.password : undefined,
+          });
           if (valid) {
             return {
               ok: true,
               ownerId: String(row.id || OWNER_ACCOUNT_ID),
-              ownerName: String(row.full_name || OWNER_FULL_NAME),
+              ownerName: String(row.name || row.full_name || OWNER_FULL_NAME),
               emailOrPhone: String(row.phone || normalizedPhone),
               isOwner: role === 'owner',
               permission:
                 role === 'owner'
                   ? 'full_admin'
                   : ((row.permission as RegisteredAccount['permission']) || 'full_admin'),
+            };
+          }
+          return { ok: false, error: 'بيانات الدخول غير صحيحة.' };
+        }
+      }
+
+      const { data: staffData } = await supabase
+        .from('staff')
+        .select('*')
+        .eq('phone', normalizedPhone)
+        .limit(1)
+        .maybeSingle();
+
+      if (staffData && typeof staffData === 'object') {
+        const row = staffData as Record<string, unknown>;
+        const role = String(row.role || '').toLowerCase();
+        const isActive = row.is_active !== false;
+        if (role === 'admin' || role === 'owner' || role === 'operator') {
+          if (!isActive) {
+            return { ok: false, error: 'هذا الحساب الإداري موقوف حالياً.' };
+          }
+          const valid = await verifyPasswordAgainstRecord(password, {
+            passwordSalt: typeof row.password_salt === 'string' ? row.password_salt : undefined,
+            passwordHash: typeof row.password_hash === 'string' ? row.password_hash : undefined,
+            password: typeof row.password === 'string' ? row.password : undefined,
+          });
+          if (valid) {
+            const pinPerm = String(row.permission || row.pin_code || '');
+            const permission: RegisteredAccount['permission'] =
+              pinPerm === 'review_drivers' ||
+              pinPerm === 'orders_and_wallets' ||
+              pinPerm === 'full_admin'
+                ? pinPerm
+                : role === 'admin' || role === 'owner'
+                ? 'full_admin'
+                : 'review_drivers';
+            return {
+              ok: true,
+              ownerId: String(row.id || OWNER_ACCOUNT_ID),
+              ownerName: String(row.name || OWNER_FULL_NAME),
+              emailOrPhone: String(row.phone || normalizedPhone),
+              isOwner: normalizedPhone === OWNER_PHONE,
+              permission,
             };
           }
           return { ok: false, error: 'بيانات الدخول غير صحيحة.' };
@@ -443,7 +488,7 @@ export function isAdminPortalPath(): boolean {
 export function navigateToPublicRootSpa(): void {
   if (typeof window === 'undefined') return;
   try {
-    const base = import.meta.env.BASE_URL || '/TWSILH/';
+    const base = import.meta.env.BASE_URL || '/';
     window.history.replaceState(null, '', base);
   } catch {
     // ignore history errors in sandboxed iframes

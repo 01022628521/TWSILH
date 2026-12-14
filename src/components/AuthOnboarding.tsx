@@ -101,7 +101,7 @@ type AuthSubMode = 'login' | 'register';
 
 export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   settings,
-  realtimeStatus = isSupabaseConfigured ? 'connected' : 'error',
+  realtimeStatus = isSupabaseConfigured ? 'connecting' : 'error',
   supabaseFallbackReason,
   pendingCaptain,
   pendingApprovalRequest,
@@ -422,10 +422,8 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     blockedAccount?.rejectionReason ||
     pendingApprovalRequest?.rejection_reason;
 
-  const isSupabaseConnected =
-    realtimeStatus === 'connected' ||
-    (isSupabaseConfigured && realtimeStatus !== 'error');
-  const isSupabaseConnecting = realtimeStatus === 'connecting';
+  const isSupabaseConnected = isSupabaseConfigured && realtimeStatus === 'connected';
+  const isSupabaseConnecting = isSupabaseConfigured && realtimeStatus === 'connecting';
 
   return (
     <div
@@ -462,7 +460,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   ? 'bg-[#A6E226] text-[#0B1220] border-[#0B1220]/20'
                   : isSupabaseConnecting
                   ? 'bg-amber-200 text-amber-950 border-amber-900/20'
-                  : 'bg-[#0F172A] text-white border-[#0F172A]'
+                  : 'bg-[#0F172A] text-rose-300 border-rose-500/40'
               }`}
             >
               <Radio className="w-3.5 h-3.5 shrink-0" />
@@ -471,7 +469,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   ? 'متصل'
                   : isSupabaseConnecting
                   ? 'جاري الربط...'
-                  : 'حفظ محلي احتياطي'}
+                  : 'غير متصل'}
               </span>
             </span>
           </div>

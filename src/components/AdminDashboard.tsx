@@ -86,6 +86,7 @@ import {
   RegistrationApprovalRequest,
   RegistrationAuditEntry,
   RevenueModel,
+  RideRequest,
   RiderComplaint,
   StaffPermission,
   StaffProfile,
@@ -95,6 +96,7 @@ import {
   SupportMessage,
   SupportThread,
   TopUpMethod,
+  TripStatus,
   VehicleType,
   WalletTransaction,
 } from '../types';
@@ -107,6 +109,9 @@ interface AdminDashboardProps {
   drivers: Driver[];
   completedTrips: CompletedTrip[];
   activeTripsCount: number;
+  liveRides?: RideRequest[];
+  onAdminCancelRide?: (rideId: string) => Promise<{ ok: boolean; error?: string }>;
+  onRefreshData?: () => void;
   transactions: WalletTransaction[];
   settings: PlatformSettings;
   staffProfile?: StaffProfile;
@@ -206,6 +211,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   drivers,
   completedTrips,
   activeTripsCount,
+  liveRides = [],
+  onAdminCancelRide,
+  onRefreshData,
   transactions,
   settings,
   staffProfile,
@@ -262,6 +270,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [logoStatusMsg, setLogoStatusMsg] = useState<string | null>(null);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
   const [staffCodeMsg, setStaffCodeMsg] = useState<string | null>(null);
+  const [cancellingRideId, setCancellingRideId] = useState<string | null>(null);
+  const [liveRideActionMsg, setLiveRideActionMsg] = useState<string | null>(null);
   const [gsheetInput, setGsheetInput] = useState(settings.gsheetWebhookUrl || '');
   const [gsheetStatusMsg, setGsheetStatusMsg] = useState<string | null>(null);
   const [testingGsheet, setTestingGsheet] = useState(false);
@@ -812,6 +822,141 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </section>
       )}
 
+      {/* Live Supabase Rides & Orders Feed */}
+      {(isFullAdmin || canManageWallets) && (
+        <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+          <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div className="w-9 h-9 rounded-xl bg-slate-950 text-[#B5F329] flex items-center justify-center shrink-0">
+                <Car className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
+                  الطلبات والرحلات الحية الآن ({liveRides.length})
+                </h2>
+                <p className="text-xs text-slate-500 leading-relaxed">
+                  مربوطة مباشرة بجدول الطلبات (rides) في Supabase — تشمل طلبات التفاوض والرحلات الجارية
+                </p>
+              </div>
+            </div>
+
+            {onRefreshData && (
+              <button
+                type="button"
+                onClick={onRefreshData}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold whitespace-nowrap cursor-pointer shrink-0"
+              >
+                <RefreshCw className="w-3.5 h-3.5" />
+                <span>تحديث من Supabase</span>
+              </button>
+            )}
+          </div>
+
+          {liveRideActionMsg && (
+            <div className="mx-4 mt-3 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+              {liveRideActionMsg}
+            </div>
+          )}
+
+          {liveRides.length === 0 ? (
+            <div className="p-6 text-center text-xs text-slate-500">
+              لا توجد طلبات نشطة أو قيد التفاوض حالياً في قاعدة البيانات.
+            </div>
+          ) : (
+            <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
+              {liveRides.map((ride) => {
+                const statusMap: Record<TripStatus, { label: string; cls: string }> = {
+                  bidding: { label: 'قيد التفاوض', cls: 'bg-amber-100 text-amber-900' },
+                  driver_assigned: { label: 'تم تعيين كابتن', cls: 'bg-sky-100 text-sky-900' },
+                  arrived: { label: 'الكابتن وصل', cls: 'bg-indigo-100 text-indigo-900' },
+                  in_progress: { label: 'الرحلة جارية', cls: 'bg-emerald-100 text-emerald-900' },
+                  arrived_pickup: { label: 'وصل للاستلام', cls: 'bg-sky-100 text-sky-900' },
+                  picked_up: { label: 'استلم الطرد', cls: 'bg-indigo-100 text-indigo-900' },
+                  in_transit: { label: 'في الطريق', cls: 'bg-emerald-100 text-emerald-900' },
+                  arrived_dropoff: { label: 'وصل للمستلم', cls: 'bg-teal-100 text-teal-900' },
+                  failed_delivery: { label: 'تعذر التسليم', cls: 'bg-rose-100 text-rose-900' },
+                  completed: { label: 'مكتملة', cls: 'bg-emerald-100 text-emerald-800' },
+                  delivered: { label: 'تم التسليم', cls: 'bg-emerald-100 text-emerald-800' },
+                  returned: { label: 'مرتجع', cls: 'bg-rose-100 text-rose-800' },
+                  cancelled: { label: 'ملغاة', cls: 'bg-slate-200 text-slate-700' },
+                };
+                const badge = statusMap[ride.status] || {
+                  label: ride.status,
+                  cls: 'bg-slate-100 text-slate-800',
+                };
+                const vehicleOpt = getVehicleOption(ride.vehicleType);
+                const fareDisplay = ride.finalFare ?? ride.offeredFare;
+
+                return (
+                  <div
+                    key={ride.id}
+                    className="p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs min-w-0"
+                  >
+                    <div className="space-y-1 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <span className={`px-2 py-0.5 rounded text-[10px] font-black ${badge.cls}`}>
+                          {badge.label}
+                        </span>
+                        <span className="px-2 py-0.5 rounded bg-slate-900 text-lime-400 text-[10px] font-black">
+                          {vehicleOpt.shortName}
+                        </span>
+                        <span className="font-black text-slate-900">{ride.passengerName}</span>
+                        {ride.passengerPhone && (
+                          <span dir="ltr" className="font-mono-num text-slate-600">
+                            {ride.passengerPhone}
+                          </span>
+                        )}
+                        <span className="font-mono-num font-black text-emerald-700">
+                          {fareDisplay} ج.م
+                        </span>
+                      </div>
+                      <div className="text-[11px] text-slate-600 break-words">
+                        من <span className="font-bold text-slate-900">{ride.pickupDistrict}</span> → إلى{' '}
+                        <span className="font-bold text-slate-900">{ride.dropoffDistrict}</span>
+                        {ride.assignedOffer?.driverName && (
+                          <span>
+                            {' '}
+                            · الكابتن:{' '}
+                            <span className="font-bold text-slate-900">
+                              {ride.assignedOffer.driverName}
+                            </span>
+                          </span>
+                        )}
+                      </div>
+                      <div className="text-[10px] text-slate-400 font-mono-num break-all">
+                        ID: {ride.id} · {ride.distanceKm} كم · {ride.createdAt}
+                      </div>
+                    </div>
+
+                    {onAdminCancelRide && (
+                      <button
+                        type="button"
+                        disabled={cancellingRideId === ride.id}
+                        onClick={async () => {
+                          setCancellingRideId(ride.id);
+                          setLiveRideActionMsg(null);
+                          try {
+                            const res = await onAdminCancelRide(ride.id);
+                            if (!res.ok && res.error) {
+                              setLiveRideActionMsg(`تعذر إلغاء الطلب #${ride.id}: ${res.error}`);
+                            }
+                          } finally {
+                            setCancellingRideId(null);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer shrink-0 disabled:opacity-50"
+                      >
+                        {cancellingRideId === ride.id ? 'جاري الإلغاء...' : 'إلغاء إداري'}
+                      </button>
+                    )}
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </section>
+      )}
+
       {/* Admin Support Inbox Console (Rider <-> Admin & Captain <-> Admin) */}
       {onSendAdminSupportReply && (
         <AdminSupportInbox
@@ -1240,6 +1385,26 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {/* Registered Riders & Captains Accounts */}
+            <div className="px-4 sm:px-5 py-2.5 bg-slate-50/60 flex items-center justify-between gap-2 flex-wrap">
+              <div className="text-xs font-extrabold text-slate-900">
+                حسابات الركاب والكباتن المسجلة (
+                {accounts.filter((a) => a.role !== 'owner' && a.role !== 'admin').length})
+                <span className="text-[11px] font-medium text-slate-500 mr-2">
+                  · ركاب: {accounts.filter((a) => a.role === 'rider').length} · كباتن:{' '}
+                  {accounts.filter((a) => a.role === 'captain').length}
+                </span>
+              </div>
+              {onRefreshData && (
+                <button
+                  type="button"
+                  onClick={onRefreshData}
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-slate-200 hover:bg-slate-100 text-[11px] font-bold text-slate-700 cursor-pointer"
+                >
+                  <RefreshCw className="w-3 h-3" />
+                  <span>تحديث من Supabase</span>
+                </button>
+              )}
+            </div>
             {accounts.filter((a) => a.role !== 'owner' && a.role !== 'admin').length === 0 ? (
               <div className="p-6 text-center text-xs text-slate-500">
                 لا توجد حسابات ركاب أو كباتن مسجلة بعد.
