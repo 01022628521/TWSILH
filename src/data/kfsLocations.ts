@@ -168,11 +168,11 @@ export const VEHICLE_OPTIONS: VehicleOption[] = [
     shortName: 'توكتوك',
     subtitle: 'مشاوير داخلية سريعة في الأحياء والشوارع الضيقة',
     bestFor: 'مشاوير داخلية سريعة',
-    internalMin: 10,
-    internalMax: 25,
-    baseFareInternal: 10,
+    internalMin: 20,
+    internalMax: 35,
+    baseFareInternal: 20,
     baseFareIntercity: 0,
-    perKm: 3.0,
+    perKm: 3.4,
     capacity: '1–3 ركاب · داخلي فقط',
     allowIntercity: false,
   },
@@ -183,10 +183,10 @@ export const VEHICLE_OPTIONS: VehicleOption[] = [
     subtitle: 'فرد واحد أو توصيل طلبات وأوراق بسرعة',
     bestFor: 'فرد واحد أو توصيل طلبات سريعة',
     internalMin: 15,
-    internalMax: 30,
+    internalMax: 35,
     baseFareInternal: 15,
-    baseFareIntercity: 20,
-    perKm: 2.5,
+    baseFareIntercity: 25,
+    perKm: 2.6,
     capacity: 'راكب واحد / طلبات',
     allowIntercity: true,
   },
@@ -196,11 +196,11 @@ export const VEHICLE_OPTIONS: VehicleOption[] = [
     shortName: 'سيارة ملاكي',
     subtitle: 'عائلات، شنط، ومشاوير مريحة داخل المدينة وبين المراكز',
     bestFor: 'عائلات، شنط، ومشاوير بين المراكز',
-    internalMin: 25,
-    internalMax: 45,
-    baseFareInternal: 25,
-    baseFareIntercity: 40,
-    perKm: 3.4,
+    internalMin: 30,
+    internalMax: 55,
+    baseFareInternal: 30,
+    baseFareIntercity: 45,
+    perKm: 4.5,
     capacity: '4 ركاب · داخلية وسفر',
     allowIntercity: true,
   },
@@ -276,9 +276,9 @@ export function estimateKfsRoute(params: {
 
 /**
  * Smart Kafr El-Sheikh Fair Fare Estimator Matrix (in EGP):
- * - Toktok (internal only): 10 – 25 ج.م
+ * - Toktok (internal only): 20 – 35 ج.م
  * - Motorcycle: starts 15 ج.م internal, scales proportionally for medium/inter-city
- * - Car: starts 25 ج.م internal, 70 – 250 ج.م for inter-city routes across Kafr El-Sheikh
+ * - Car: starts 30 ج.م internal, 80 – 280 ج.م for inter-city routes across Kafr El-Sheikh
  */
 export function calculateKfsFairPrice(
   distanceKm: number,
@@ -289,7 +289,7 @@ export function calculateKfsFairPrice(
   const vehicle = getVehicleOption(vehicleType);
 
   if (tripScope === 'internal') {
-    const raw = vehicle.baseFareInternal + (safeDistance - 1.5) * vehicle.perKm;
+    const raw = vehicle.baseFareInternal + Math.max(0, safeDistance - 1.5) * vehicle.perKm;
     const clamped = Math.max(vehicle.internalMin, Math.min(vehicle.internalMax, raw));
     return Math.round(clamped / 5) * 5;
   }
@@ -301,13 +301,13 @@ export function calculateKfsFairPrice(
 
   if (vehicleType === 'motorcycle') {
     const raw = vehicle.baseFareIntercity + safeDistance * vehicle.perKm;
-    const clamped = Math.max(40, Math.min(180, raw));
+    const clamped = Math.max(45, Math.min(200, raw));
     return Math.round(clamped / 5) * 5;
   }
 
-  // Car inter-city: 70 ج.م – 250 ج.م
+  // Car inter-city: 80 ج.م – 280 ج.م
   const rawCar = vehicle.baseFareIntercity + safeDistance * vehicle.perKm;
-  const clampedCar = Math.max(70, Math.min(250, rawCar));
+  const clampedCar = Math.max(80, Math.min(280, rawCar));
   return Math.round(clampedCar / 5) * 5;
 }
 

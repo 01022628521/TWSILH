@@ -5,6 +5,8 @@ import {
   Briefcase,
   Check,
   CheckCircle2,
+  ChevronDown,
+  ChevronUp,
   Clock,
   Copy,
   Crosshair,
@@ -24,10 +26,10 @@ import {
   Plus,
   Power,
   Receipt,
+  RefreshCw,
   Repeat,
   RotateCcw,
   ShieldAlert,
-  ShieldCheck,
   Snowflake,
   Star,
   User,
@@ -152,6 +154,10 @@ interface DriverModeProps {
     subjectCategory: string,
     orderId?: string
   ) => void;
+  onRefreshRequests?: () => void;
+  isRefreshingRequests?: boolean;
+  requestsFetchError?: string | null;
+  otherVehicleOpenCount?: number;
   onSignOut?: () => void;
 }
 
@@ -189,9 +195,14 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   onSendSupportMessage,
   onMarkSupportThreadRead,
   onUpdateSupportThreadTopic,
+  onRefreshRequests,
+  isRefreshingRequests = false,
+  requestsFetchError = null,
+  otherVehicleOpenCount = 0,
   onSignOut,
 }) => {
   const currentDriver = driver;
+  const [feedScope, setFeedScope] = useState<'all' | 'nearby'>('all');
   const [counterOfferByReq, setCounterOfferByReq] = useState<Record<string, number>>({});
   const [expandedCounterReq, setExpandedCounterReq] = useState<string | null>(null);
   const [counterError, setCounterError] = useState<string | null>(null);
@@ -231,6 +242,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
     [captainCoords.centerId]
   );
   const [showCaptainMapPicker, setShowCaptainMapPicker] = useState(false);
+  const [showLocationPanel, setShowLocationPanel] = useState(false);
   const [isLocatingCaptainGps, setIsLocatingCaptainGps] = useState(false);
   const [captainGpsFocusNonce, setCaptainGpsFocusNonce] = useState(0);
   const [captainFocusTarget, setCaptainFocusTarget] = useState<{
@@ -259,8 +271,30 @@ export const DriverMode: React.FC<DriverModeProps> = ({
 
   const onUpdateLocationRef = useRef(onUpdateDriverLocation);
   onUpdateLocationRef.current = onUpdateDriverLocation;
+  const onRefreshRequestsRef = useRef(onRefreshRequests);
+  onRefreshRequestsRef.current = onRefreshRequests;
   const currentDriverIdRef = useRef(currentDriver.id);
   currentDriverIdRef.current = currentDriver.id;
+
+  useEffect(() => {
+    onRefreshRequestsRef.current?.();
+  }, []);
+
+  const { nearbyCount, visibleRequests } = useMemo(() => {
+    const items = openRequests.map((req) => ({
+      req,
+      proximity: evaluateCaptainProximity(currentDriver, req, matchRadiusKm),
+    }));
+    const inRadiusCount = items.filter((item) => item.proximity.eligible).length;
+    const filtered =
+      feedScope === 'nearby'
+        ? items.filter((item) => item.proximity.eligible).map((item) => item.req)
+        : openRequests;
+    return {
+      nearbyCount: inRadiusCount,
+      visibleRequests: filtered,
+    };
+  }, [openRequests, currentDriver, matchRadiusKm, feedScope]);
   const captainGpsSeqRef = useRef(0);
   const captainGpsAbortRef = useRef<AbortController | null>(null);
   const bestCaptainGpsRef = useRef<{ accuracy: number; time: number }>({
@@ -353,6 +387,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   useEffect(() => {
     setTripPinInput('');
     setTripPinError(null);
+    setCompletingTripId(null);
     setShowCancelModal(false);
     setCancelError(null);
     setCancelNotes('');
@@ -713,17 +748,18 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   return (
     <div className="max-w-7xl mx-auto px-0 sm:px-6 py-0 sm:py-6 flex flex-col lg:flex-row items-start justify-center gap-6">
       {/* Mobile Native Driver Shell */}
-      <div className="w-full lg:w-[440px] shrink-0 bg-white sm:rounded-[28px] sm:border sm:border-slate-200 sm:shadow-xl overflow-hidden flex flex-col min-h-[calc(100vh-3.5rem)] sm:min-h-[760px] sm:max-h-[840px]">
-        {/* Driver Top Header & Wallet */}
-        <div className="bg-[#0B0F19] text-white p-4 space-y-3 shrink-0 border-b border-slate-800">
-          <div className="flex items-center justify-between gap-2">
-            <div className="flex items-center gap-2 min-w-0 flex-1">
+      <div className="w-full lg:w-[440px] shrink-0 bg-[#F8FAFC] sm:rounded-[28px] sm:border sm:border-slate-200 sm:shadow-xl overflow-hidden flex flex-col min-h-[calc(100vh-3.5rem)] sm:min-h-[760px] sm:max-h-[860px]">
+        {/* Clean White & Lime Captain Header */}
+        <div className="bg-white text-[#0F172A] p-4 space-y-3 shrink-0 border-b border-slate-200 shadow-xs">
+          {/* Top Identity Row */}
+          <div className="flex items-center justify-between gap-2.5">
+            <div className="flex items-center gap-2.5 min-w-0 flex-1">
               <button
                 type="button"
                 onClick={() => setShowDriverMenu(true)}
                 aria-label="القائمة الجانبية"
                 title="القائمة الجانبية"
-                className="w-9 h-9 rounded-xl bg-slate-800 hover:bg-slate-700 text-[#B5F329] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
+                className="w-10 h-10 rounded-2xl bg-[#F8FAFC] hover:bg-[#B5F329]/25 border border-slate-200 text-[#0F172A] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
               >
                 <Menu className="w-4 h-4" />
               </button>
@@ -731,15 +767,15 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 avatarUrl={currentDriver.avatarUrl}
                 name={currentDriver.name}
                 size="sm"
+                tone="light"
                 verified={currentDriver.docStatus === 'verified'}
               />
               <div className="min-w-0 flex-1">
-                <div className="text-sm font-black text-white truncate">
+                <div className="text-sm font-black text-[#0F172A] truncate">
                   كابتن {currentDriver.name}
                 </div>
-                <div className="text-[11px] text-slate-400 truncate">
-                  {getVehicleOption(currentDriver.vehicleType).shortName} ·{' '}
-                  {currentDriver.plateNumber}
+                <div className="text-[11px] text-slate-600 font-semibold truncate">
+                  {currentVehicleOpt.shortName} · {currentDriver.plateNumber}
                 </div>
               </div>
             </div>
@@ -747,321 +783,299 @@ export const DriverMode: React.FC<DriverModeProps> = ({
             <button
               type="button"
               onClick={() => setShowSupportChat(true)}
-              title="تواصل مع الإدارة"
+              title="دعم الإدارة"
               aria-label="تواصل مع الإدارة"
-              className="relative min-h-[38px] px-2.5 py-1.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-[#A6E22E]/40 text-[#A6E22E] text-[11px] font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+              className="relative min-h-[40px] px-3 py-1.5 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0F172A] text-xs font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
             >
-              <Headphones className="w-4 h-4 shrink-0" />
-              <span className="hidden sm:inline">دعم الإدارة</span>
+              <Headphones className="w-4 h-4 text-[#0F172A] shrink-0" />
+              <span className="hidden sm:inline">الدعم</span>
               {unreadSupportCount > 0 && (
-                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#A6E22E] text-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center">
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center">
                   {unreadSupportCount}
                 </span>
               )}
             </button>
-
-            {/* Online/Offline Switch */}
-            <button
-              type="button"
-              disabled={isBlocked}
-              onClick={() => onToggleOnline(currentDriver.id)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-xl text-xs font-extrabold whitespace-nowrap shrink-0 transition-colors cursor-pointer ${
-                isBlocked
-                  ? 'bg-rose-950 text-rose-300 border border-rose-800 cursor-not-allowed'
-                  : currentDriver.isOnline
-                  ? 'bg-lime-400 text-slate-950 hover:bg-lime-300'
-                  : 'bg-slate-800 text-slate-300 hover:bg-slate-700 border border-slate-700'
-              }`}
-            >
-              <Power className="w-3.5 h-3.5" />
-              <span>
-                {isBlocked
-                  ? 'حساب مقيد'
-                  : currentDriver.isOnline
-                  ? 'متاح'
-                  : 'غير متاح'}
-              </span>
-            </button>
           </div>
 
-          {/* Wallet Balance Bar */}
-          <div className="bg-slate-900 rounded-xl px-3.5 py-2.5 flex items-center justify-between gap-2 border border-slate-800">
-            <div className="flex items-center gap-2 min-w-0">
-              <Wallet
-                className={`w-4 h-4 shrink-0 ${
-                  isWalletInsufficient ? 'text-rose-400' : 'text-lime-400'
-                }`}
-              />
-              <div className="min-w-0">
-                <div className="text-[11px] text-slate-400 truncate">
-                  رصيد المحفظة · {currentVehicleOpt.shortName} ·{' '}
-                  <span
-                    className={
-                      currentDriver.docStatus === 'verified'
-                        ? 'text-lime-400'
-                        : currentDriver.docStatus === 'rejected'
-                        ? 'text-rose-400'
-                        : 'text-amber-300'
-                    }
-                  >
-                    {currentDriver.docStatus === 'verified'
-                      ? 'مستند موثق'
+          {/* Wallet Balance Card */}
+          <div className="bg-[#F8FAFC] rounded-2xl px-4 py-3 flex items-center justify-between gap-3 border border-slate-200 shadow-xs">
+            <div className="min-w-0">
+              <div className="text-[11px] text-slate-600 font-bold flex items-center gap-1.5">
+                <span
+                  className={`w-5 h-5 rounded-md flex items-center justify-center shrink-0 ${
+                    isWalletInsufficient
+                      ? 'bg-rose-100 text-rose-600'
+                      : 'bg-[#B5F329] text-[#0F172A]'
+                  }`}
+                >
+                  <Wallet className="w-3 h-3" />
+                </span>
+                <span>الرصيد المتاح</span>
+                <span aria-hidden="true">·</span>
+                <span
+                  className={`px-1.5 py-0.2 rounded-md text-[10px] font-black ${
+                    currentDriver.docStatus === 'verified'
+                      ? 'bg-[#B5F329]/30 text-[#0F172A]'
                       : currentDriver.docStatus === 'rejected'
-                      ? 'مستند مرفوض'
-                      : 'مراجعة الرخصة'}
-                  </span>
-                </div>
-                <div className="flex items-baseline gap-2">
-                  <span
-                    className={`text-base font-extrabold font-mono-num ${
-                      isWalletInsufficient ? 'text-rose-400' : 'text-white'
-                    }`}
-                  >
-                    {currentDriver.walletBalance} ج.م
-                  </span>
-                  <span className="text-[10px] text-slate-400 font-mono-num">
-                    (الحد: {settings.minWalletLimit})
-                  </span>
-                </div>
+                      ? 'bg-rose-100 text-rose-700'
+                      : 'bg-amber-100 text-amber-800'
+                  }`}
+                >
+                  {currentDriver.docStatus === 'verified'
+                    ? 'موثق'
+                    : currentDriver.docStatus === 'rejected'
+                    ? 'مرفوض'
+                    : 'مراجعة'}
+                </span>
+              </div>
+              <div className="flex items-baseline gap-2 mt-1">
+                <span
+                  className={`text-2xl font-black font-mono-num ${
+                    isWalletInsufficient ? 'text-rose-600' : 'text-[#0F172A]'
+                  }`}
+                >
+                  {currentDriver.walletBalance}{' '}
+                  <span className="text-xs font-bold text-slate-600">ج.م</span>
+                </span>
+                <span className="text-[11px] text-slate-500 font-mono-num">
+                  الحد {settings.minWalletLimit}
+                </span>
               </div>
             </div>
 
-            <div className="flex items-center gap-1.5 shrink-0">
-              <button
-                type="button"
-                onClick={() => setShowTopUpModal(true)}
-                className="flex items-center gap-1 px-3 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                <Plus className="w-3.5 h-3.5" />
-                <span>شحن المحفظة</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowSupportChat(true)}
-                className="relative flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[#A6E22E] text-xs font-black whitespace-nowrap shrink-0 cursor-pointer transition-colors"
-              >
-                <Headphones className="w-3.5 h-3.5" />
-                <span>تواصل مع الإدارة</span>
-                {unreadSupportCount > 0 && (
-                  <span className="px-1.5 py-0.2 rounded-full bg-[#A6E22E] text-[#0F172A] text-[10px] font-black font-mono-num">
-                    {unreadSupportCount}
-                  </span>
-                )}
-              </button>
-            </div>
+            <button
+              type="button"
+              onClick={() => setShowTopUpModal(true)}
+              className="min-h-[44px] flex items-center gap-1.5 px-4 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black whitespace-nowrap shrink-0 cursor-pointer shadow-xs transition-colors"
+            >
+              <Plus className="w-4 h-4" />
+              <span>شحن الرصيد</span>
+            </button>
           </div>
 
-          {/* Captain Reliability Score & Penalty Points Bar */}
+          {/* Large Primary Online / Offline Toggle Button */}
+          <button
+            type="button"
+            disabled={isBlocked}
+            onClick={() => onToggleOnline(currentDriver.id)}
+            className={`w-full min-h-[50px] rounded-2xl flex items-center justify-center gap-2 text-sm font-black whitespace-nowrap transition-colors ${
+              isBlocked
+                ? 'bg-rose-50 text-rose-800 border border-rose-200 cursor-not-allowed'
+                : currentDriver.isOnline
+                ? 'bg-[#B5F329] hover:bg-[#A6E22E] text-[#0F172A] border border-[#9FE01E] cursor-pointer shadow-sm'
+                : 'bg-white hover:bg-slate-50 text-[#0F172A] border border-slate-300 cursor-pointer shadow-xs'
+            }`}
+          >
+            <Power className="w-4 h-4 shrink-0" />
+            <span>
+              {isBlocked
+                ? isWalletInsufficient
+                  ? 'حساب مقيد — يرجى شحن الرصيد'
+                  : 'حساب مقيد — مراجعة الإدارة'
+                : currentDriver.isOnline
+                ? 'متاح لاستقبال الطلبات'
+                : 'غير متاح — اضغط للتفعيل'}
+            </span>
+          </button>
+
+          {/* Compact Location & Reliability Accordion Bar */}
           {(() => {
             const penaltyPts = currentDriver.penaltyPoints ?? 0;
             const reliability = currentDriver.reliabilityScore ?? 100;
-            const accStatus = currentDriver.accountStatus ?? 'active';
             return (
-              <div className="bg-slate-900/90 rounded-xl px-3.5 py-2 flex items-center justify-between gap-2 border border-slate-800 text-[11px]">
-                <div className="flex items-center gap-2 min-w-0">
-                  {accStatus === 'suspended_review' || accStatus === 'warning' ? (
-                    <ShieldAlert className="w-4 h-4 text-amber-400 shrink-0" />
-                  ) : (
-                    <ShieldCheck className="w-4 h-4 text-[#A6E22E] shrink-0" />
-                  )}
-                  <span className="text-slate-300 font-bold truncate">
-                    الالتزام:{' '}
-                    <strong className="text-white font-mono-num">{reliability}%</strong>
-                  </span>
-                  <span className="text-slate-500">·</span>
-                  <span className="text-slate-300 font-bold">
-                    نقاط الجزاء:{' '}
-                    <strong
-                      className={`font-mono-num ${
-                        penaltyPts >= (settings.penaltySuspendThreshold ?? 50)
-                          ? 'text-rose-400'
-                          : penaltyPts > 0
-                          ? 'text-amber-300'
-                          : 'text-[#A6E22E]'
+              <div className="bg-[#F8FAFC] rounded-2xl border border-slate-200 overflow-hidden shadow-xs">
+                <button
+                  type="button"
+                  onClick={() => setShowLocationPanel((v) => !v)}
+                  className="w-full px-3.5 py-2.5 flex items-center justify-between gap-2 text-[11px] cursor-pointer hover:bg-slate-100/70 transition-colors"
+                >
+                  <div className="flex items-center gap-1.5 min-w-0 text-[#0F172A] font-bold">
+                    <span className="w-5 h-5 rounded-md bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+                      <MapPin className="w-3 h-3" />
+                    </span>
+                    <span className="truncate">{captainCoords.zoneLabel}</span>
+                    <span className="text-slate-400">·</span>
+                    <span className="font-mono-num shrink-0 text-slate-700">{matchRadiusKm} كم</span>
+                    <span className="text-slate-400">·</span>
+                    <span
+                      className={`font-mono-num shrink-0 ${
+                        penaltyPts > 0 ? 'text-amber-700' : 'text-emerald-700'
                       }`}
                     >
-                      {penaltyPts}
-                    </strong>
+                      التزام {reliability}%
+                    </span>
+                  </div>
+                  <span className="flex items-center gap-1 text-[#0F172A] font-black shrink-0">
+                    <span>الموقع والنطاق</span>
+                    {showLocationPanel ? (
+                      <ChevronUp className="w-3.5 h-3.5" />
+                    ) : (
+                      <ChevronDown className="w-3.5 h-3.5" />
+                    )}
                   </span>
-                </div>
-                {accStatus === 'suspended_review' ? (
-                  <span className="px-2 py-0.5 rounded bg-rose-950 text-rose-300 border border-rose-700 text-[10px] font-black shrink-0">
-                    موقوف للمراجعة
-                  </span>
-                ) : accStatus === 'warning' ? (
-                  <span className="px-2 py-0.5 rounded bg-amber-950 text-amber-300 border border-amber-700 text-[10px] font-black shrink-0">
-                    تنبيه التزام
-                  </span>
-                ) : (
-                  <span className="text-[10px] font-bold text-[#A6E22E] shrink-0">
-                    حساب ممتاز
-                  </span>
+                </button>
+
+                {showLocationPanel && (
+                  <div className="p-3 pt-2.5 border-t border-slate-200 bg-white space-y-2.5">
+                    <div className="flex items-center justify-between gap-2 text-[11px]">
+                      <span className="text-slate-600 font-bold">
+                        نقاط الجزاء:{' '}
+                        <strong className="font-mono-num text-[#0F172A]">{penaltyPts}</strong>
+                      </span>
+                      <div className="flex items-center gap-1 shrink-0" role="group" aria-label="نطاق البحث">
+                        {[5, 10, 15].map((rKm) => (
+                          <button
+                            key={rKm}
+                            type="button"
+                            onClick={() => onUpdateDriverRadius(currentDriver.id, rKm)}
+                            className={`px-2.5 py-1 rounded-lg text-[10px] font-black font-mono-num border transition-colors cursor-pointer ${
+                              matchRadiusKm === rKm
+                                ? 'bg-[#B5F329] text-[#0F172A] border-[#9FE01E]'
+                                : 'bg-[#F8FAFC] text-slate-700 border-slate-200 hover:bg-slate-100'
+                            }`}
+                          >
+                            {rKm} كم
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <select
+                        aria-label="المركز الحالي للكابتن"
+                        value={captainCoords.centerId}
+                        onChange={(e) => handleCaptainCenterChange(e.target.value)}
+                        className="w-full h-9 px-2 rounded-xl bg-[#F8FAFC] border border-slate-200 text-[#0F172A] text-[11px] font-bold focus:outline-none focus:border-[#0F172A]"
+                      >
+                        {KFS_ADMIN_CENTERS_VECTOR.map((c) => (
+                          <option key={c.center_id} value={c.center_id}>
+                            مركز {c.short_ar}
+                          </option>
+                        ))}
+                      </select>
+
+                      <select
+                        aria-label="القرية أو الحي الحالي للكابتن"
+                        value={
+                          captainZonesInCenter.some((z) => z.zone_id === captainCoords.zoneId)
+                            ? captainCoords.zoneId
+                            : captainZonesInCenter[0]?.zone_id || ''
+                        }
+                        onChange={(e) => handleCaptainVillageChange(e.target.value)}
+                        className="w-full h-9 px-2 rounded-xl bg-[#F8FAFC] border border-slate-200 text-[#0F172A] text-[11px] font-bold focus:outline-none focus:border-[#0F172A]"
+                      >
+                        {captainZonesInCenter.map((z) => (
+                          <option key={z.zone_id} value={z.zone_id}>
+                            {z.name_ar}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={handleCaptainGps}
+                        disabled={isLocatingCaptainGps}
+                        className="h-9 px-2.5 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[11px] font-black text-[#0F172A] flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
+                      >
+                        {isLocatingCaptainGps ? (
+                          <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        ) : (
+                          <Crosshair className="w-3.5 h-3.5" />
+                        )}
+                        <span>{isLocatingCaptainGps ? 'جاري التحديد...' : 'موقعي GPS'}</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowCaptainMapPicker((v) => !v)}
+                        className={`lg:hidden h-9 px-2.5 rounded-xl border text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
+                          showCaptainMapPicker
+                            ? 'bg-[#B5F329] text-[#0F172A] border-[#9FE01E]'
+                            : 'bg-[#F8FAFC] hover:bg-slate-100 text-[#0F172A] border-slate-200'
+                        }`}
+                      >
+                        <MapPin className="w-3.5 h-3.5" />
+                        <span>{showCaptainMapPicker ? 'إخفاء الخريطة' : 'على الخريطة'}</span>
+                      </button>
+                      <div className="hidden lg:flex items-center justify-center text-[10px] font-semibold text-slate-500">
+                        حدد الدبوس على الخريطة ←
+                      </div>
+                    </div>
+
+                    <div className="space-y-1.5">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setCaptainMapsLinkError(null);
+                          setShowCaptainMapsInput((v) => !v);
+                        }}
+                        className="text-[11px] font-bold text-[#0F172A] hover:text-slate-700 flex items-center gap-1 cursor-pointer"
+                      >
+                        <Link2 className="w-3 h-3" />
+                        <span>
+                          {showCaptainMapsInput
+                            ? 'إخفاء رابط Google Maps'
+                            : 'أو الصق رابط Google Maps'}
+                        </span>
+                      </button>
+
+                      {showCaptainMapsInput && (
+                        <div className="rounded-xl bg-[#F8FAFC] border border-slate-200 p-2 space-y-1.5">
+                          <div className="flex items-center gap-1.5">
+                            <input
+                              type="text"
+                              dir="ltr"
+                              value={captainMapsLinkInput}
+                              onChange={(e) => {
+                                setCaptainMapsLinkInput(e.target.value);
+                                setCaptainMapsLinkError(null);
+                              }}
+                              onKeyDown={(e) => {
+                                if (e.key === 'Enter') {
+                                  e.preventDefault();
+                                  handleApplyCaptainGoogleMapsLink();
+                                }
+                              }}
+                              placeholder="https://maps.google.com/?q=31.1107,30.9388"
+                              className="flex-1 min-w-0 h-8 px-2 rounded-lg border border-slate-200 bg-white text-[11px] font-mono-num text-[#0F172A] placeholder:text-slate-400 focus:outline-none focus:border-[#0F172A]"
+                            />
+                            <button
+                              type="button"
+                              onClick={handleApplyCaptainGoogleMapsLink}
+                              disabled={isResolvingCaptainMapsLink}
+                              className="h-8 px-2.5 rounded-lg bg-[#B5F329] hover:bg-[#A6E22E] text-[#0F172A] text-[10px] font-black shrink-0 cursor-pointer flex items-center"
+                            >
+                              {isResolvingCaptainMapsLink ? (
+                                <Loader2 className="w-3 h-3 animate-spin" />
+                              ) : (
+                                'تطبيق'
+                              )}
+                            </button>
+                          </div>
+                          {captainMapsLinkError && (
+                            <p className="text-[10px] font-bold text-rose-600 leading-snug">
+                              {captainMapsLinkError}
+                            </p>
+                          )}
+                        </div>
+                      )}
+                    </div>
+
+                    {captainLocationNotice && (
+                      <p className="text-[11px] font-bold text-amber-700 leading-snug">
+                        {captainLocationNotice}
+                      </p>
+                    )}
+                  </div>
                 )}
               </div>
             );
           })()}
-
-          {/* Captain Active Zone, Proximity Radius (5/10/15 km) & Live Location Controls */}
-          <div className="bg-slate-900 rounded-xl p-3 border border-slate-800 space-y-2">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-1.5 min-w-0">
-                <MapPin className="w-3.5 h-3.5 text-[#A6E22E] shrink-0" />
-                <span className="text-[11px] font-bold text-slate-300 truncate">
-                  منطقتك: <strong className="text-white">{captainCoords.zoneLabel}</strong>
-                </span>
-              </div>
-              <div className="flex items-center gap-1 shrink-0" role="group" aria-label="نطاق البحث">
-                {[5, 10, 15].map((rKm) => (
-                  <button
-                    key={rKm}
-                    type="button"
-                    onClick={() => onUpdateDriverRadius(currentDriver.id, rKm)}
-                    className={`px-2 py-0.5 rounded-md text-[10px] font-black font-mono-num transition-colors cursor-pointer ${
-                      matchRadiusKm === rKm
-                        ? 'bg-[#A6E22E] text-[#0B0F19]'
-                        : 'bg-slate-800 text-slate-300 hover:bg-slate-700'
-                    }`}
-                  >
-                    {rKm} كم
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            <div className="grid grid-cols-2 gap-1.5">
-              <select
-                aria-label="المركز الحالي للكابتن"
-                value={captainCoords.centerId}
-                onChange={(e) => handleCaptainCenterChange(e.target.value)}
-                className="w-full h-9 px-2 rounded-lg bg-slate-800 border border-slate-700 text-white text-[11px] font-bold focus:outline-none focus:border-[#A6E22E]"
-              >
-                {KFS_ADMIN_CENTERS_VECTOR.map((c) => (
-                  <option key={c.center_id} value={c.center_id}>
-                    مركز {c.short_ar}
-                  </option>
-                ))}
-              </select>
-
-              <select
-                aria-label="القرية أو الحي الحالي للكابتن"
-                value={
-                  captainZonesInCenter.some((z) => z.zone_id === captainCoords.zoneId)
-                    ? captainCoords.zoneId
-                    : captainZonesInCenter[0]?.zone_id || ''
-                }
-                onChange={(e) => handleCaptainVillageChange(e.target.value)}
-                className="w-full h-9 px-2 rounded-lg bg-slate-800 border border-slate-700 text-white text-[11px] font-bold focus:outline-none focus:border-[#A6E22E]"
-              >
-                {captainZonesInCenter.map((z) => (
-                  <option key={z.zone_id} value={z.zone_id}>
-                    {z.name_ar}
-                  </option>
-                ))}
-              </select>
-            </div>
-
-            <div className="grid grid-cols-2 gap-1.5">
-              <button
-                type="button"
-                onClick={handleCaptainGps}
-                disabled={isLocatingCaptainGps}
-                className="h-8 px-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-[#A6E22E] flex items-center justify-center gap-1 cursor-pointer transition-colors whitespace-nowrap"
-              >
-                {isLocatingCaptainGps ? (
-                  <Loader2 className="w-3.5 h-3.5 animate-spin" />
-                ) : (
-                  <Crosshair className="w-3.5 h-3.5" />
-                )}
-                <span>
-                  {isLocatingCaptainGps ? 'جاري تحديد موقعك بدقة...' : 'تحديد موقعي الحالي'}
-                </span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setShowCaptainMapPicker((v) => !v)}
-                className={`lg:hidden h-8 px-2.5 rounded-lg border text-[11px] font-bold flex items-center justify-center gap-1 cursor-pointer transition-colors ${
-                  showCaptainMapPicker
-                    ? 'bg-[#A6E22E] text-[#0B0F19] border-[#A6E22E]'
-                    : 'bg-slate-800 hover:bg-slate-700 text-white border-slate-700'
-                }`}
-              >
-                <MapPin className="w-3.5 h-3.5" />
-                <span>{showCaptainMapPicker ? 'إخفاء الخريطة' : 'تحديد مكاني على الخريطة'}</span>
-              </button>
-              <div className="hidden lg:flex items-center justify-center text-[10px] font-semibold text-slate-400">
-                أو «تحديد مكاني على الخريطة» ←
-              </div>
-            </div>
-
-            <div className="pt-0.5 space-y-1.5">
-              <button
-                type="button"
-                onClick={() => {
-                  setCaptainMapsLinkError(null);
-                  setShowCaptainMapsInput((v) => !v);
-                }}
-                className="text-[10px] font-bold text-[#A6E22E] hover:text-white flex items-center gap-1 cursor-pointer"
-              >
-                <Link2 className="w-3 h-3" />
-                <span>
-                  {showCaptainMapsInput
-                    ? 'إخفاء لصق رابط Google Maps'
-                    : 'أو الصق رابط Google Maps / إحداثيات (lat,lng)'}
-                </span>
-              </button>
-
-              {showCaptainMapsInput && (
-                <div className="rounded-xl bg-slate-800/90 border border-slate-700 p-2 space-y-1.5">
-                  <div className="flex items-center gap-1.5">
-                    <input
-                      type="text"
-                      dir="ltr"
-                      value={captainMapsLinkInput}
-                      onChange={(e) => {
-                        setCaptainMapsLinkInput(e.target.value);
-                        setCaptainMapsLinkError(null);
-                      }}
-                      onKeyDown={(e) => {
-                        if (e.key === 'Enter') {
-                          e.preventDefault();
-                          handleApplyCaptainGoogleMapsLink();
-                        }
-                      }}
-                      placeholder="https://maps.google.com/?q=31.1107,30.9388"
-                      className="flex-1 min-w-0 h-8 px-2 rounded-lg border border-slate-600 bg-slate-900 text-[11px] font-mono-num text-white placeholder:text-slate-500 focus:outline-none focus:border-[#A6E22E]"
-                    />
-                    <button
-                      type="button"
-                      onClick={handleApplyCaptainGoogleMapsLink}
-                      disabled={isResolvingCaptainMapsLink}
-                      className="h-8 px-2.5 rounded-lg bg-[#A6E22E] text-[#0B0F19] text-[10px] font-black shrink-0 cursor-pointer flex items-center"
-                    >
-                      {isResolvingCaptainMapsLink ? (
-                        <Loader2 className="w-3 h-3 animate-spin" />
-                      ) : (
-                        'تطبيق'
-                      )}
-                    </button>
-                  </div>
-                  {captainMapsLinkError && (
-                    <p className="text-[10px] font-bold text-rose-300 leading-snug">
-                      {captainMapsLinkError}
-                    </p>
-                  )}
-                </div>
-              )}
-            </div>
-
-            {captainLocationNotice && (
-              <p className="text-[11px] font-bold text-amber-300 leading-snug">
-                {captainLocationNotice}
-              </p>
-            )}
-          </div>
         </div>
 
         {/* Scrollable Body */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-slate-50">
+        <div className="flex-1 overflow-y-auto p-4 space-y-4 bg-[#F8FAFC]">
           {showCaptainMapPicker && !isActiveTripInProgress && (
             <div className="lg:hidden">
               <TwsilaLiveMap
@@ -1075,7 +1089,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   label: captainCoords.zoneLabel,
                 }}
                 captainRadiusKm={matchRadiusKm}
-                nearbyOrders={openRequests}
+                nearbyOrders={visibleRequests}
                 liveGpsCoords={liveCaptainGpsCoords}
                 onPinMoveSelect={handleCaptainMapPinSelect}
                 onQuickGps={handleCaptainGps}
@@ -1130,14 +1144,14 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowTopUpModal(true)}
-                  className="h-10 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer transition-colors"
+                  className="h-10 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer transition-colors"
                 >
                   شحن المحفظة الآن
                 </button>
                 <button
                   type="button"
                   onClick={() => setShowSupportChat(true)}
-                  className="h-10 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold cursor-pointer transition-colors"
+                  className="h-10 rounded-xl bg-white hover:bg-slate-50 border border-slate-200 text-[#0F172A] text-xs font-bold cursor-pointer transition-colors"
                 >
                   مراسلة دعم الإدارة
                 </button>
@@ -1198,6 +1212,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   avatarUrl={lastReceipt.driverAvatarUrl || currentDriver.avatarUrl}
                   name={lastReceipt.driverName || currentDriver.name}
                   size="sm"
+                  tone="light"
                   verified
                 />
                 <div className="min-w-0">
@@ -1269,32 +1284,64 @@ export const DriverMode: React.FC<DriverModeProps> = ({
           activeDriverTrip.status !== 'completed' &&
           activeDriverTrip.status !== 'delivered' &&
           activeDriverTrip.status !== 'returned' ? (
-            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4">
-              <div className="flex items-center justify-between">
-                <div>
-                  <span className="text-xs font-bold text-emerald-700 flex items-center gap-1.5">
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-xs">
+              <div className="flex items-start justify-between gap-3">
+                <div className="min-w-0">
+                  <div className="text-xs font-extrabold text-[#0F172A] flex items-center gap-1.5">
                     {activeDriverTrip.serviceType === 'delivery' && (
                       <Package className="w-3.5 h-3.5 text-amber-600" />
                     )}
                     <span>
                       {activeDriverTrip.serviceType === 'delivery'
-                        ? 'توصيل طرد نشط قيد التنفيذ'
-                        : 'مشوار نشط قيد التنفيذ'}
+                        ? 'توصيل طرد نشط'
+                        : 'مشوار نشط الآن'}
                     </span>
-                  </span>
-                  <h2 className="text-base font-extrabold text-slate-900 mt-0.5">
+                  </div>
+                  <h2 className="text-base font-black text-[#0F172A] mt-0.5 truncate">
                     {activeDriverTrip.serviceType === 'delivery'
                       ? `المرسل: ${activeDriverTrip.passengerName}`
-                      : `الراكب: ${activeDriverTrip.passengerName}`}
+                      : activeDriverTrip.passengerName}
                   </h2>
                 </div>
-                <div className="text-left">
-                  <div className="text-xs text-slate-500">الأجرة المتفق عليها</div>
-                  <div className="text-xl font-extrabold text-emerald-700 font-mono-num">
-                    {activeDriverTrip.finalFare ?? activeDriverTrip.offeredFare} ج.م
+                <div className="px-3.5 py-2 rounded-2xl bg-[#F8FAFC] border border-slate-200 shadow-xs text-left shrink-0">
+                  <div className="text-[10px] text-slate-500 font-bold">الأجرة</div>
+                  <div className="text-lg font-black text-[#0F172A] font-mono-num flex items-baseline gap-1">
+                    <span className="px-1.5 py-0.5 rounded-lg bg-[#B5F329] text-[#0F172A]">
+                      {activeDriverTrip.finalFare ?? activeDriverTrip.offeredFare}
+                    </span>
+                    <span className="text-[11px] font-bold">ج.م</span>
                   </div>
                 </div>
               </div>
+
+              {/* Clean Step-by-Step Progress Bar */}
+              {activeDriverTrip.serviceType !== 'delivery' && (() => {
+                const stepIdx =
+                  activeDriverTrip.status === 'driver_assigned'
+                    ? 0
+                    : activeDriverTrip.status === 'arrived'
+                    ? 1
+                    : 2;
+                const steps = ['وصلت للراكب', 'بدء المشوار', 'إنهاء واستلام الكاش'];
+                return (
+                  <div className="grid grid-cols-3 gap-1.5 bg-[#F8FAFC] p-1.5 rounded-2xl border border-slate-200">
+                    {steps.map((label, idx) => (
+                      <div
+                        key={label}
+                        className={`py-1.5 px-2 rounded-xl text-center text-[10px] font-black transition-colors ${
+                          idx === stepIdx
+                            ? 'bg-[#B5F329] text-[#0F172A] shadow-xs'
+                            : idx < stepIdx
+                            ? 'bg-[#B5F329]/25 text-[#0F172A]'
+                            : 'text-slate-400'
+                        }`}
+                      >
+                        {idx + 1}. {label}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
 
               {activeDriverTrip.serviceType === 'delivery' && (
                 <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs space-y-1.5">
@@ -1379,7 +1426,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 {(activeDriverTrip.tripPreferences || []).map((pref) => (
                   <span
                     key={pref}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#A6E22E]/25 text-slate-900 border border-[#A6E22E]/60 font-extrabold"
+                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#B5F329]/20 text-[#0B1220] border border-[#B5F329]/50 font-extrabold"
                   >
                     {pref === 'ac' && <Snowflake className="w-3 h-3 text-sky-700" />}
                     {pref === 'luggage' && <Briefcase className="w-3 h-3 text-amber-700" />}
@@ -1451,7 +1498,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                       <button
                         type="button"
                         onClick={() => onConfirmCaptainEnRoute?.(activeDriverTrip.id)}
-                        className="w-full h-9 rounded-lg bg-[#A6E22E] hover:bg-[#96d124] text-[#0B0F19] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                        className="w-full h-10 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                       >
                         <Navigation className="w-3.5 h-3.5" />
                         <span>بدأت التحرك نحو الراكب</span>
@@ -1467,7 +1514,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     <button
                       type="button"
                       onClick={() => onUpdateTripStatus(activeDriverTrip.id, 'arrived_pickup')}
-                      className="w-full h-12 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold cursor-pointer transition-colors"
+                      className="w-full min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-sm font-black cursor-pointer shadow-xs transition-colors"
                     >
                       وصلت لموقع استلام الطرد
                     </button>
@@ -1477,7 +1524,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     <button
                       type="button"
                       onClick={() => onUpdateTripStatus(activeDriverTrip.id, 'picked_up')}
-                      className="w-full h-12 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-sm font-black cursor-pointer transition-colors"
+                      className="w-full min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-sm font-black cursor-pointer shadow-xs transition-colors"
                     >
                       تأكيد استلام الطرد من المرسل
                     </button>
@@ -1487,7 +1534,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     <button
                       type="button"
                       onClick={() => onUpdateTripStatus(activeDriverTrip.id, 'in_transit')}
-                      className="w-full h-12 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-sm font-extrabold cursor-pointer transition-colors"
+                      className="w-full min-h-[48px] rounded-2xl bg-amber-400 hover:bg-amber-300 text-[#0F172A] text-sm font-black cursor-pointer transition-colors"
                     >
                       بدأت التوصيل في الطريق للمستلم
                     </button>
@@ -1497,21 +1544,23 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     <button
                       type="button"
                       onClick={() => onUpdateTripStatus(activeDriverTrip.id, 'arrived_dropoff')}
-                      className="w-full h-12 rounded-xl bg-slate-900 hover:bg-slate-800 text-lime-400 text-sm font-extrabold cursor-pointer transition-colors"
+                      className="w-full min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-sm font-black cursor-pointer shadow-xs transition-colors"
                     >
                       وصلت للمستلم (طلب كود التسليم OTP)
                     </button>
                   )}
 
                   {activeDriverTrip.status === 'arrived_dropoff' && (
-                    <div className="p-3.5 rounded-xl bg-slate-900 text-white space-y-3">
+                    <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-slate-200 text-[#0F172A] space-y-3 shadow-xs">
                       <div className="flex items-center justify-between text-xs">
-                        <span className="font-bold flex items-center gap-1.5 text-lime-400">
-                          <KeyRound className="w-4 h-4" />
+                        <span className="font-bold flex items-center gap-1.5 text-[#0F172A]">
+                          <span className="w-6 h-6 rounded-lg bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+                            <KeyRound className="w-3.5 h-3.5" />
+                          </span>
                           <span>أدخل كود تأكيد المستلم (4 أرقام)</span>
                         </span>
                         {activeDriverTrip.otpCode && (
-                          <span className="text-[10px] text-slate-400 font-mono-num">
+                          <span className="text-[10px] text-slate-500 font-mono-num">
                             (كود التجربة: {activeDriverTrip.otpCode})
                           </span>
                         )}
@@ -1527,7 +1576,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                             setOtpError(null);
                           }}
                           placeholder="0000"
-                          className="w-28 h-11 text-center text-lg font-mono-num font-black tracking-widest rounded-xl bg-slate-800 border border-slate-700 text-lime-400 focus:outline-none focus:border-lime-400"
+                          className="w-28 h-11 text-center text-lg font-mono-num font-black tracking-widest rounded-xl bg-white border border-slate-300 text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
                         />
                         <button
                           type="button"
@@ -1543,38 +1592,38 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                               setOtpError(null);
                             }
                           }}
-                          className="flex-1 h-11 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+                          className="flex-1 h-11 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black cursor-pointer"
                         >
                           تأكيد التسليم والتحصيل
                         </button>
                       </div>
 
                       {otpError && (
-                        <p className="text-xs font-bold text-rose-400">{otpError}</p>
+                        <p className="text-xs font-bold text-rose-600">{otpError}</p>
                       )}
 
                       <button
                         type="button"
                         onClick={() => setShowFailReturnBox((v) => !v)}
-                        className="w-full h-9 rounded-lg border border-rose-500/40 bg-rose-950/40 hover:bg-rose-950 text-rose-300 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
+                        className="w-full h-9 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                       >
                         <RotateCcw className="w-3.5 h-3.5" />
                         <span>تعذر التسليم / بدء إرجاع الطرد</span>
                       </button>
 
                       {showFailReturnBox && (
-                        <div className="p-2.5 rounded-xl bg-slate-800 border border-slate-700 space-y-2 text-xs">
+                        <div className="p-2.5 rounded-xl bg-white border border-slate-200 space-y-2 text-xs">
                           <select
                             value={failReason}
                             onChange={(e) => setFailReason(e.target.value)}
-                            className="w-full h-9 px-2.5 rounded-lg bg-slate-900 border border-slate-700 text-white text-xs"
+                            className="w-full h-9 px-2.5 rounded-lg bg-[#F8FAFC] border border-slate-200 text-[#0F172A] text-xs"
                           >
                             <option value="المستلم لا يرد على الهاتف">المستلم لا يرد على الهاتف</option>
                             <option value="رفض المستلم استلام الطرد">رفض المستلم استلام الطرد</option>
                             <option value="العنوان غير دقيق / تعذر الوصول">العنوان غير دقيق / تعذر الوصول</option>
                           </select>
                           <div className="flex items-center justify-between gap-2">
-                            <span className="text-slate-300">رسوم الإرجاع (ج.م):</span>
+                            <span className="text-slate-600 font-bold">رسوم الإرجاع (ج.م):</span>
                             <input
                               type="number"
                               min={0}
@@ -1583,7 +1632,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                               onChange={(e) =>
                                 setReturnFee(Math.max(0, Number(e.target.value) || 0))
                               }
-                              className="w-24 h-8 px-2 text-center rounded-lg bg-slate-900 border border-slate-700 text-white font-mono-num font-bold"
+                              className="w-24 h-8 px-2 text-center rounded-lg bg-[#F8FAFC] border border-slate-200 text-[#0F172A] font-mono-num font-bold"
                             />
                           </div>
                           <button
@@ -1609,7 +1658,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                       <button
                         type="button"
                         onClick={() => onUpdateTripStatus(activeDriverTrip.id, 'returned')}
-                        className="w-full h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-white font-bold cursor-pointer"
+                        className="w-full h-11 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] font-black cursor-pointer"
                       >
                         تأكيد تسليم المرتجع للمرسل ({activeDriverTrip.returnFee ?? 10} ج.م)
                       </button>
@@ -1617,27 +1666,29 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   )}
                 </div>
               ) : (
-                <div className="space-y-2">
+                <div className="space-y-2.5">
                   {activeDriverTrip.status === 'driver_assigned' && (
                     <button
                       type="button"
                       onClick={() => onUpdateTripStatus(activeDriverTrip.id, 'arrived')}
-                      className="w-full h-12 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-bold cursor-pointer transition-colors"
+                      className="w-full min-h-[50px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-sm font-black cursor-pointer shadow-xs transition-colors"
                     >
-                      وصلت للراكب (إشعار الراكب بالوصول)
+                      وصلت للراكب
                     </button>
                   )}
 
                   {activeDriverTrip.status === 'arrived' && (
-                    <div className="p-3.5 rounded-xl bg-slate-900 text-white space-y-3">
+                    <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-slate-200 text-[#0F172A] space-y-3 shadow-xs">
                       <div className="flex items-center justify-between gap-2 text-xs">
-                        <span className="font-bold flex items-center gap-1.5 text-[#A6E22E]">
-                          <KeyRound className="w-4 h-4" />
+                        <span className="font-bold flex items-center gap-1.5 text-[#0F172A]">
+                          <span className="w-6 h-6 rounded-lg bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+                            <KeyRound className="w-3.5 h-3.5" />
+                          </span>
                           <span>كود أمان المشوار من الراكب (4 أرقام)</span>
                         </span>
                         {activeDriverTrip.tripPin && (
-                          <span className="text-[10px] text-slate-400 font-mono-num">
-                            (كود التجربة: {activeDriverTrip.tripPin})
+                          <span className="text-[10px] text-slate-500 font-mono-num">
+                            ({activeDriverTrip.tripPin})
                           </span>
                         )}
                       </div>
@@ -1654,7 +1705,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                             setTripPinError(null);
                           }}
                           placeholder="0000"
-                          className="w-28 h-11 text-center text-lg font-mono-num font-black tracking-widest rounded-xl bg-slate-800 border border-slate-700 text-[#A6E22E] focus:outline-none focus:border-[#A6E22E] disabled:opacity-50"
+                          className="w-28 h-12 text-center text-lg font-mono-num font-black tracking-widest rounded-2xl bg-white border border-slate-300 text-[#0F172A] focus:outline-none focus:border-[#0F172A] disabled:opacity-50"
                         />
                         <button
                           type="button"
@@ -1673,13 +1724,13 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                             setTripPinError(null);
                             onUpdateTripStatus(activeDriverTrip.id, 'in_progress');
                           }}
-                          className="flex-1 h-11 rounded-xl bg-amber-400 hover:bg-amber-300 text-slate-950 text-xs font-black cursor-pointer transition-colors"
+                          className="flex-1 min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-sm font-black cursor-pointer transition-colors"
                         >
-                          بدء المشوار الآن
+                          بدء المشوار
                         </button>
                       </div>
 
-                      <label className="flex items-center gap-2 text-[11px] text-slate-300 cursor-pointer select-none">
+                      <label className="flex items-center gap-2 text-[11px] text-slate-600 font-semibold cursor-pointer select-none">
                         <input
                           type="checkbox"
                           checked={bypassTripPinForTest}
@@ -1687,13 +1738,13 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                             setBypassTripPinForTest(e.target.checked);
                             setTripPinError(null);
                           }}
-                          className="rounded border-slate-600 accent-[#A6E22E]"
+                          className="rounded border-slate-300 accent-[#65A30D]"
                         />
-                        <span>تخطي الكود (للتجربة السريعة)</span>
+                        <span>بدء سريع بدون إدخال الكود</span>
                       </label>
 
                       {tripPinError && (
-                        <p className="text-xs font-bold text-rose-400">{tripPinError}</p>
+                        <p className="text-xs font-bold text-rose-600">{tripPinError}</p>
                       )}
                     </div>
                   )}
@@ -1706,15 +1757,15 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                         setCompletingTripId(activeDriverTrip.id);
                         onUpdateTripStatus(activeDriverTrip.id, 'completed');
                       }}
-                      className={`w-full h-12 rounded-xl text-white text-sm font-extrabold transition-colors shadow-lg shadow-emerald-600/20 ${
+                      className={`w-full min-h-[52px] rounded-2xl text-sm font-black border transition-colors ${
                         completingTripId === activeDriverTrip.id
-                          ? 'bg-emerald-400 cursor-not-allowed'
-                          : 'bg-emerald-600 hover:bg-emerald-500 cursor-pointer'
+                          ? 'bg-[#B5F329]/60 border-[#B5F329] text-[#0F172A] cursor-not-allowed'
+                          : 'bg-[#B5F329] hover:bg-[#A6E22E] border-[#9FE01E] text-[#0F172A] cursor-pointer shadow-sm'
                       }`}
                     >
                       {completingTripId === activeDriverTrip.id
                         ? 'جاري تسوية المشوار...'
-                        : `إنهاء المشوار وتحصيل (${
+                        : `إنهاء المشوار واستلام الكاش (${
                             activeDriverTrip.finalFare ?? activeDriverTrip.offeredFare
                           } ج.م)`}
                     </button>
@@ -1737,7 +1788,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 </button>
               )}
 
-              {/* Rider Phone Privacy Enforcement + Realtime In-App Chat Fallback */}
+              {/* Rider Quick Contact (Call / WhatsApp / In-App Chat) */}
               {(() => {
                 const isRiderPhoneHidden =
                   activeDriverTrip.hidePhoneNumber !== false ||
@@ -1746,14 +1797,18 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   orderMessages.length,
                   activeDriverTrip.chatMessages.length
                 );
+                const riderDigits = (activeDriverTrip.passengerPhone || '').replace(/\D/g, '');
+                const riderWa = riderDigits.startsWith('0')
+                  ? `2${riderDigits}`
+                  : riderDigits;
 
                 return (
                   <div className="pt-2.5 border-t border-slate-100 space-y-2.5">
                     {isRiderPhoneHidden ? (
                       <div className="space-y-2">
-                        <div className="px-3 py-2 rounded-xl bg-slate-100 border border-slate-200 flex items-center gap-2 text-xs font-bold text-slate-700">
+                        <div className="px-3 py-2 rounded-xl bg-[#F8FAFC] border border-slate-200 flex items-center gap-2 text-xs font-bold text-slate-700">
                           <EyeOff className="w-4 h-4 text-slate-500 shrink-0" />
-                          <span>رقم مخفي لحماية الخصوصية</span>
+                          <span>رقم الراكب مخفي لحماية الخصوصية</span>
                         </div>
                         <button
                           type="button"
@@ -1761,12 +1816,12 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                             setShowChat(true);
                             onMarkChatRead?.(activeDriverTrip.id);
                           }}
-                          className="w-full min-h-[46px] rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] text-[#0F172A] text-xs font-black flex items-center justify-center gap-2 cursor-pointer shadow-md shadow-[#A6E22E]/30 transition-colors"
+                          className="w-full min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
                         >
                           <MessageSquare className="w-4 h-4" />
                           <span>مراسلة الراكب (شات)</span>
                           {unreadRiderMessagesCount > 0 ? (
-                            <span className="px-1.5 py-0.2 rounded-full bg-[#0F172A] text-[#A6E22E] text-[10px] font-mono-num animate-pulse">
+                            <span className="px-1.5 py-0.2 rounded-full bg-white text-[#0F172A] border border-[#0F172A]/20 text-[10px] font-mono-num">
                               {unreadRiderMessagesCount}
                             </span>
                           ) : totalMsgs > 0 ? (
@@ -1777,13 +1832,22 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                         </button>
                       </div>
                     ) : (
-                      <div className="grid grid-cols-2 gap-2">
+                      <div className="grid grid-cols-3 gap-2">
                         <a
                           href={`tel:${activeDriverTrip.passengerPhone}`}
-                          className="min-h-[44px] rounded-xl bg-[#0F172A] hover:bg-slate-800 text-white text-xs font-bold flex items-center justify-center gap-1.5 transition-colors"
+                          className="min-h-[46px] rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
                         >
-                          <Phone className="w-4 h-4 text-[#A6E22E]" />
-                          <span>اتصال ({activeDriverTrip.passengerPhone})</span>
+                          <Phone className="w-4 h-4 text-emerald-700" />
+                          <span>اتصال</span>
+                        </a>
+                        <a
+                          href={`https://wa.me/${riderWa}`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[46px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
+                        >
+                          <MessageCircle className="w-4 h-4" />
+                          <span>واتساب</span>
                         </a>
                         <button
                           type="button"
@@ -1791,12 +1855,12 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                             setShowChat(true);
                             onMarkChatRead?.(activeDriverTrip.id);
                           }}
-                          className="min-h-[44px] rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                          className="min-h-[46px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                         >
                           <MessageSquare className="w-4 h-4" />
                           <span>شات</span>
                           {unreadRiderMessagesCount > 0 ? (
-                            <span className="px-1.5 py-0.2 rounded-full bg-[#0F172A] text-[#A6E22E] text-[10px] font-mono-num animate-pulse">
+                            <span className="px-1.5 py-0.2 rounded-full bg-white text-[#0F172A] border border-[#0F172A]/20 text-[10px] font-mono-num">
                               {unreadRiderMessagesCount}
                             </span>
                           ) : totalMsgs > 0 ? (
@@ -1826,12 +1890,12 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     <button
                       type="button"
                       onClick={() => setShowSupportChat(true)}
-                      className="w-full min-h-[42px] px-3 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      className="w-full min-h-[42px] px-3 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0F172A] text-xs font-bold flex items-center justify-center gap-2 cursor-pointer transition-colors"
                     >
-                      <Headphones className="w-4 h-4" />
-                      <span>تواصل مع الإدارة بخصوص الرحلة #{activeDriverTrip.id}</span>
+                      <Headphones className="w-4 h-4 text-[#0F172A]" />
+                      <span>دعم الإدارة بخصوص الرحلة #{activeDriverTrip.id}</span>
                       {unreadSupportCount > 0 && (
-                        <span className="px-1.5 py-0.5 rounded-full bg-[#A6E22E] text-[#0F172A] text-[10px] font-black font-mono-num">
+                        <span className="px-1.5 py-0.5 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num">
                           {unreadSupportCount}
                         </span>
                       )}
@@ -1843,43 +1907,140 @@ export const DriverMode: React.FC<DriverModeProps> = ({
           ) : (
             /* AVAILABLE RIDE REQUESTS FEED */
             <div className="space-y-3">
-              <div className="flex items-center justify-between px-1">
-                <h2 className="text-sm font-extrabold text-slate-900">
-                  طلبات قريبة في نطاقك ({openRequests.length})
-                </h2>
-                {!currentDriver.isOnline && !isBlocked ? (
-                  <span className="text-[11px] font-bold text-amber-700">
-                    أنت غير متاح حالياً
-                  </span>
-                ) : (
-                  <span className="text-[11px] font-bold text-slate-500">
-                    ضمن {matchRadiusKm} كم
-                  </span>
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1">
+                <div className="flex items-center gap-2 min-w-0">
+                  <h2 className="text-sm font-black text-[#0F172A]">
+                    الطلبات المتاحة ({visibleRequests.length})
+                  </h2>
+                  {!currentDriver.isOnline && !isBlocked && (
+                    <span className="text-[11px] font-bold text-amber-700">
+                      · وضع الاستقبال متوقف
+                    </span>
+                  )}
+                </div>
+
+                {onRefreshRequests && (
+                  <button
+                    type="button"
+                    onClick={onRefreshRequests}
+                    disabled={isRefreshingRequests}
+                    className="h-9 px-3 rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0F172A] text-xs font-bold flex items-center gap-1.5 cursor-pointer disabled:opacity-60 transition-colors shrink-0 shadow-xs"
+                  >
+                    <RefreshCw
+                      className={`w-3.5 h-3.5 text-[#0F172A] ${
+                        isRefreshingRequests ? 'animate-spin' : ''
+                      }`}
+                    />
+                    <span>{isRefreshingRequests ? 'جاري التحديث...' : 'تحديث'}</span>
+                  </button>
                 )}
               </div>
+
+              <div className="grid grid-cols-2 gap-1.5 bg-white border border-slate-200 p-1 rounded-2xl shadow-xs">
+                <button
+                  type="button"
+                  onClick={() => setFeedScope('all')}
+                  className={`h-9 rounded-xl text-xs font-black transition-colors cursor-pointer ${
+                    feedScope === 'all'
+                      ? 'bg-[#B5F329] text-[#0F172A] border border-[#9FE01E] shadow-xs'
+                      : 'text-slate-600 hover:bg-[#F8FAFC]'
+                  }`}
+                >
+                  كل طلبات المحافظة ({openRequests.length})
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFeedScope('nearby')}
+                  className={`h-9 rounded-xl text-xs font-black transition-colors cursor-pointer ${
+                    feedScope === 'nearby'
+                      ? 'bg-[#B5F329] text-[#0F172A] border border-[#9FE01E] shadow-xs'
+                      : 'text-slate-600 hover:bg-[#F8FAFC]'
+                  }`}
+                >
+                  في نطاقي · {matchRadiusKm} كم ({nearbyCount})
+                </button>
+              </div>
+
+              {requestsFetchError && (
+                <div className="bg-rose-50 border border-rose-200 rounded-2xl p-3.5 flex items-start justify-between gap-2.5">
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                    <div className="space-y-0.5 min-w-0">
+                      <div className="text-xs font-extrabold text-rose-900">
+                        تعذر جلب الطلبات من قاعدة البيانات
+                      </div>
+                      <p className="text-[11px] font-semibold text-rose-700 break-words">
+                        {requestsFetchError}
+                      </p>
+                    </div>
+                  </div>
+                  {onRefreshRequests && (
+                    <button
+                      type="button"
+                      onClick={onRefreshRequests}
+                      disabled={isRefreshingRequests}
+                      className="px-3 py-1.5 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-[11px] font-bold shrink-0 cursor-pointer"
+                    >
+                      إعادة المحاولة
+                    </button>
+                  )}
+                </div>
+              )}
 
               {!currentDriver.isOnline && !isBlocked ? (
                 <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3">
                   <Power className="w-9 h-9 text-slate-400 mx-auto" />
-                  <div className="text-sm font-extrabold text-slate-900">
-                    وضع الاستقبال متوقف
+                  <div className="text-sm font-black text-[#0B1220]">
+                    أنت غير متاح حالياً
                   </div>
                   <p className="text-xs text-slate-500">
-                    قم بتفعيل زر «متاح» بالأعلى لعرض طلبات الركاب القريبة.
+                    اضغط على زر «غير متاح — اضغط للتفعيل» بالأعلى لبدء استقبال طلبات الركاب.
                   </p>
                 </div>
-              ) : openRequests.length === 0 ? (
+              ) : visibleRequests.length === 0 ? (
                 <div className="bg-white rounded-2xl border border-slate-200 p-6 text-center space-y-3">
                   <Clock className="w-8 h-8 text-slate-400 mx-auto" />
-                  <div className="text-sm font-bold text-slate-800">
-                    لا توجد طلبات قريبة حالياً لفئة {currentVehicleOpt.shortName}
+                  <div className="text-sm font-black text-[#0B1220]">
+                    {feedScope === 'nearby' && openRequests.length > 0
+                      ? `لا توجد طلبات ضمن ${matchRadiusKm} كم من ${captainCoords.zoneLabel}`
+                      : `لا توجد طلبات متاحة حالياً لفئة ${currentVehicleOpt.shortName}`}
                   </div>
                   <p className="text-xs text-slate-500 leading-relaxed">
-                    يتم عرض طلبات «{currentVehicleOpt.shortName}» القريبة من موقعك الحالي ({captainCoords.zoneLabel} · نطاق {matchRadiusKm} كم) تلقائياً فور وصولها من الركاب.
+                    {feedScope === 'nearby' && openRequests.length > 0
+                      ? `يوجد ${openRequests.length} طلب متاح في مراكز أخرى بمحافظة كفر الشيخ لفئة «${currentVehicleOpt.shortName}».`
+                      : otherVehicleOpenCount > 0
+                      ? `يوجد حالياً ${otherVehicleOpenCount} طلب مفتوح لمركبات أخرى (لا تطابق فئة مركبتك «${currentVehicleOpt.shortName}»).`
+                      : `يتم عرض طلبات «${currentVehicleOpt.shortName}» تلقائياً فور إنشائها من الركاب.`}
                   </p>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                    {feedScope === 'nearby' && openRequests.length > 0 && (
+                      <button
+                        type="button"
+                        onClick={() => setFeedScope('all')}
+                        className="h-10 px-4 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black cursor-pointer shadow-xs"
+                      >
+                        عرض كل طلبات المحافظة ({openRequests.length})
+                      </button>
+                    )}
+                    {onRefreshRequests && (
+                      <button
+                        type="button"
+                        onClick={onRefreshRequests}
+                        disabled={isRefreshingRequests}
+                        className="h-10 px-4 rounded-2xl bg-[#F8FAFC] hover:bg-slate-200 border border-slate-200 text-[#0B1220] text-xs font-bold inline-flex items-center gap-1.5 cursor-pointer"
+                      >
+                        <RefreshCw
+                          className={`w-3.5 h-3.5 ${
+                            isRefreshingRequests ? 'animate-spin' : ''
+                          }`}
+                        />
+                        <span>تحديث الطلبات الآن</span>
+                      </button>
+                    )}
+                  </div>
                 </div>
               ) : (
-                openRequests.map((req) => {
+                visibleRequests.map((req) => {
                   const pickupCenter = KFS_CENTERS.find((c) => c.id === req.pickupCenterId) || KFS_CENTERS[0];
                   const dropoffCenter = KFS_CENTERS.find((c) => c.id === req.dropoffCenterId) || KFS_CENTERS[0];
                   const proximity = evaluateCaptainProximity(
@@ -1893,192 +2054,153 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   const reqVehicle = getVehicleOption(req.vehicleType);
                   const isToktokIntercityBlocked =
                     currentDriver.vehicleType === 'toktok' && req.tripScope === 'intercity';
+                  const prefLabels = (req.tripPreferences || []).map(
+                    (pref) => PREFERENCE_BADGE_MAP[pref]?.label || pref
+                  );
 
                   return (
                     <div
                       key={req.id}
-                      className={`bg-white rounded-2xl border p-4 space-y-3 ${
-                        req.isFromPassengerMode
-                          ? 'border-emerald-400 shadow-sm'
-                          : 'border-slate-200'
-                      }`}
+                      className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3.5 shadow-xs"
                     >
-                      {/* Distance from Captain Banner */}
-                      <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-xl bg-[#A6E22E]/20 border border-[#A6E22E]/50 text-[11px] font-extrabold text-[#0B0F19]">
-                        <span className="flex items-center gap-1.5 truncate">
-                          <Navigation className="w-3.5 h-3.5 text-[#5D8A0A] shrink-0" />
-                          <span className="truncate">
-                            يبعد عنك{' '}
-                            <span className="font-mono-num">{proximity.distanceKm} كم</span> ·{' '}
-                            {pickupCenter.name} - {req.pickupDistrict}
-                          </span>
-                        </span>
-                        {proximity.sameCenter && (
-                          <span className="text-[10px] font-black text-[#4D7805] shrink-0">
-                            نفس المركز
-                          </span>
-                        )}
-                      </div>
-
-                      <div className="flex items-start justify-between gap-2">
-                        <div className="space-y-0.5 min-w-0">
+                      {/* Clean Card Header: Passenger + Prominent Proposed Price */}
+                      <div className="flex items-start justify-between gap-3">
+                        <div className="space-y-1 min-w-0">
                           <div className="flex items-center gap-1.5 flex-wrap">
                             {req.serviceType === 'delivery' && (
-                              <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-black">
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-100 text-amber-900 text-[10px] font-black">
                                 <Package className="w-3 h-3" />
-                                <span>طرد / أمانة</span>
+                                <span>طرد</span>
                               </span>
                             )}
-                            <span className="text-sm font-extrabold text-slate-900 flex items-center gap-1">
-                              <User className="w-3.5 h-3.5 text-slate-500" />
-                              {req.passengerName}
+                            <span className="text-sm font-black text-[#0B1220] flex items-center gap-1.5">
+                              <User className="w-3.5 h-3.5 text-slate-500 shrink-0" />
+                              <span className="truncate">{req.passengerName}</span>
                             </span>
-                            <span className="text-xs font-bold text-amber-600 font-mono-num flex items-center gap-0.5">
+                            <span className="text-xs font-bold text-amber-600 font-mono-num flex items-center gap-0.5 shrink-0">
                               <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
                               {req.passengerRating}
                             </span>
-                            {req.isFromPassengerMode && (
-                              <span className="text-[11px] font-bold text-emerald-700">
-                                · طلب حي
-                              </span>
-                            )}
                           </div>
-                          <div className="flex items-center gap-1.5 text-[11px] text-slate-500 flex-wrap">
-                            <span className="inline-flex items-center gap-1 font-bold text-slate-700">
+                          <div className="flex items-center gap-1.5 text-[11px] text-slate-600 flex-wrap font-semibold">
+                            <span className="inline-flex items-center gap-1 text-[#0B1220] font-bold">
                               <VehicleIcon type={req.vehicleType} className="w-3.5 h-3.5" />
                               {reqVehicle.shortName}
                             </span>
                             <span aria-hidden="true">·</span>
                             <span>
-                              {req.tripScope === 'internal' ? 'مشوار داخلي' : 'بين المراكز'}
+                              {req.paymentMethod === 'instapay_vodafone'
+                                ? 'إنستاباي / فودافون كاش'
+                                : 'كاش'}
                             </span>
-                            <span aria-hidden="true">·</span>
-                            <span className="font-mono-num">المشوار {req.distanceKm} كم</span>
-                            {req.serviceType === 'delivery' && req.codEnabled && req.codAmount ? (
+                            {req.paymentMethod !== 'instapay_vodafone' && req.cashChangePreference && (
                               <>
                                 <span aria-hidden="true">·</span>
-                                <span className="inline-flex items-center gap-0.5 font-extrabold text-amber-800 font-mono-num">
-                                  <Banknote className="w-3 h-3" />
-                                  COD {req.codAmount} ج.م
+                                <span>
+                                  {req.cashChangePreference === 'exact_change'
+                                    ? 'معاه فكة'
+                                    : 'محتاج فكة'}
                                 </span>
                               </>
-                            ) : null}
+                            )}
+                            {prefLabels.length > 0 && (
+                              <>
+                                <span aria-hidden="true">·</span>
+                                <span className="text-[#0B1220]">{prefLabels.join(' · ')}</span>
+                              </>
+                            )}
                           </div>
                         </div>
 
-                        <div className="text-left shrink-0">
-                          <div className="text-xl font-extrabold text-emerald-700 font-mono-num">
-                            {req.offeredFare} <span className="text-xs font-bold">ج.م</span>
+                        <div className="px-3.5 py-2 rounded-2xl bg-[#F8FAFC] border border-slate-200 shadow-xs text-left shrink-0">
+                          <div className="text-[10px] text-slate-500 font-bold flex items-center justify-end gap-1">
+                            <span className="w-2 h-2 rounded-full bg-[#B5F329] inline-block shrink-0" />
+                            <span>السعر المقترح</span>
                           </div>
-                          <div className="text-[10px] text-slate-400 font-mono-num">
-                            العادل: {req.fairPrice} ج.م
+                          <div className="text-xl font-black text-[#0F172A] font-mono-num leading-tight mt-0.5">
+                            {req.offeredFare} <span className="text-[11px] font-bold text-slate-600">ج.م</span>
+                          </div>
+                          <div className="text-[10px] text-slate-500 font-mono-num">
+                            العادل {req.fairPrice} ج.م
                           </div>
                         </div>
                       </div>
 
                       {req.serviceType === 'delivery' && req.parcelSummary && (
-                        <div className="px-2.5 py-1.5 rounded-lg bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-950">
+                        <div className="px-3 py-2 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-950">
                           {req.parcelSummary} · المستلم: {req.recipientName}
+                          {req.codEnabled && req.codAmount ? ` · COD ${req.codAmount} ج.م` : ''}
                         </div>
                       )}
 
-                      <div className="bg-slate-50 rounded-xl p-2.5 space-y-1.5 text-xs border border-slate-100">
-                        <div className="flex items-start gap-2">
-                          <span className="w-2 h-2 rounded-full bg-emerald-500 mt-1.5 shrink-0" />
+                      {/* 4 Core Details Block: Pickup, Dropoff, Distance */}
+                      <div className="bg-[#F8FAFC] rounded-2xl p-3.5 space-y-2.5 border border-slate-200/80 text-xs">
+                        <div className="flex items-start gap-2.5">
+                          <span className="w-2.5 h-2.5 rounded-full bg-[#B5F329] ring-2 ring-slate-300 mt-1 shrink-0" />
                           <div className="min-w-0">
-                            <span className="font-bold text-slate-900">
+                            <div className="text-[10px] font-bold text-slate-500">نقطة الانطلاق</div>
+                            <div className="font-black text-[#0F172A]">
                               {pickupCenter.name} · {req.pickupDistrict}
-                            </span>
+                            </div>
                             {req.pickupLandmark && (
-                              <span className="text-slate-500"> — {req.pickupLandmark}</span>
+                              <div className="text-[11px] text-slate-500">{req.pickupLandmark}</div>
                             )}
                           </div>
                         </div>
-                        <div className="flex items-start gap-2">
-                          <MapPin className="w-3.5 h-3.5 text-amber-500 mt-0.5 shrink-0" />
+                        <div className="flex items-start gap-2.5">
+                          <MapPin className="w-4 h-4 text-[#0F172A] mt-0.5 shrink-0" />
                           <div className="min-w-0">
-                            <span className="font-bold text-slate-900">
+                            <div className="text-[10px] font-bold text-slate-500">الوجهة</div>
+                            <div className="font-black text-[#0F172A]">
                               {dropoffCenter.name} · {req.dropoffDistrict}
-                            </span>
+                            </div>
                             {req.dropoffLandmark && (
-                              <span className="text-slate-500"> — {req.dropoffLandmark}</span>
+                              <div className="text-[11px] text-slate-500">{req.dropoffLandmark}</div>
                             )}
                           </div>
+                        </div>
+                        <div className="pt-2 border-t border-slate-200/80 flex items-center justify-between gap-2 text-[11px] font-bold text-slate-600">
+                          <span className="font-mono-num">
+                            المسافة: <strong className="text-[#0F172A]">{req.distanceKm} كم</strong>
+                          </span>
+                          <span className="font-mono-num text-[#0F172A]">
+                            يبعد عنك {proximity.distanceKm} كم ·{' '}
+                            {proximity.sameCenter
+                              ? 'نفس المركز'
+                              : proximity.eligible
+                              ? 'في نطاقك'
+                              : pickupCenter.name}
+                          </span>
                         </div>
                       </div>
 
                       {req.notes && (
-                        <div className="text-[11px] text-slate-600">ملاحظة: {req.notes}</div>
+                        <div className="text-[11px] text-slate-600 px-1">ملاحظة: {req.notes}</div>
                       )}
 
-                      {/* Payment & Trip Preferences Badges on Incoming Offer Card */}
-                      <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-                        <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md font-extrabold border ${
-                            req.paymentMethod === 'instapay_vodafone'
-                              ? 'bg-indigo-50 text-indigo-800 border-indigo-200'
-                              : 'bg-emerald-50 text-emerald-800 border-emerald-200'
-                          }`}
-                        >
-                          <Banknote className="w-3 h-3" />
-                          <span>
-                            {req.paymentMethod === 'instapay_vodafone'
-                              ? 'إنستاباي / فودافون كاش'
-                              : 'كاش'}
-                          </span>
-                        </span>
-                        {req.paymentMethod !== 'instapay_vodafone' && req.cashChangePreference && (
-                          <span className="inline-flex items-center px-2 py-0.5 rounded-md bg-slate-100 text-slate-700 border border-slate-200 font-bold">
-                            {req.cashChangePreference === 'exact_change'
-                              ? 'معاه فكة'
-                              : 'محتاج فكة (100/200)'}
-                          </span>
-                        )}
-                        {(req.tripPreferences || []).map((pref) => (
-                          <span
-                            key={pref}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#A6E22E]/25 text-slate-900 border border-[#A6E22E]/60 font-extrabold"
-                          >
-                            {pref === 'ac' && <Snowflake className="w-2.5 h-2.5 text-sky-700" />}
-                            {pref === 'luggage' && (
-                              <Briefcase className="w-2.5 h-2.5 text-amber-700" />
-                            )}
-                            {pref === 'large_parcel' && (
-                              <Package className="w-2.5 h-2.5 text-amber-700" />
-                            )}
-                            {pref === 'round_trip' && (
-                              <Repeat className="w-2.5 h-2.5 text-emerald-700" />
-                            )}
-                            <span>{PREFERENCE_BADGE_MAP[pref]?.label || pref}</span>
-                          </span>
-                        ))}
-                      </div>
-
                       {isToktokIntercityBlocked ? (
-                        <div className="p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-[11px] font-bold text-amber-900">
+                        <div className="p-3 rounded-2xl bg-amber-50 border border-amber-200 text-xs font-bold text-amber-900">
                           مشوار سفر بين المراكز — غير متاح لفئة التوكتوك
                         </div>
                       ) : alreadyOffered ? (
-                        <div className="p-3 rounded-xl bg-emerald-50 border border-emerald-200 flex items-center justify-between gap-2">
-                          <span className="text-xs font-bold text-emerald-800 flex items-center gap-1.5">
-                            <CheckCircle2 className="w-4 h-4" />
-                            تم إرسال عرضك للراكب — بانتظار قراره
-                          </span>
+                        <div className="p-3 rounded-2xl bg-[#B5F329]/20 border border-[#B5F329] flex items-center gap-2 text-xs font-black text-[#0F172A]">
+                          <CheckCircle2 className="w-4 h-4 shrink-0" />
+                          <span>تم إرسال عرضك للراكب — بانتظار قراره</span>
                         </div>
                       ) : (
                         <div className="space-y-2">
-                          <div className="grid grid-cols-2 gap-2">
+                          <div className="grid grid-cols-5 gap-2">
                             <button
                               type="button"
                               disabled={isBlocked}
                               onClick={() => onAcceptAtPassengerPrice(req, currentDriver)}
-                              className={`h-11 rounded-xl text-xs font-black transition-colors ${
+                              className={`col-span-3 min-h-[48px] rounded-2xl border text-xs sm:text-sm font-black transition-colors ${
                                 isBlocked
-                                  ? 'bg-slate-200 text-slate-400 cursor-not-allowed'
-                                  : 'bg-lime-400 hover:bg-lime-300 text-slate-950 cursor-pointer'
+                                  ? 'bg-slate-200 border-slate-200 text-slate-400 cursor-not-allowed'
+                                  : 'bg-[#B5F329] hover:bg-[#A6E22E] border-[#9FE01E] text-[#0F172A] cursor-pointer shadow-xs'
                               }`}
                             >
-                              قبول بسعر الراكب ({req.offeredFare} ج.م)
+                              قبول المشوار ({req.offeredFare} ج.م)
                             </button>
                             <button
                               type="button"
@@ -2086,24 +2208,24 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                               onClick={() =>
                                 setExpandedCounterReq(isCounterOpen ? null : req.id)
                               }
-                              className={`h-11 rounded-xl border text-xs font-bold transition-colors ${
+                              className={`col-span-2 min-h-[48px] rounded-2xl border text-xs font-extrabold transition-colors ${
                                 isBlocked
                                   ? 'bg-slate-100 border-slate-200 text-slate-400 cursor-not-allowed'
                                   : isCounterOpen
-                                  ? 'bg-slate-900 text-white border-slate-900 cursor-pointer'
-                                  : 'bg-white border-slate-300 text-slate-800 hover:bg-slate-50 cursor-pointer'
+                                  ? 'bg-[#B5F329]/25 text-[#0F172A] border-[#B5F329] cursor-pointer'
+                                  : 'bg-[#F8FAFC] border-slate-200 text-[#0F172A] hover:bg-slate-100 cursor-pointer'
                               }`}
                             >
-                              تقديم عرض سعر آخر
+                              عرض سعر آخر
                             </button>
                           </div>
 
                           {isCounterOpen && !isBlocked && (
-                            <div className="p-3 rounded-xl bg-slate-100 border border-slate-200 space-y-2.5">
+                            <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-2.5">
                               <div className="flex items-center justify-between gap-2">
                                 <label
                                   htmlFor={`counter-input-${req.id}`}
-                                  className="text-xs font-bold text-slate-700"
+                                  className="text-xs font-bold text-[#0F172A]"
                                 >
                                   سعرك المقترح (ج.م):
                                 </label>
@@ -2120,7 +2242,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                                     setCounterOfferByReq((prev) => ({ ...prev, [req.id]: safeVal }));
                                     if (safeVal >= 10) setCounterError(null);
                                   }}
-                                  className="w-24 h-9 px-2 text-center rounded-lg bg-white border border-slate-300 text-sm font-extrabold font-mono-num text-slate-900 focus:outline-none focus:border-slate-900"
+                                  className="w-24 h-10 px-2 text-center rounded-xl bg-white border border-slate-300 text-sm font-black font-mono-num text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
                                 />
                               </div>
                               <div className="grid grid-cols-3 gap-1.5">
@@ -2129,7 +2251,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                                     key={inc}
                                     type="button"
                                     onClick={() => adjustCounterValue(req, inc)}
-                                    className="h-9 rounded-lg bg-white border border-slate-300 hover:bg-amber-50 hover:border-amber-400 text-xs font-extrabold font-mono-num text-slate-900 cursor-pointer"
+                                    className="h-9 rounded-xl bg-white border border-slate-200 hover:border-[#0F172A] text-xs font-extrabold font-mono-num text-[#0F172A] cursor-pointer"
                                   >
                                     +{inc} ج.م
                                   </button>
@@ -2149,7 +2271,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                                   onSendCounterOffer(req, currentDriver, Math.round(counterVal));
                                   setExpandedCounterReq(null);
                                 }}
-                                className="w-full h-10 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer"
+                                className="w-full h-11 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black cursor-pointer shadow-xs"
                               >
                                 إرسال العرض ({counterVal} ج.م)
                               </button>
@@ -2202,7 +2324,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 label: captainCoords.zoneLabel,
               }}
               captainRadiusKm={matchRadiusKm}
-              nearbyOrders={openRequests}
+              nearbyOrders={visibleRequests}
               liveGpsCoords={liveCaptainGpsCoords}
               onPinMoveSelect={handleCaptainMapPinSelect}
               onQuickGps={handleCaptainGps}
@@ -2211,38 +2333,40 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               focusTarget={captainFocusTarget}
             />
 
-            <div className="bg-slate-900 text-white rounded-2xl p-5 border border-slate-800 space-y-3">
-              <div className="flex items-center justify-between">
-                <div className="flex items-center gap-2">
-                  <Navigation className="w-5 h-5 text-amber-400" />
-                  <h2 className="text-base font-extrabold">ملف الكابتن والمركبة</h2>
+            <div className="bg-white text-[#0F172A] rounded-2xl p-5 border border-slate-200 shadow-sm space-y-3">
+              <div className="flex items-center justify-between gap-2">
+                <div className="flex items-center gap-2.5">
+                  <span className="w-8 h-8 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+                    <Navigation className="w-4 h-4" />
+                  </span>
+                  <h2 className="text-base font-black text-[#0F172A]">ملف الكابتن والمركبة</h2>
                 </div>
-                <span className="text-xs font-mono-num text-amber-400 font-bold">
-                  ★ {currentDriver.rating} ({currentDriver.ratingCount} تقييم)
+                <span className="px-2.5 py-1 rounded-xl bg-[#F8FAFC] border border-slate-200 text-xs font-mono-num text-[#0F172A] font-bold">
+                  <span className="text-amber-500">★</span> {currentDriver.rating} ({currentDriver.ratingCount} تقييم)
                 </span>
               </div>
               <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 pt-1">
-                <div className="p-3 rounded-xl bg-slate-800/80 border border-slate-700/60">
-                  <div className="text-[11px] text-slate-400">الفئة والموديل</div>
-                  <div className="text-xs font-bold mt-0.5 truncate">
+                <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200">
+                  <div className="text-[11px] text-slate-500 font-semibold">الفئة والموديل</div>
+                  <div className="text-xs font-black text-[#0F172A] mt-0.5 truncate">
                     {currentVehicleOpt.shortName} · {currentDriver.carModel}
                   </div>
                 </div>
-                <div className="p-3 rounded-xl bg-slate-800/80 border border-slate-700/60">
-                  <div className="text-[11px] text-slate-400">نسبة الالتزام</div>
-                  <div className="text-sm font-extrabold font-mono-num text-[#A6E22E] mt-0.5">
+                <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200">
+                  <div className="text-[11px] text-slate-500 font-semibold">نسبة الالتزام</div>
+                  <div className="text-sm font-black font-mono-num text-emerald-700 mt-0.5">
                     {currentDriver.reliabilityScore ?? 100}% ({currentDriver.penaltyPoints ?? 0} جزاء)
                   </div>
                 </div>
-                <div className="p-3 rounded-xl bg-slate-800/80 border border-slate-700/60">
-                  <div className="text-[11px] text-slate-400">عهدة التحصيل (COD)</div>
-                  <div className="text-xs font-extrabold font-mono-num text-amber-300 mt-0.5">
+                <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200">
+                  <div className="text-[11px] text-slate-500 font-semibold">عهدة التحصيل (COD)</div>
+                  <div className="text-xs font-extrabold font-mono-num text-amber-700 mt-0.5">
                     {currentDriver.codCashHeld ?? 0} / {currentDriver.codCashLimit ?? 2000} ج.م
                   </div>
                 </div>
-                <div className="p-3 rounded-xl bg-slate-800/80 border border-slate-700/60">
-                  <div className="text-[11px] text-slate-400">الطلبات المكتملة</div>
-                  <div className="text-sm font-extrabold font-mono-num mt-0.5">
+                <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200">
+                  <div className="text-[11px] text-slate-500 font-semibold">الطلبات المكتملة</div>
+                  <div className="text-sm font-black font-mono-num text-[#0F172A] mt-0.5">
                     {currentDriver.completedTrips}
                   </div>
                 </div>
@@ -2298,39 +2422,41 @@ export const DriverMode: React.FC<DriverModeProps> = ({
         </div>
       </aside>
 
-      {/* Driver Wallet Top-Up Modal (Dynamic Admin-Configured Vodafone Cash / InstaPay + WhatsApp Proof) */}
+      {/* Driver Wallet Top-Up Modal */}
       {showTopUpModal && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
-                <Wallet className="w-5 h-5 text-emerald-600" />
-                <h3 className="text-base font-extrabold text-slate-900">
-                  شحن محفظة الكابتن
+                <div className="w-9 h-9 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center">
+                  <Wallet className="w-4 h-4" />
+                </div>
+                <h3 className="text-base font-black text-[#0F172A]">
+                  شحن رصيد المحفظة
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setShowTopUpModal(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                className="p-1.5 rounded-xl hover:bg-slate-100 text-slate-500 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Official Collection Number Card */}
-            <div className="bg-slate-900 text-white rounded-2xl p-4 space-y-2.5">
-              <div className="text-xs text-slate-300 font-semibold">
+            {/* Official Transfer Number Card */}
+            <div className="bg-[#F8FAFC] text-[#0F172A] rounded-2xl p-4 space-y-2.5 border border-slate-200 shadow-xs">
+              <div className="text-xs text-slate-600 font-semibold">
                 حوّل مبلغ الشحن عبر فودافون كاش أو إنستاباي على {sameCollectionNumber ? 'الرقم الرسمي' : 'الأرقام الرسمية'}:
               </div>
-              <div className="flex items-center justify-between gap-2 bg-slate-800 rounded-xl px-3.5 py-2.5 border border-slate-700">
+              <div className="flex items-center justify-between gap-2 bg-white rounded-2xl px-3.5 py-2.5 border border-slate-200">
                 <div className="min-w-0">
-                  <div className="text-[11px] text-slate-400">
+                  <div className="text-[11px] text-slate-500 font-semibold">
                     {sameCollectionNumber ? 'فودافون كاش / إنستاباي' : 'فودافون كاش'}
                   </div>
                   <div
                     dir="ltr"
-                    className="text-lg font-extrabold font-mono-num tracking-wide text-emerald-400 truncate"
+                    className="text-lg font-black font-mono-num tracking-wide text-[#0F172A] truncate"
                   >
                     {vodafoneNumber}
                   </div>
@@ -2338,10 +2464,10 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 <button
                   type="button"
                   onClick={() => void handleCopyCollectionNumber(vodafoneNumber, 'vodafone')}
-                  className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold cursor-pointer transition-colors shrink-0 ${
+                  className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black border cursor-pointer transition-colors shrink-0 ${
                     copiedPhone === 'vodafone'
-                      ? 'bg-emerald-500 text-slate-950'
-                      : 'bg-slate-700 hover:bg-slate-600 text-white'
+                      ? 'bg-[#B5F329] text-[#0F172A] border-[#9FE01E]'
+                      : 'bg-[#F8FAFC] hover:bg-slate-100 text-[#0F172A] border-slate-200'
                   }`}
                 >
                   {copiedPhone === 'vodafone' ? (
@@ -2359,12 +2485,12 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               </div>
 
               {!sameCollectionNumber && (
-                <div className="flex items-center justify-between gap-2 bg-slate-800 rounded-xl px-3.5 py-2.5 border border-slate-700">
+                <div className="flex items-center justify-between gap-2 bg-white rounded-2xl px-3.5 py-2.5 border border-slate-200">
                   <div className="min-w-0">
-                    <div className="text-[11px] text-slate-400">إنستاباي (InstaPay)</div>
+                    <div className="text-[11px] text-slate-500 font-semibold">إنستاباي (InstaPay)</div>
                     <div
                       dir="ltr"
-                      className="text-lg font-extrabold font-mono-num tracking-wide text-[#B5F329] truncate"
+                      className="text-lg font-black font-mono-num tracking-wide text-[#0F172A] truncate"
                     >
                       {instapayNumber}
                     </div>
@@ -2372,10 +2498,10 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   <button
                     type="button"
                     onClick={() => void handleCopyCollectionNumber(instapayNumber, 'instapay')}
-                    className={`flex items-center gap-1.5 px-3 py-2 rounded-lg text-xs font-bold cursor-pointer transition-colors shrink-0 ${
+                    className={`flex items-center gap-1.5 px-3 py-2 rounded-xl text-xs font-black border cursor-pointer transition-colors shrink-0 ${
                       copiedPhone === 'instapay'
-                        ? 'bg-[#B5F329] text-slate-950'
-                        : 'bg-slate-700 hover:bg-slate-600 text-white'
+                        ? 'bg-[#B5F329] text-[#0F172A] border-[#9FE01E]'
+                        : 'bg-[#F8FAFC] hover:bg-slate-100 text-[#0F172A] border-slate-200'
                     }`}
                   >
                     {copiedPhone === 'instapay' ? (
@@ -2396,7 +2522,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
 
             {/* Top-Up Amount Selection */}
             <div className="space-y-2">
-              <label className="block text-xs font-bold text-slate-700">
+              <label className="block text-xs font-bold text-[#0F172A]">
                 اختر مبلغ الشحن (ج.م)
               </label>
               <div className="grid grid-cols-4 gap-2">
@@ -2405,10 +2531,10 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     key={amt}
                     type="button"
                     onClick={() => setTopUpAmount(amt)}
-                    className={`h-10 rounded-xl border text-xs font-extrabold font-mono-num cursor-pointer transition-colors ${
+                    className={`h-10 rounded-xl border text-xs font-black font-mono-num cursor-pointer transition-colors ${
                       topUpAmount === amt
-                        ? 'bg-slate-900 text-white border-slate-900'
-                        : 'bg-slate-50 border-slate-200 text-slate-800 hover:bg-slate-100'
+                        ? 'bg-[#B5F329] text-[#0F172A] border-[#9FE01E] shadow-xs'
+                        : 'bg-[#F8FAFC] border-slate-200 text-[#0F172A] hover:bg-slate-100'
                     }`}
                   >
                     {amt} ج.م
@@ -2425,7 +2551,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   setTopUpAmount(Number.isFinite(raw) ? Math.max(0, raw) : 0);
                 }}
                 placeholder="أو أدخل مبلغاً مخصصاً..."
-                className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 font-mono-num font-extrabold text-slate-900 focus:outline-none focus:border-emerald-500"
+                className="w-full h-11 px-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] font-mono-num font-black text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
               />
               {topUpAmount < 10 && (
                 <p className="text-[11px] font-bold text-rose-600">
@@ -2434,11 +2560,11 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               )}
             </div>
 
-            {/* Optional Transfer Reference / Note */}
+            {/* Optional Transfer Reference */}
             <div className="space-y-1.5">
               <label
                 htmlFor="topup-ref-input"
-                className="block text-xs font-bold text-slate-700"
+                className="block text-xs font-bold text-[#0F172A]"
               >
                 رقم العملية أو ملاحظة (اختياري)
               </label>
@@ -2447,8 +2573,8 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 type="text"
                 value={topUpReference}
                 onChange={(e) => setTopUpReference(e.target.value)}
-                placeholder="مثال: آخر 4 أرقام من رقم التحويل أو المرجع..."
-                className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-emerald-500"
+                placeholder="مثال: آخر 4 أرقام من رقم التحويل..."
+                className="w-full h-10 px-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs text-[#0F172A] focus:outline-none focus:border-[#0F172A]"
               />
             </div>
 
@@ -2459,7 +2585,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   href={whatsappUrl}
                   target="_blank"
                   rel="noopener noreferrer"
-                  className="w-full h-12 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-extrabold flex items-center justify-center gap-2 shadow-lg shadow-emerald-600/20 transition-colors"
+                  className="w-full min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-sm font-black flex items-center justify-center gap-2 transition-colors shadow-xs"
                 >
                   <MessageCircle className="w-5 h-5" />
                   <span>إرسال إيصال التحويل عبر واتساب</span>
@@ -2468,15 +2594,14 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 <button
                   type="button"
                   disabled
-                  className="w-full h-12 rounded-xl bg-slate-200 text-slate-400 text-sm font-extrabold flex items-center justify-center gap-2 cursor-not-allowed"
+                  className="w-full min-h-[48px] rounded-2xl bg-slate-200 text-slate-400 text-sm font-black flex items-center justify-center gap-2 cursor-not-allowed"
                 >
                   <MessageCircle className="w-5 h-5" />
                   <span>أدخل مبلغاً صحيحاً (10 ج.م فأكثر)</span>
                 </button>
               )}
               <p className="text-[11px] text-slate-500 text-center leading-relaxed">
-                سيتم فتح محادثة واتساب مع الإدارة برقم {vodafoneNumber} مع بياناتك جاهزة — فقط
-                أرفق صورة التحويل لتقوم الإدارة بتأكيد الشحن فوراً.
+                أرسل صورة الإيصال على رقم {vodafoneNumber} ليتم تفعيل الرصيد فوراً.
               </p>
             </div>
           </div>
@@ -2485,7 +2610,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
 
       {/* Captain Cancel Trip & Penalty Warning Modal */}
       {showCancelModal && activeDriverTrip && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
+        <div className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
@@ -2634,7 +2759,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
       {/* Captain RTL Slide-Over Sidebar Drawer */}
       {showDriverMenu && (
         <div
-          className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex"
+          className="fixed inset-0 z-50 bg-slate-900/40 backdrop-blur-xs flex"
           onClick={() => setShowDriverMenu(false)}
         >
           <div
@@ -2642,14 +2767,16 @@ export const DriverMode: React.FC<DriverModeProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <div>
-              <div className="bg-[#0B0F19] text-white p-5 space-y-3 border-b border-slate-800">
+              <div className="bg-white text-[#0F172A] p-5 space-y-3 border-b border-slate-200">
                 <div className="flex items-center justify-between">
-                  <span className="text-sm font-black text-[#B5F329]">حساب الكابتن — Twsilh</span>
+                  <span className="px-2.5 py-1 rounded-xl bg-[#B5F329] text-[#0F172A] text-xs font-black">
+                    حساب الكابتن — Twsilh
+                  </span>
                   <button
                     type="button"
                     onClick={() => setShowDriverMenu(false)}
                     aria-label="إغلاق القائمة"
-                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                    className="p-1.5 rounded-xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0F172A] cursor-pointer"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -2659,16 +2786,17 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     avatarUrl={currentDriver.avatarUrl}
                     name={currentDriver.name}
                     size="md"
+                    tone="light"
                     verified={currentDriver.docStatus === 'verified'}
                   />
                   <div className="min-w-0">
-                    <div className="text-sm font-black text-white truncate">
+                    <div className="text-sm font-black text-[#0F172A] truncate">
                       كابتن {currentDriver.name}
                     </div>
-                    <div dir="ltr" className="text-[11px] font-mono-num text-slate-400 text-right">
+                    <div dir="ltr" className="text-[11px] font-mono-num text-slate-500 text-right">
                       {currentDriver.phone}
                     </div>
-                    <div className="text-[11px] text-[#B5F329] font-bold">
+                    <div className="text-[11px] text-emerald-700 font-bold">
                       {currentVehicleOpt.shortName} · {currentDriver.plateNumber}
                     </div>
                   </div>
@@ -2676,9 +2804,9 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               </div>
 
               <div className="p-4 space-y-2">
-                <div className="px-3 py-2.5 rounded-xl bg-slate-50 border border-slate-200 flex items-center justify-between text-xs">
+                <div className="px-3.5 py-3 rounded-2xl bg-[#F8FAFC] border border-slate-200 flex items-center justify-between text-xs">
                   <span className="font-bold text-slate-600">رصيد المحفظة</span>
-                  <span className="font-black font-mono-num text-slate-950">
+                  <span className="font-black font-mono-num text-[#0F172A]">
                     {currentDriver.walletBalance} ج.م
                   </span>
                 </div>
@@ -2689,10 +2817,10 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     setShowDriverMenu(false);
                     setShowTopUpModal(true);
                   }}
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A] cursor-pointer"
+                  className="w-full px-3.5 py-3 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A] cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
-                    <Wallet className="w-4 h-4 text-emerald-700" />
+                    <Wallet className="w-4 h-4 text-[#0F172A]" />
                     <span>شحن المحفظة (فودافون / إنستاباي)</span>
                   </span>
                 </button>
@@ -2704,10 +2832,10 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                       setShowDriverMenu(false);
                       setShowSupportChat(true);
                     }}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A] cursor-pointer"
+                    className="w-full px-3.5 py-3 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A] cursor-pointer"
                   >
                     <span className="flex items-center gap-2">
-                      <Headphones className="w-4 h-4 text-slate-700" />
+                      <Headphones className="w-4 h-4 text-[#0F172A]" />
                       <span>دعم الإدارة</span>
                     </span>
                     {unreadSupportCount > 0 && (
@@ -2728,7 +2856,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     setShowDriverMenu(false);
                     onSignOut();
                   }}
-                  className="w-full h-11 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                  className="w-full h-11 rounded-2xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
                 >
                   <LogOut className="w-4 h-4" />
                   <span>تسجيل الخروج</span>

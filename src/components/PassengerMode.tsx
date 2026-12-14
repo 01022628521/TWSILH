@@ -521,7 +521,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const effectiveFare =
     customFare !== null
       ? customFare
-      : recommendedFare ?? (vehicleType === 'motorcycle' ? 10 : vehicleType === 'toktok' ? 15 : 25);
+      : recommendedFare ?? (vehicleType === 'motorcycle' ? 15 : vehicleType === 'toktok' ? 20 : 30);
 
   const bothLocationsSelected = Boolean(
     effectivePickupPlace && effectiveDropoffPlace && routeEstimate

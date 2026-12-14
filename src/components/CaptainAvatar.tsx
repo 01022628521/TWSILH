@@ -7,6 +7,7 @@ interface CaptainAvatarProps {
   name: string;
   size?: 'xs' | 'sm' | 'md' | 'lg' | 'xl';
   verified?: boolean;
+  tone?: 'dark' | 'light';
   onClick?: () => void;
   className?: string;
 }
@@ -32,6 +33,7 @@ export const CaptainAvatar: React.FC<CaptainAvatarProps> = ({
   name,
   size = 'md',
   verified = false,
+  tone = 'dark',
   onClick,
   className = '',
 }) => {
@@ -44,12 +46,17 @@ export const CaptainAvatar: React.FC<CaptainAvatarProps> = ({
 
   const initial = (name || 'ك').trim().charAt(0) || 'ك';
   const showImage = Boolean(safeUrl && !imgError);
+  const isLight = tone === 'light';
 
   const inner = (
     <div
       className={`relative inline-flex items-center justify-center rounded-full shrink-0 select-none ${SIZE_CLASSES[size]} ${
         showImage
-          ? 'bg-slate-900 ring-2 ring-[#A6E22E]'
+          ? isLight
+            ? 'bg-white ring-2 ring-[#B5F329]'
+            : 'bg-slate-900 ring-2 ring-[#A6E22E]'
+          : isLight
+          ? 'bg-[#B5F329] text-[#0F172A] font-black ring-2 ring-[#9FE01E]'
           : 'bg-[#0F172A] text-[#A6E22E] font-black ring-2 ring-[#A6E22E]/50'
       } ${className}`}
     >
@@ -68,14 +75,24 @@ export const CaptainAvatar: React.FC<CaptainAvatarProps> = ({
       {verified && (
         <span
           title="كابتن موثق"
-          className={`absolute rounded-full bg-[#0F172A] text-[#A6E22E] flex items-center justify-center ring-2 ring-white shadow-xs ${BADGE_CLASSES[size]}`}
+          className={`absolute rounded-full flex items-center justify-center ring-2 ring-white shadow-xs ${
+            isLight
+              ? 'bg-[#B5F329] text-[#0F172A]'
+              : 'bg-[#0F172A] text-[#A6E22E]'
+          } ${BADGE_CLASSES[size]}`}
         >
           <BadgeCheck className="w-full h-full p-[1px]" />
         </span>
       )}
 
       {onClick && showImage && (
-        <span className="absolute -top-1 -right-1 w-5 h-5 rounded-full bg-[#0F172A]/90 text-[#A6E22E] flex items-center justify-center ring-1 ring-white shadow-xs">
+        <span
+          className={`absolute -top-1 -right-1 w-5 h-5 rounded-full flex items-center justify-center ring-1 ring-white shadow-xs ${
+            isLight
+              ? 'bg-[#B5F329] text-[#0F172A]'
+              : 'bg-[#0F172A]/90 text-[#A6E22E]'
+          }`}
+        >
           <ZoomIn className="w-3 h-3" />
         </span>
       )}

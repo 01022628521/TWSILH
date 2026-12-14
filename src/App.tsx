@@ -63,6 +63,7 @@ import {
   authenticateStaffByPhoneFromSupabase,
   fetchAllSupabaseState,
   fetchDriverByPhoneFromSupabase,
+  fetchDriverRidesAndOffersFromSupabase,
   fetchRiderByPhoneFromSupabase,
   fetchUserAccountByPhoneFromSupabase,
   mapRowToDriver,
@@ -379,6 +380,8 @@ export default function App() {
     return null;
   });
   const [supabasePermissionDenied, setSupabasePermissionDenied] = useState(false);
+  const [isRefreshingDriverRides, setIsRefreshingDriverRides] = useState(false);
+  const [driverRidesSyncError, setDriverRidesSyncError] = useState<string | null>(null);
 
   // Real-time Notification Engine State
   const [notifications, setNotifications] = useState<InAppNotificationItem[]>([]);
@@ -662,16 +665,20 @@ export default function App() {
           }
         }
       } else if (activeRole === 'driver') {
+        const currentDrvId =
+          state.authSession.role === 'driver' && state.authSession.driverId
+            ? state.authSession.driverId
+            : state.selectedDriverId;
         const driverActive =
           (activeReq &&
-            activeReq.assignedDriverId === state.selectedDriverId &&
+            activeReq.assignedDriverId === currentDrvId &&
             activeReq.status !== 'bidding' &&
             activeReq.status !== 'completed' &&
             activeReq.status !== 'delivered' &&
             activeReq.status !== 'returned') ||
           state.openRequests.some(
             (r) =>
-              r.assignedDriverId === state.selectedDriverId &&
+              r.assignedDriverId === currentDrvId &&
               r.status !== 'bidding' &&
               r.status !== 'completed' &&
               r.status !== 'delivered' &&
@@ -686,10 +693,14 @@ export default function App() {
 
       const isVisible =
         typeof document === 'undefined' || document.visibilityState === 'visible';
+      const presenceDrvId =
+        state.authSession.role === 'driver' && state.authSession.driverId
+          ? state.authSession.driverId
+          : state.selectedDriverId;
       presenceRef.current = {
         user_id:
           activeRole === 'driver'
-            ? state.selectedDriverId
+            ? presenceDrvId
             : activeRole === 'admin'
             ? state.authSession.staff?.id || 'admin'
             : state.authSession.passenger?.phone || 'passenger',
@@ -1056,8 +1067,12 @@ export default function App() {
         };
       });
 
-      const validDriverId = nextDrivers.some((d) => d.id === prev.selectedDriverId)
-        ? prev.selectedDriverId
+      const preferredDriverId =
+        prev.authSession.role === 'driver' && prev.authSession.driverId
+          ? prev.authSession.driverId
+          : prev.selectedDriverId;
+      const validDriverId = nextDrivers.some((d) => d.id === preferredDriverId)
+        ? preferredDriverId
         : nextDrivers[0]?.id || '';
 
       const mergedAccountsMap = new Map<string, RegisteredAccount>();
@@ -1198,6 +1213,58 @@ export default function App() {
     });
   }, []);
 
+  const refreshDriverRides = useCallback(
+    async (isManual = false) => {
+      if (!isSupabaseConfigured || !supabase) {
+        const msg = SUPABASE_CONFIG_ERROR || 'قاعدة بيانات Supabase غير مهيأة.';
+        setDriverRidesSyncError(msg);
+        if (isManual) showToast(`تعذر جلب الطلبات: ${msg}`);
+        return;
+      }
+      setIsRefreshingDriverRides(true);
+      const res = await fetchDriverRidesAndOffersFromSupabase();
+      setIsRefreshingDriverRides(false);
+
+      if (!res.ok) {
+        const errMsg = res.error || 'تعذر جلب الطلبات المتاحة من Supabase';
+        setDriverRidesSyncError(errMsg);
+        if (isManual) showToast(`فشل تحديث الطلبات: ${errMsg}`);
+        return;
+      }
+
+      setDriverRidesSyncError(null);
+      setRealtimeStatus('connected');
+      setSupabaseFallbackReason(null);
+
+      const cleanOpen = res.openRequests.filter(
+        (r) => !LEGACY_DEMO_REQUEST_IDS.has(r.id)
+      );
+      const cleanTrips = res.completedTrips.filter(
+        (t) => !LEGACY_DEMO_TRIP_IDS.has(t.id)
+      );
+
+      setState((prev) => {
+        const activePassengerId = prev.passengerActiveRequest?.id;
+        const activePassengerMatch = activePassengerId
+          ? cleanOpen.find((r) => r.id === activePassengerId) ||
+            prev.passengerActiveRequest
+          : prev.passengerActiveRequest;
+        const nextOpenRequests = activePassengerId
+          ? cleanOpen.filter((r) => r.id !== activePassengerId)
+          : cleanOpen;
+
+        return {
+          ...prev,
+          openRequests: nextOpenRequests,
+          passengerActiveRequest: activePassengerMatch,
+          completedTrips: cleanTrips.length > 0 ? cleanTrips : prev.completedTrips,
+          passengerOffers: res.offers,
+        };
+      });
+    },
+    [showToast]
+  );
+
   useEffect(() => {
     if (!isSupabaseConfigured || !supabase) {
       setRealtimeStatus('error');
@@ -1287,7 +1354,8 @@ export default function App() {
               drv.vehicleType === ride.vehicleType
             ) {
               const prox = evaluateCaptainProximity(drv, ride, ctx.radiusKm);
-              if (prox.eligible) {
+              const hasExplicitGps = drv.currentLat != null && drv.currentLng != null;
+              if (prox.eligible || !hasExplicitGps) {
                 alertedRealtimeRideIdsRef.current.add(ride.id);
                 const isDeliveryOrder = ride.serviceType === 'delivery';
                 const pickupSum = `${getCenterById(ride.pickupCenterId).name} - ${ride.pickupDistrict}`;
@@ -1679,6 +1747,38 @@ export default function App() {
       void client.removeChannel(channel);
     };
   }, [hydrateFromSupabase, emitNotification, showToast]);
+
+  const isDriverScreenActive =
+    state.authSession.isAuthenticated &&
+    (state.authSession.role === 'driver' ||
+      (state.authSession.role === 'admin' && adminPreviewMode === 'driver'));
+
+  useEffect(() => {
+    if (!isDriverScreenActive) return;
+
+    void refreshDriverRides(false);
+
+    const interval = window.setInterval(() => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void refreshDriverRides(false);
+      }
+    }, 8000);
+
+    const handleVisibilityOrFocus = () => {
+      if (typeof document === 'undefined' || document.visibilityState === 'visible') {
+        void refreshDriverRides(false);
+      }
+    };
+
+    window.addEventListener('focus', handleVisibilityOrFocus);
+    document.addEventListener('visibilitychange', handleVisibilityOrFocus);
+
+    return () => {
+      window.clearInterval(interval);
+      window.removeEventListener('focus', handleVisibilityOrFocus);
+      document.removeEventListener('visibilitychange', handleVisibilityOrFocus);
+    };
+  }, [isDriverScreenActive, refreshDriverRides]);
 
   const handleResetDemo = () => {
     if (!state.authSession.isAuthenticated || state.authSession.role !== 'admin') {
@@ -3128,6 +3228,7 @@ export default function App() {
       },
     }));
     setActiveRole('driver');
+    void refreshDriverRides(false);
     showToast(`أهلاً كابتن ${upgradedDrv.name}`);
     return { ok: true };
   };
@@ -3790,7 +3891,7 @@ export default function App() {
       state.authSession.passenger?.defaultHidePhoneNumber ??
       true;
     const isDelivery = payload.serviceType === 'delivery';
-    const orderId = `${isDelivery ? 'PKG' : 'REQ'}-${Math.floor(100 + Math.random() * 899)}`;
+    const orderId = `${isDelivery ? 'PKG' : 'REQ'}-${Date.now().toString().slice(-5)}${Math.floor(10 + Math.random() * 89)}`;
     const otpCode = isDelivery ? String(Math.floor(1000 + Math.random() * 9000)) : undefined;
     const tripPin = String(Math.floor(1000 + Math.random() * 9000));
     const paymentMethod: OrderPaymentMethod = payload.paymentMethod ?? 'cash';
@@ -3936,15 +4037,16 @@ export default function App() {
       }
     );
 
-    // Strict Proximity Filtering: Notify ONLY online captains in the same center OR within captain's chosen radius
+    // Notify online captains of the matching vehicle type (proximity-preferred, or all if captain GPS isn't stored yet)
     const eligibleDrivers = state.drivers.filter((d) => {
       const drvRadius = d.searchRadiusKm ?? matchRadiusKm;
+      const hasExplicitGps = d.currentLat != null && d.currentLng != null;
       return (
         d.status === 'active' &&
         d.isOnline &&
         !isDriverWalletBlocked(d.walletBalance, state.settings.minWalletLimit) &&
         d.vehicleType === persistedReq.vehicleType &&
-        evaluateCaptainProximity(d, persistedReq, drvRadius).eligible
+        (evaluateCaptainProximity(d, persistedReq, drvRadius).eligible || !hasExplicitGps)
       );
     });
 
@@ -7123,10 +7225,15 @@ export default function App() {
     'failed_delivery',
   ];
 
+  const effectiveSelectedDriverId =
+    state.authSession.role === 'driver' && state.authSession.driverId
+      ? state.authSession.driverId
+      : state.selectedDriverId;
+
   const activeDriverTrip = useMemo(() => {
     if (
       state.passengerActiveRequest &&
-      state.passengerActiveRequest.assignedDriverId === state.selectedDriverId &&
+      state.passengerActiveRequest.assignedDriverId === effectiveSelectedDriverId &&
       ACTIVE_TRIP_STATUSES.includes(state.passengerActiveRequest.status)
     ) {
       return state.passengerActiveRequest;
@@ -7134,15 +7241,18 @@ export default function App() {
     return (
       state.openRequests.find(
         (r) =>
-          r.assignedDriverId === state.selectedDriverId &&
+          r.assignedDriverId === effectiveSelectedDriverId &&
           ACTIVE_TRIP_STATUSES.includes(r.status)
       ) || null
     );
-  }, [state.passengerActiveRequest, state.openRequests, state.selectedDriverId]);
+  }, [state.passengerActiveRequest, state.openRequests, effectiveSelectedDriverId]);
 
   const selectedDriver = useMemo(
-    () => state.drivers.find((d) => d.id === state.selectedDriverId) || state.drivers[0] || null,
-    [state.drivers, state.selectedDriverId]
+    () =>
+      state.drivers.find((d) => d.id === effectiveSelectedDriverId) ||
+      state.drivers[0] ||
+      null,
+    [state.drivers, effectiveSelectedDriverId]
   );
 
   const activeCaptainRadiusKm =
@@ -7155,20 +7265,29 @@ export default function App() {
     activeRole,
   };
 
-  // Strict vehicle-type + proximity matching: only same center OR within captain's chosen radius (5 / 10 / 15 km)
-  const driverFeedRequests = useMemo(() => {
-    if (!selectedDriver) return [];
+  // Match all open bidding rides for the captain's vehicle type across Kafr El-Sheikh, sorting nearby/in-radius rides first
+  const { driverFeedRequests, otherVehicleOpenCount } = useMemo(() => {
+    if (!selectedDriver) {
+      return { driverFeedRequests: [] as RideRequest[], otherVehicleOpenCount: 0 };
+    }
     const radiusKm = activeCaptainRadiusKm;
-    const candidates: Array<{ req: RideRequest; distanceKm: number }> = [];
+    const seenIds = new Set<string>();
+    const candidates: Array<{ req: RideRequest; eligible: boolean; distanceKm: number }> = [];
+    let otherCount = 0;
 
     const tryPush = (req: RideRequest) => {
-      if (req.status !== 'bidding' || req.vehicleType !== selectedDriver.vehicleType) {
+      if (seenIds.has(req.id) || req.status !== 'bidding') return;
+      seenIds.add(req.id);
+      if (req.vehicleType !== selectedDriver.vehicleType) {
+        otherCount += 1;
         return;
       }
       const prox = evaluateCaptainProximity(selectedDriver, req, radiusKm);
-      if (prox.eligible) {
-        candidates.push({ req, distanceKm: prox.distanceKm });
-      }
+      candidates.push({
+        req,
+        eligible: prox.eligible,
+        distanceKm: prox.distanceKm,
+      });
     };
 
     if (state.passengerActiveRequest) {
@@ -7178,8 +7297,14 @@ export default function App() {
       tryPush(req);
     }
 
-    candidates.sort((a, b) => a.distanceKm - b.distanceKm);
-    return candidates.map((c) => c.req);
+    candidates.sort((a, b) => {
+      if (a.eligible !== b.eligible) return a.eligible ? -1 : 1;
+      return a.distanceKm - b.distanceKm;
+    });
+    return {
+      driverFeedRequests: candidates.map((c) => c.req),
+      otherVehicleOpenCount: otherCount,
+    };
   }, [
     state.passengerActiveRequest,
     state.openRequests,
@@ -7194,9 +7319,9 @@ export default function App() {
 
   const submittedOfferRequestIds = useMemo(() => {
     return pendingPassengerOffers
-      .filter((o) => o.driverId === state.selectedDriverId && o.source === 'live_driver')
+      .filter((o) => o.driverId === effectiveSelectedDriverId && o.source === 'live_driver')
       .map((o) => o.requestId);
-  }, [pendingPassengerOffers, state.selectedDriverId]);
+  }, [pendingPassengerOffers, effectiveSelectedDriverId]);
 
   const allLiveRides = useMemo(() => {
     const map = new Map<string, RideRequest>();
@@ -7516,7 +7641,7 @@ export default function App() {
       return (
         <>
           {toastMsg && (
-            <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-950 text-lime-400 text-xs font-bold shadow-xl border border-slate-700 whitespace-nowrap">
+            <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl bg-[#0B1220] text-[#B5F329] text-xs font-bold shadow-xl border border-white/10 whitespace-nowrap">
               {toastMsg}
             </div>
           )}
@@ -7544,7 +7669,7 @@ export default function App() {
     return (
       <>
         {toastMsg && (
-          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-xl bg-slate-950 text-lime-400 text-xs font-bold shadow-xl border border-slate-700 whitespace-nowrap">
+          <div className="fixed bottom-5 left-1/2 -translate-x-1/2 z-50 px-4 py-2.5 rounded-2xl bg-[#0B1220] text-[#B5F329] text-xs font-bold shadow-xl border border-white/10 whitespace-nowrap">
             {toastMsg}
           </div>
         )}
@@ -7591,15 +7716,15 @@ export default function App() {
       dir="rtl"
       className={
         effectiveViewRole === 'passenger'
-          ? 'h-[100dvh] w-full max-w-full bg-slate-100 text-slate-950 flex flex-col overflow-hidden'
-          : 'min-h-screen w-full max-w-full overflow-x-clip bg-slate-100 text-slate-950 flex flex-col'
+          ? 'h-[100dvh] w-full max-w-full bg-[#F8FAFC] text-[#0B1220] flex flex-col overflow-hidden'
+          : 'min-h-screen w-full max-w-full overflow-x-clip bg-[#F8FAFC] text-[#0B1220] flex flex-col'
       }
     >
       {isAdminPreviewActive && (
-        <div className="sticky top-0 z-50 w-full bg-[#0B0F19] text-white border-b-2 border-[#B5F329] shadow-lg">
+        <div className="sticky top-0 z-50 w-full bg-[#0B1220] text-white border-b-2 border-[#B5F329] shadow-lg">
           <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 py-2 flex flex-col sm:flex-row sm:items-center justify-between gap-2 min-w-0">
             <div className="flex items-center gap-2 text-xs flex-wrap min-w-0">
-              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg bg-[#B5F329] text-[#0F172A] font-black shrink-0">
+              <span className="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-xl bg-[#B5F329] text-[#0B1220] font-black shrink-0">
                 <Eye className="w-3.5 h-3.5" />
                 <span>
                   {adminPreviewMode === 'passenger'
@@ -7616,10 +7741,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAdminPreviewMode('passenger')}
-                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black cursor-pointer flex items-center gap-1 transition-colors ${
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black cursor-pointer flex items-center gap-1 transition-colors ${
                   adminPreviewMode === 'passenger'
-                    ? 'bg-white text-[#0F172A]'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                    ? 'bg-white text-[#0B1220]'
+                    : 'bg-[#131C31] hover:bg-white/10 text-slate-200'
                 }`}
               >
                 <User className="w-3.5 h-3.5" />
@@ -7628,10 +7753,10 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAdminPreviewMode('driver')}
-                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black cursor-pointer flex items-center gap-1 transition-colors ${
+                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black cursor-pointer flex items-center gap-1 transition-colors ${
                   adminPreviewMode === 'driver'
-                    ? 'bg-white text-[#0F172A]'
-                    : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+                    ? 'bg-white text-[#0B1220]'
+                    : 'bg-[#131C31] hover:bg-white/10 text-slate-200'
                 }`}
               >
                 <Car className="w-3.5 h-3.5" />
@@ -7640,7 +7765,7 @@ export default function App() {
               <button
                 type="button"
                 onClick={() => setAdminPreviewMode('admin')}
-                className="px-3 py-1.5 rounded-lg bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] text-[11px] font-black cursor-pointer flex items-center gap-1.5 transition-colors"
+                className="px-3 py-1.5 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-[11px] font-black cursor-pointer flex items-center gap-1.5 transition-colors"
               >
                 <LayoutDashboard className="w-3.5 h-3.5" />
                 <span>العودة إلى لوحة الإدارة</span>
@@ -7965,6 +8090,10 @@ export default function App() {
                 : (reqId) => handleMarkTripChatRead(reqId, 'captain')
             }
             submittedOfferRequestIds={isAdminPreviewActive ? [] : submittedOfferRequestIds}
+            onRefreshRequests={() => void refreshDriverRides(true)}
+            isRefreshingRequests={isRefreshingDriverRides}
+            requestsFetchError={driverRidesSyncError}
+            otherVehicleOpenCount={isAdminPreviewActive ? 0 : otherVehicleOpenCount}
             onSignOut={handleSignOut}
             supportThreads={isAdminPreviewActive ? [] : isolatedCaptainSupportThreads}
             supportMessagesByThreadId={isAdminPreviewActive ? {} : supportMessagesByThreadId}

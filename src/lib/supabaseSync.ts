@@ -827,6 +827,9 @@ export function mapRowToDriver(row: RowRecord): Driver {
     passwordSalt: pwd.passwordSalt || undefined,
     passwordHash: pwd.passwordHash || undefined,
     password: pwd.password,
+    createdAt: pickStr(row, ['created_at', 'createdAt'], '')
+      ? formatDisplayDateTime(pickStr(row, ['created_at', 'createdAt'], ''))
+      : undefined,
   };
 }
 
@@ -1067,6 +1070,10 @@ export function mapRowToRide(row: RowRecord): {
     notes: pickStr(row, ['notes'], ''),
     status,
     createdAt: formatDisplayDateTime(pickStr(row, ['created_at', 'createdAt'], '')),
+    createdAtIso: (() => {
+      const rawCreated = pickStr(row, ['created_at', 'createdAt'], '');
+      return rawCreated ? toIsoTimestamp(rawCreated) : undefined;
+    })(),
     isFromPassengerMode:
       row.is_from_passenger_mode != null || row.isFromPassengerMode != null
         ? pickBool(row, ['is_from_passenger_mode', 'isFromPassengerMode'], true)
@@ -1265,7 +1272,7 @@ export function mapRideToRow(
       assignedDriverId: ride.assignedDriverId || null,
       assignedDriverName:
         extraCompleted?.driverName || ride.assignedOffer?.driverName || null,
-      createdAt: toIsoTimestamp(ride.createdAt),
+      createdAt: toIsoTimestamp(ride.createdAtIso || ride.createdAt),
       completedAt: isTerminalDone
         ? toIsoTimestamp(extraCompleted?.dateTime)
         : null,
@@ -1291,7 +1298,7 @@ export function mapRideToRow(
     assigned_driver_id: ride.assignedDriverId || null,
     assigned_driver_name:
       extraCompleted?.driverName || ride.assignedOffer?.driverName || null,
-    created_at: toIsoTimestamp(ride.createdAt),
+    created_at: toIsoTimestamp(ride.createdAtIso || ride.createdAt),
     completed_at: isTerminalDone
       ? toIsoTimestamp(extraCompleted?.dateTime)
       : null,
@@ -1697,17 +1704,29 @@ export function mapSupportMessageToRow(msg: SupportMessage): RowRecord {
 }
 
 export function mapRowToUserAccount(row: RowRecord): RegisteredAccount {
-  const roleRaw = pickStr(row, ['role'], 'rider');
+  const roleRaw = pickStr(row, ['role'], 'rider').trim();
   const role: UserAccountRole =
-    roleRaw === 'owner' || roleRaw === 'admin' || roleRaw === 'captain'
+    roleRaw === 'owner' || roleRaw === 'admin'
       ? roleRaw
+      : roleRaw === 'captain' ||
+        roleRaw === 'captain_pending' ||
+        roleRaw === 'captain_rejected' ||
+        roleRaw === 'captain_suspended'
+      ? 'captain'
       : 'rider';
-  const statusRaw = pickStr(row, ['status'], 'approved');
+  const statusRaw = pickStr(row, ['status'], '').trim();
   const status: AccountStatus =
     statusRaw === 'pending_approval' ||
     statusRaw === 'suspended' ||
-    statusRaw === 'rejected'
+    statusRaw === 'rejected' ||
+    statusRaw === 'approved'
       ? statusRaw
+      : roleRaw === 'captain_pending'
+      ? 'pending_approval'
+      : roleRaw === 'captain_rejected'
+      ? 'rejected'
+      : roleRaw === 'captain_suspended'
+      ? 'suspended'
       : 'approved';
   const permRaw = pickStr(row, ['permission'], '');
   const permission: StaffPermission | undefined =
@@ -1746,11 +1765,21 @@ export function mapUserAccountToRow(
     passwordSalt: acc.passwordSalt,
     passwordHash: acc.passwordHash,
   });
+  const dbRole =
+    acc.role === 'captain'
+      ? acc.status === 'pending_approval'
+        ? 'captain_pending'
+        : acc.status === 'rejected'
+        ? 'captain_rejected'
+        : acc.status === 'suspended'
+        ? 'captain_suspended'
+        : 'captain'
+      : acc.role;
   return {
     ...(includeIdIfUuid && isValidUuid(acc.id) ? { id: acc.id } : {}),
     name: acc.fullName.trim(),
     phone: normalizePhoneInput(acc.phone),
-    role: acc.role,
+    role: dbRole,
     password: encodedPassword,
     created_at: toIsoTimestamp(acc.createdAt),
   };
@@ -2490,6 +2519,81 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
   }
 }
 
+export async function fetchDriverRidesAndOffersFromSupabase(): Promise<{
+  ok: boolean;
+  error?: string;
+  openRequests: RideRequest[];
+  completedTrips: CompletedTrip[];
+  offers: DriverOffer[];
+}> {
+  if (!supabase) {
+    return {
+      ok: false,
+      error: 'قاعدة بيانات Supabase غير مهيأة.',
+      openRequests: [],
+      completedTrips: [],
+      offers: [],
+    };
+  }
+
+  try {
+    const [ridesRes, offersRes] = await Promise.all([
+      supabase.from('rides').select('*').order('created_at', { ascending: false }),
+      supabase.from('ride_offers').select('*').order('created_at', { ascending: false }),
+    ]);
+
+    const firstErr = ridesRes.error || offersRes.error;
+    if (firstErr) {
+      const reason = formatSupabaseErrorReason(firstErr);
+      notifySupabaseSyncFailure('جلب الطلبات المتاحة', firstErr);
+      return {
+        ok: false,
+        error: reason,
+        openRequests: [],
+        completedTrips: [],
+        offers: [],
+      };
+    }
+
+    const openRequests: RideRequest[] = [];
+    const completedTrips: CompletedTrip[] = [];
+    for (const row of (ridesRes.data || []) as RowRecord[]) {
+      const { ride, completedTrip } = mapRowToRide(row);
+      if (
+        ride.status === 'completed' ||
+        ride.status === 'delivered' ||
+        ride.status === 'returned'
+      ) {
+        if (completedTrip) completedTrips.push(completedTrip);
+      } else if (ride.status !== 'cancelled') {
+        openRequests.push(ride);
+      }
+    }
+
+    const offers = ((offersRes.data || []) as RowRecord[])
+      .map(mapRowToOffer)
+      .filter((o) => o.source !== 'simulated' && !o.driverId.startsWith('sim-'));
+
+    notifySupabaseSyncSuccess('جلب الطلبات المتاحة');
+    return {
+      ok: true,
+      openRequests,
+      completedTrips,
+      offers,
+    };
+  } catch (err) {
+    const reason = formatSupabaseErrorReason(err);
+    notifySupabaseSyncFailure('جلب الطلبات المتاحة', err);
+    return {
+      ok: false,
+      error: reason,
+      openRequests: [],
+      completedTrips: [],
+      offers: [],
+    };
+  }
+}
+
 export async function seedEmptySupabaseTables(hints: SupabaseSchemaHints): Promise<void> {
   if (!supabase) return;
   try {
@@ -2635,6 +2739,58 @@ export async function syncUpsertRide(
   } catch (err) {
     notifySupabaseSyncFailure('حفظ بيانات الرحلة', err);
     return { ok: false, error: formatSupabaseErrorReason(err) };
+  }
+}
+
+export const RIDE_SEARCH_TIMEOUT_MS = 10 * 60 * 1000;
+
+export function getRideCreatedAtMs(
+  ride: Pick<RideRequest, 'createdAtIso' | 'createdAt'>
+): number | null {
+  const raw = (ride.createdAtIso || ride.createdAt || '').trim();
+  if (!raw || raw === 'الآن') return null;
+  if (/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}(:\d{2})?$/.test(raw)) {
+    const normalized = raw.replace(' ', 'T');
+    const ms = Date.parse(normalized.length === 16 ? `${normalized}:00` : normalized);
+    return Number.isFinite(ms) ? ms : null;
+  }
+  const ms = Date.parse(raw);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+export function isRideSearchExpired(
+  ride: Pick<RideRequest, 'status' | 'assignedDriverId' | 'createdAtIso' | 'createdAt'>,
+  nowMs = Date.now()
+): boolean {
+  if (ride.status !== 'bidding' || Boolean(ride.assignedDriverId)) return false;
+  const createdMs = getRideCreatedAtMs(ride);
+  if (createdMs === null) return false;
+  return nowMs - createdMs >= RIDE_SEARCH_TIMEOUT_MS;
+}
+
+export async function syncCancelExpiredPendingRideInSupabase(
+  rideId: string
+): Promise<{ ok: boolean; cancelled: boolean; error?: string }> {
+  if (!supabase || !rideId) {
+    return { ok: false, cancelled: false, error: 'Supabase غير مهيأ' };
+  }
+  try {
+    const { data, error } = await supabase
+      .from('rides')
+      .update({ status: 'cancelled' })
+      .eq('id', rideId)
+      .eq('status', 'pending')
+      .is('assigned_driver_id', null)
+      .select('id');
+    if (error) {
+      notifySupabaseSyncFailure('إلغاء الطلب المنتهي تلقائياً', error);
+      return { ok: false, cancelled: false, error: formatSupabaseErrorReason(error) };
+    }
+    notifySupabaseSyncSuccess('إلغاء الطلب المنتهي تلقائياً');
+    return { ok: true, cancelled: Array.isArray(data) && data.length > 0 };
+  } catch (err) {
+    notifySupabaseSyncFailure('إلغاء الطلب المنتهي تلقائياً', err);
+    return { ok: false, cancelled: false, error: formatSupabaseErrorReason(err) };
   }
 }
 

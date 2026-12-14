@@ -176,7 +176,10 @@ function computeBearingDeg(
  * Offline / tile-blocked interactive dark Kafr El Sheikh grid canvas fallback.
  * Ensures users never see broken tiles or third-party watermarks.
  */
-function createKafrElSheikhFallbackGridLayer(map: L.Map): L.GridLayer {
+function createKafrElSheikhFallbackGridLayer(
+  map: L.Map,
+  isLightTheme = false
+): L.GridLayer {
   const FallbackGrid = L.GridLayer.extend({
     createTile(coords: L.Coords) {
       const tile = document.createElement('canvas');
@@ -186,12 +189,14 @@ function createKafrElSheikhFallbackGridLayer(map: L.Map): L.GridLayer {
       const ctx = tile.getContext('2d');
       if (!ctx) return tile;
 
-      // Deep charcoal Twsila map surface
-      ctx.fillStyle = '#0F172A';
+      // Light cartographic surface for Captain light UI, deep charcoal for Rider dark fallback
+      ctx.fillStyle = isLightTheme ? '#F8FAFC' : '#0F172A';
       ctx.fillRect(0, 0, size.x, size.y);
 
       // Subtle sub-grid lines
-      ctx.strokeStyle = 'rgba(166, 226, 46, 0.09)';
+      ctx.strokeStyle = isLightTheme
+        ? 'rgba(15, 23, 42, 0.06)'
+        : 'rgba(166, 226, 46, 0.09)';
       ctx.lineWidth = 1;
       for (let i = 0; i <= size.x; i += 64) {
         ctx.beginPath();
@@ -206,7 +211,9 @@ function createKafrElSheikhFallbackGridLayer(map: L.Map): L.GridLayer {
       }
 
       // Tile border
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.14)';
+      ctx.strokeStyle = isLightTheme
+        ? 'rgba(148, 163, 184, 0.28)'
+        : 'rgba(148, 163, 184, 0.14)';
       ctx.strokeRect(0, 0, size.x, size.y);
 
       // Project Kafr El Sheikh road network arteries & center nodes into this tile's pixel space
@@ -220,7 +227,9 @@ function createKafrElSheikhFallbackGridLayer(map: L.Map): L.GridLayer {
       const capital = KFS_CENTERS[0];
       if (capital) {
         const capPx = toTilePx(capital.lat, capital.lng);
-        ctx.strokeStyle = 'rgba(166, 226, 46, 0.22)';
+        ctx.strokeStyle = isLightTheme
+          ? 'rgba(101, 163, 13, 0.35)'
+          : 'rgba(166, 226, 46, 0.22)';
         ctx.lineWidth = 2;
         KFS_CENTERS.slice(1).forEach((center) => {
           const cPx = toTilePx(center.lat, center.lng);
@@ -237,13 +246,18 @@ function createKafrElSheikhFallbackGridLayer(map: L.Map): L.GridLayer {
       KFS_CENTERS.forEach((center) => {
         const px = toTilePx(center.lat, center.lng);
         if (px.x >= -80 && px.x <= size.x + 80 && px.y >= -30 && px.y <= size.y + 30) {
-          ctx.fillStyle = '#A6E22E';
+          ctx.fillStyle = isLightTheme ? '#B5F329' : '#A6E22E';
           ctx.beginPath();
-          ctx.arc(px.x, px.y, 4, 0, Math.PI * 2);
+          ctx.arc(px.x, px.y, 4.5, 0, Math.PI * 2);
           ctx.fill();
+          if (isLightTheme) {
+            ctx.strokeStyle = '#0F172A';
+            ctx.lineWidth = 1.5;
+            ctx.stroke();
+          }
 
-          ctx.fillStyle = 'rgba(248, 250, 252, 0.85)';
-          ctx.fillText(center.name, px.x, px.y - 8);
+          ctx.fillStyle = isLightTheme ? '#0F172A' : 'rgba(248, 250, 252, 0.85)';
+          ctx.fillText(center.name, px.x, px.y - 9);
         }
       });
 
@@ -390,7 +404,7 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
       }
     );
 
-    const offlineKfsGrid = createKafrElSheikhFallbackGridLayer(map);
+    const offlineKfsGrid = createKafrElSheikhFallbackGridLayer(map, mode === 'captain');
 
     const satelliteEsri = L.tileLayer(
       'https://server.arcgisonline.com/ArcGIS/rest/services/World_Imagery/MapServer/tile/{z}/{y}/{x}',
@@ -965,12 +979,12 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
           iconAnchor: [74, 44],
           html: `
             <div style="display:flex;flex-direction:column;align-items:center;">
-              <div style="background:#0F172A;color:#A6E22E;border:1.5px solid #A6E22E;border-radius:10px;padding:2px 9px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 10px rgba(15,23,42,0.5);">
+              <div style="background:#FFFFFF;color:#0F172A;border:2px solid #B5F329;border-radius:10px;padding:2px 9px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 10px rgba(15,23,42,0.18);">
                 موقعي (${captainRadiusKm} كم)
               </div>
               <div style="position:relative;margin-top:4px;width:24px;height:24px;display:flex;align-items:center;justify-content:center;">
-                <span class="twsila-gps-pulse-ring" style="position:absolute;width:24px;height:24px;border-radius:9999px;background:rgba(166,226,46,0.4);"></span>
-                <div style="position:relative;width:18px;height:18px;border-radius:6px;background:#A6E22E;border:2.5px solid #0F172A;box-shadow:0 2px 8px rgba(0,0,0,0.6);"></div>
+                <span class="twsila-gps-pulse-ring" style="position:absolute;width:24px;height:24px;border-radius:9999px;background:rgba(181,243,41,0.45);"></span>
+                <div style="position:relative;width:18px;height:18px;border-radius:6px;background:#B5F329;border:2.5px solid #0F172A;box-shadow:0 2px 8px rgba(15,23,42,0.25);"></div>
               </div>
             </div>
           `,
@@ -1033,10 +1047,10 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             iconAnchor: [74, 42],
             html: `
               <div class="twsila-pin-bounce" style="display:flex;flex-direction:column;align-items:center;">
-                <div style="background:#0F172A;color:#FFFFFF;border:1.5px solid #A6E22E;border-radius:9px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 8px rgba(0,0,0,0.4);">
+                <div style="background:#FFFFFF;color:#0F172A;border:2px solid #0F172A;border-radius:9px;padding:2px 8px;font-size:11px;font-weight:800;white-space:nowrap;box-shadow:0 3px 8px rgba(15,23,42,0.18);">
                   الوجهة: ${escapeHtml(validTripDropoff.label)}
                 </div>
-                <div style="width:16px;height:16px;margin-top:3px;border-radius:9999px;background:#0F172A;border:2.5px solid #A6E22E;"></div>
+                <div style="width:16px;height:16px;margin-top:3px;border-radius:9999px;background:#0F172A;border:2.5px solid #B5F329;"></div>
               </div>
             `,
           });
@@ -1197,22 +1211,46 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
     else map.zoomOut();
   };
 
+  const isCaptainLight = mode === 'captain';
+
   return (
     <div
-      className={`relative w-full overflow-hidden bg-[#0F172A] select-none flex flex-col ${
+      className={`relative w-full overflow-hidden select-none flex flex-col ${
+        isCaptainLight ? 'bg-white' : 'bg-[#0F172A]'
+      } ${
         inDriveFullScreen
           ? 'h-full w-full'
-          : `lg:rounded-[28px] lg:border lg:border-slate-800/90 lg:shadow-2xl ${
-              compactMobile ? 'h-[360px]' : 'h-full min-h-[580px]'
-            }`
+          : `lg:rounded-[28px] lg:border ${
+              isCaptainLight
+                ? 'rounded-2xl border border-slate-200 shadow-sm lg:border-slate-200 lg:shadow-sm'
+                : 'lg:border-slate-800/90 lg:shadow-2xl'
+            } ${compactMobile ? 'h-[360px]' : 'h-full min-h-[580px]'}`
       }`}
     >
       {/* Top Interactive Bar (hidden in clean inDrive full-screen rider view) */}
       {!inDriveFullScreen && (
-        <div className="relative z-20 px-3 py-2 bg-[#0F172A]/95 border-b border-slate-800/90 flex flex-wrap items-center justify-between gap-2">
+        <div
+          className={`relative z-20 px-3 py-2 border-b flex flex-wrap items-center justify-between gap-2 ${
+            isCaptainLight
+              ? 'bg-white border-slate-200'
+              : 'bg-[#0F172A]/95 border-slate-800/90'
+          }`}
+        >
           <div className="flex items-center gap-2 min-w-0">
-            <Navigation className="w-3.5 h-3.5 text-[#B5F329] shrink-0" />
-            <span className="text-xs font-black text-white truncate">
+            <span
+              className={`w-6 h-6 rounded-lg flex items-center justify-center shrink-0 ${
+                isCaptainLight
+                  ? 'bg-[#B5F329] text-[#0F172A]'
+                  : 'text-[#B5F329]'
+              }`}
+            >
+              <Navigation className="w-3.5 h-3.5 shrink-0" />
+            </span>
+            <span
+              className={`text-xs font-black truncate ${
+                isCaptainLight ? 'text-[#0F172A]' : 'text-white'
+              }`}
+            >
               {mode === 'captain'
                 ? isActiveTrip
                   ? 'مسار التوجه لنقطة الراكب'
@@ -1220,12 +1258,24 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
                 : 'خريطة كفر الشيخ الحية (OSRM)'}
             </span>
             {routeSource === 'osrm' && (
-              <span className="hidden sm:inline-block px-2 py-0.5 rounded-md bg-[#B5F329]/20 text-[#B5F329] text-[10px] font-black">
+              <span
+                className={`hidden sm:inline-block px-2 py-0.5 rounded-md text-[10px] font-black ${
+                  isCaptainLight
+                    ? 'bg-[#B5F329]/30 text-[#0F172A]'
+                    : 'bg-[#B5F329]/20 text-[#B5F329]'
+                }`}
+              >
                 مسار طرق حقيقي
               </span>
             )}
             {usingOfflineGrid && layerStyle === 'street' && (
-              <span className="px-2 py-0.5 rounded-md bg-slate-800 text-slate-300 text-[10px] font-bold border border-slate-700">
+              <span
+                className={`px-2 py-0.5 rounded-md text-[10px] font-bold border ${
+                  isCaptainLight
+                    ? 'bg-[#F8FAFC] text-slate-600 border-slate-200'
+                    : 'bg-slate-800 text-slate-300 border-slate-700'
+                }`}
+              >
                 وضع الشبكة المحلية
               </span>
             )}
@@ -1233,13 +1283,21 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
 
           <div className="flex items-center gap-1.5 shrink-0">
             {/* Street vs Satellite Toggle */}
-            <div className="flex items-center p-0.5 bg-slate-800 rounded-xl border border-slate-700">
+            <div
+              className={`flex items-center p-0.5 rounded-xl border ${
+                isCaptainLight
+                  ? 'bg-[#F8FAFC] border-slate-200'
+                  : 'bg-slate-800 border-slate-700'
+              }`}
+            >
               <button
                 type="button"
                 onClick={() => setLayerStyle('street')}
                 className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-black flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
                   layerStyle === 'street'
                     ? 'bg-[#B5F329] text-[#0F172A]'
+                    : isCaptainLight
+                    ? 'text-slate-600 hover:text-[#0F172A]'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
@@ -1251,7 +1309,11 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
                 onClick={() => setLayerStyle('satellite')}
                 className={`min-h-[34px] px-2.5 rounded-lg text-[11px] font-black flex items-center gap-1 transition-colors cursor-pointer whitespace-nowrap ${
                   layerStyle === 'satellite'
-                    ? 'bg-white text-[#0F172A]'
+                    ? isCaptainLight
+                      ? 'bg-white text-[#0F172A] border border-slate-200 shadow-xs'
+                      : 'bg-white text-[#0F172A]'
+                    : isCaptainLight
+                    ? 'text-slate-600 hover:text-[#0F172A]'
                     : 'text-slate-300 hover:text-white'
                 }`}
               >
@@ -1366,8 +1428,10 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             ) : (
               <div className="flex flex-col items-center -translate-y-5">
                 <div
-                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black shadow-lg mb-1 whitespace-nowrap flex items-center gap-1.5 ${
-                    mode === 'rider' && selectionTarget === 'dropoff'
+                  className={`px-2.5 py-1 rounded-lg text-[10px] font-black shadow-md mb-1 whitespace-nowrap flex items-center gap-1.5 ${
+                    mode === 'captain'
+                      ? 'bg-white text-[#0F172A] border border-slate-200'
+                      : mode === 'rider' && selectionTarget === 'dropoff'
                       ? 'bg-white text-[#0F172A] border border-[#0F172A]'
                       : 'bg-[#0F172A] text-[#B5F329] border border-[#B5F329]'
                   }`}
@@ -1473,10 +1537,10 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
             <button
               type="button"
               onClick={() => setPinDragActive((v) => !v)}
-              className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-black shadow-lg flex items-center gap-1 cursor-pointer transition-colors ${
+              className={`min-h-[38px] px-2.5 rounded-xl border text-[11px] font-black shadow-sm flex items-center gap-1 cursor-pointer transition-colors ${
                 pinDragActive
-                  ? 'bg-[#B5F329] text-[#0F172A] border-[#B5F329]'
-                  : 'bg-[#0F172A]/92 text-white border-slate-700'
+                  ? 'bg-[#B5F329] text-[#0F172A] border-[#9FE01E]'
+                  : 'bg-white text-[#0F172A] border-slate-200 hover:bg-[#F8FAFC]'
               }`}
             >
               <MapPin className="w-3.5 h-3.5" />
@@ -1589,16 +1653,24 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
               onClick={() => handleZoom(1)}
               aria-label="تكبير الخريطة"
               title="تكبير الخريطة"
-              className="w-11 h-11 rounded-xl bg-[#0F172A]/92 hover:bg-[#1E293B] border border-slate-700 text-white flex items-center justify-center shadow-lg cursor-pointer transition-colors"
+              className={`w-11 h-11 rounded-xl border flex items-center justify-center shadow-sm cursor-pointer transition-colors ${
+                isCaptainLight
+                  ? 'bg-white hover:bg-[#F8FAFC] border-slate-200 text-[#0F172A]'
+                  : 'bg-[#0F172A]/92 hover:bg-[#1E293B] border-slate-700 text-white'
+              }`}
             >
-              <Plus className="w-4 h-4 text-[#B5F329]" />
+              <Plus className={`w-4 h-4 ${isCaptainLight ? 'text-[#0F172A]' : 'text-[#B5F329]'}`} />
             </button>
             <button
               type="button"
               onClick={() => handleZoom(-1)}
               aria-label="تصغير الخريطة"
               title="تصغير الخريطة"
-              className="w-11 h-11 rounded-xl bg-[#0F172A]/92 hover:bg-[#1E293B] border border-slate-700 text-white flex items-center justify-center shadow-lg cursor-pointer transition-colors"
+              className={`w-11 h-11 rounded-xl border flex items-center justify-center shadow-sm cursor-pointer transition-colors ${
+                isCaptainLight
+                  ? 'bg-white hover:bg-[#F8FAFC] border-slate-200 text-[#0F172A]'
+                  : 'bg-[#0F172A]/92 hover:bg-[#1E293B] border-slate-700 text-white'
+              }`}
             >
               <Minus className="w-4 h-4" />
             </button>
@@ -1641,19 +1713,21 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
           <div
             className={`absolute ${
               compactMobile ? 'bottom-4' : 'bottom-3'
-            } right-3 z-20 pointer-events-none bg-[#0F172A]/92 text-white px-3 py-1.5 rounded-xl border border-[#B5F329]/50 shadow-xl flex items-center gap-2 text-xs`}
+            } right-3 z-20 pointer-events-none bg-white/95 text-[#0F172A] px-3 py-1.5 rounded-xl border border-slate-200 shadow-md flex items-center gap-2 text-xs`}
           >
-            <Route className="w-3.5 h-3.5 text-[#B5F329]" />
+            <span className="w-5 h-5 rounded-md bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+              <Route className="w-3.5 h-3.5" />
+            </span>
             <span className="font-bold truncate max-w-[150px]">
               إلى {activeTripPickup.label}
             </span>
             {distanceKm !== null && (
-              <span className="text-[#B5F329] font-mono-num font-black shrink-0">
-                · {distanceKm} كم
+              <span className="px-1.5 py-0.5 rounded-md bg-[#B5F329]/35 text-[#0F172A] font-mono-num font-black shrink-0">
+                {distanceKm} كم
               </span>
             )}
             {estimatedMinutes !== null && (
-              <span className="text-slate-300 font-mono-num font-bold shrink-0">
+              <span className="text-slate-600 font-mono-num font-bold shrink-0">
                 ({estimatedMinutes} د)
               </span>
             )}
@@ -1664,12 +1738,14 @@ export const TwsilaLiveMap: React.FC<TwsilaLiveMapProps> = ({
           <div
             className={`absolute ${
               compactMobile ? 'bottom-4' : 'bottom-3'
-            } right-3 z-20 pointer-events-none bg-[#0F172A]/92 text-white px-3 py-1.5 rounded-xl border border-[#B5F329]/50 shadow-xl flex items-center gap-2 text-xs`}
+            } right-3 z-20 pointer-events-none bg-white/95 text-[#0F172A] px-3 py-1.5 rounded-xl border border-slate-200 shadow-md flex items-center gap-2 text-xs`}
           >
-            <MapPin className="w-3.5 h-3.5 text-[#B5F329]" />
+            <span className="w-5 h-5 rounded-md bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+              <MapPin className="w-3.5 h-3.5" />
+            </span>
             <span className="font-bold truncate max-w-[190px]">{captainLocation.label}</span>
-            <span className="text-[#B5F329] font-mono-num font-black shrink-0">
-              · {captainRadiusKm} كم
+            <span className="px-1.5 py-0.5 rounded-md bg-[#B5F329]/35 text-[#0F172A] font-mono-num font-black shrink-0">
+              {captainRadiusKm} كم
             </span>
           </div>
         )}

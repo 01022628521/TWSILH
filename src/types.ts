@@ -248,6 +248,7 @@ export interface Driver {
   passwordSalt?: string;
   passwordHash?: string;
   password?: string;
+  createdAt?: string;
 }
 
 export interface CaptainPenaltyLog {
@@ -383,6 +384,7 @@ export interface RideRequest {
   notes: string;
   status: TripStatus;
   createdAt: string;
+  createdAtIso?: string;
   isFromPassengerMode: boolean;
   assignedDriverId?: string;
   assignedOffer?: DriverOffer;

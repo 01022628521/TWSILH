@@ -26,6 +26,20 @@
   </head>
   <body class="bg-slate-100 text-slate-950 antialiased selection:bg-lime-400/30 selection:text-slate-950">
     <div id="root"></div>
+    <script>
+      window.__twsilhDeferredInstallPrompt = null;
+      window.__twsilhAppInstalled = false;
+      window.addEventListener('beforeinstallprompt', function (e) {
+        e.preventDefault();
+        window.__twsilhDeferredInstallPrompt = e;
+        window.dispatchEvent(new Event('twsilh-pwa-prompt-ready'));
+      });
+      window.addEventListener('appinstalled', function () {
+        window.__twsilhDeferredInstallPrompt = null;
+        window.__twsilhAppInstalled = true;
+        window.dispatchEvent(new Event('twsilh-pwa-installed'));
+      });
+    </script>
     <script type="module" src="/src/main.tsx"></script>
   </body>
 </html>

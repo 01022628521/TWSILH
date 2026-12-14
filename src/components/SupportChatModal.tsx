@@ -231,23 +231,37 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
     dispatchMessage(draft);
   };
 
+  const isCaptainLight = userRole === 'captain';
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className={`fixed inset-0 z-50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 ${
+        isCaptainLight ? 'bg-slate-900/40' : 'bg-slate-950/65'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label="تواصل مع إدارة Twsilh"
     >
       <div className="bg-white w-full sm:max-w-lg rounded-t-[28px] sm:rounded-[28px] border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
-        {/* Twsilh Charcoal Header */}
-        <div className="bg-[#0F172A] text-white px-4 py-3.5 flex items-center justify-between gap-3 border-b border-slate-800 shrink-0">
+        {/* Header */}
+        <div
+          className={`px-4 py-3.5 flex items-center justify-between gap-3 border-b shrink-0 ${
+            isCaptainLight
+              ? 'bg-white text-[#0F172A] border-slate-200'
+              : 'bg-[#0F172A] text-white border-slate-800'
+          }`}
+        >
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#A6E22E] text-[#0F172A] flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
               <Headphones className="w-5 h-5" />
             </div>
             <div className="min-w-0">
               <h3 className="text-sm font-black truncate">تواصل مع إدارة Twsilh</h3>
-              <p className="text-[11px] text-slate-300 truncate">
+              <p
+                className={`text-[11px] truncate ${
+                  isCaptainLight ? 'text-slate-500' : 'text-slate-300'
+                }`}
+              >
                 {userRole === 'rider' ? 'دعم الركاب والطوارئ' : 'دعم الكباتن والتشغيل'} · رد فوري مباشر
               </p>
             </div>
@@ -263,7 +277,11 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
                   setSelectedTopic(topics[0]);
                   setLinkActiveOrder(Boolean(activeOrderId));
                 }}
-                className="min-h-[40px] px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 text-[#A6E22E] text-[11px] font-extrabold flex items-center gap-1 cursor-pointer transition-colors"
+                className={`min-h-[40px] px-2.5 rounded-xl text-[11px] font-extrabold flex items-center gap-1 cursor-pointer transition-colors ${
+                  isCaptainLight
+                    ? 'bg-[#B5F329] hover:bg-[#A6E22E] text-[#0F172A]'
+                    : 'bg-slate-800 hover:bg-slate-700 text-[#A6E22E]'
+                }`}
                 title="بدء محادثة جديدة"
               >
                 <MessageSquarePlus className="w-4 h-4" />
@@ -274,7 +292,11 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
               type="button"
               onClick={onClose}
               aria-label="إغلاق شات الإدارة"
-              className="min-w-[44px] min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center cursor-pointer transition-colors"
+              className={`min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center cursor-pointer transition-colors ${
+                isCaptainLight
+                  ? 'bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0F172A]'
+                  : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+              }`}
             >
               <X className="w-5 h-5" />
             </button>
@@ -297,7 +319,9 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
                   }}
                   className={`min-h-[36px] px-2.5 rounded-lg text-[11px] font-bold whitespace-nowrap shrink-0 cursor-pointer transition-colors flex items-center gap-1.5 ${
                     isSelected
-                      ? 'bg-[#0F172A] text-[#A6E22E]'
+                      ? isCaptainLight
+                        ? 'bg-[#B5F329] text-[#0F172A] border border-[#9FE01E]'
+                        : 'bg-[#0F172A] text-[#A6E22E]'
                       : 'bg-white text-slate-700 border border-slate-200 hover:bg-slate-50'
                   }`}
                 >
@@ -379,7 +403,11 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
                   setSelectedThreadId(null);
                   setSelectedTopic(topics[0]);
                 }}
-                className="px-2.5 py-1.5 rounded-lg bg-[#0F172A] text-[#A6E22E] text-[11px] font-black cursor-pointer shrink-0"
+                className={`px-2.5 py-1.5 rounded-lg text-[11px] font-black cursor-pointer shrink-0 ${
+                  isCaptainLight
+                    ? 'bg-[#B5F329] text-[#0F172A]'
+                    : 'bg-[#0F172A] text-[#A6E22E]'
+                }`}
               >
                 فتح محادثة جديدة
               </button>
@@ -388,7 +416,13 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
 
           {activeMessages.length === 0 ? (
             <div className="py-8 text-center space-y-2.5">
-              <div className="w-12 h-12 rounded-2xl bg-[#0F172A] text-[#A6E22E] flex items-center justify-center mx-auto">
+              <div
+                className={`w-12 h-12 rounded-2xl flex items-center justify-center mx-auto ${
+                  isCaptainLight
+                    ? 'bg-[#B5F329] text-[#0F172A]'
+                    : 'bg-[#0F172A] text-[#A6E22E]'
+                }`}
+              >
                 <Headphones className="w-6 h-6" />
               </div>
               <div className="text-sm font-black text-[#0F172A]">
@@ -410,7 +444,9 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
                   <div
                     className={`px-3.5 py-2.5 rounded-2xl text-xs font-semibold max-w-[85%] shadow-xs space-y-2 leading-relaxed ${
                       isMine
-                        ? 'bg-[#0F172A] text-white rounded-tr-xs'
+                        ? isCaptainLight
+                          ? 'bg-[#B5F329] border border-[#9FE01E] text-[#0F172A] rounded-tr-xs'
+                          : 'bg-[#0F172A] text-white rounded-tr-xs'
                         : 'bg-white border border-slate-200 text-[#0F172A] rounded-tl-xs'
                     }`}
                   >

@@ -380,8 +380,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [regPlate, setRegPlate] = useState('');
   const [regColor, setRegColor] = useState('أبيض');
 
-  // Ledger tab & search
-  const [ledgerTab, setLedgerTab] = useState<'trips' | 'wallet'>('trips');
+  // Primary Dashboard Navigation Tabs + Search States
+  const [adminTab, setAdminTab] = useState<
+    'orders' | 'drivers' | 'riders' | 'wallets' | 'settings'
+  >(() => (!isFullAdmin && !canManageWallets ? 'drivers' : 'orders'));
+  const [driverSearch, setDriverSearch] = useState('');
+  const [riderSearch, setRiderSearch] = useState('');
+
+  useEffect(() => {
+    if (!canEditSettings && adminTab === 'settings') {
+      setAdminTab('orders');
+    }
+  }, [canEditSettings, adminTab]);
+
+  // Ledger search
   const [searchQuery, setSearchQuery] = useState<string>('');
 
   const kpis = useMemo(() => {
@@ -423,6 +435,33 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       ) / 100;
     const deliveryCount = completedTrips.filter((t) => t.serviceType === 'delivery').length;
 
+    const activeLiveOrders = liveRides.filter(
+      (r) =>
+        r.status !== 'completed' &&
+        r.status !== 'delivered' &&
+        r.status !== 'returned' &&
+        r.status !== 'cancelled'
+    );
+    const biddingLiveCount = activeLiveOrders.filter((r) => r.status === 'bidding').length;
+    const ongoingLiveCount = Math.max(activeLiveOrders.length - biddingLiveCount, activeTripsCount);
+    const totalOrdersCount = liveRides.length + completedTrips.length;
+    const onlineDriversCount = drivers.filter((d) => d.isOnline).length;
+    const verifiedDriversCount = drivers.filter(
+      (d) => (d.docStatus || 'verified') === 'verified'
+    ).length;
+    const lowWalletDriversCount = drivers.filter((d) =>
+      isDriverWalletBlocked(d.walletBalance, settings.minWalletLimit)
+    ).length;
+    const riderAccountsList = accounts.filter((a) => a.role === 'rider');
+    const activeRidersCount = riderAccountsList.filter((a) => a.status === 'approved').length;
+    const pendingRegsCount = registrationRequests.filter(
+      (r) => r.status === 'pending_approval'
+    ).length;
+    const unreadSupportCount = supportThreads.reduce(
+      (sum, t) => sum + (t.unreadForAdmin || 0),
+      0
+    );
+
     return {
       grossBookingValue,
       rideGmv,
@@ -432,8 +471,29 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       totalWalletLiquidity,
       completedCount: completedTrips.length,
       deliveryCount,
+      totalOrdersCount,
+      activeOrdersCount: Math.max(activeLiveOrders.length, activeTripsCount),
+      biddingLiveCount,
+      ongoingLiveCount,
+      onlineDriversCount,
+      verifiedDriversCount,
+      lowWalletDriversCount,
+      ridersCount: riderAccountsList.length,
+      activeRidersCount,
+      pendingRegsCount,
+      unreadSupportCount,
     };
-  }, [completedTrips, drivers, transactions]);
+  }, [
+    completedTrips,
+    drivers,
+    transactions,
+    liveRides,
+    activeTripsCount,
+    settings.minWalletLimit,
+    accounts,
+    registrationRequests,
+    supportThreads,
+  ]);
 
   const handleSaveSettingsSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -614,41 +674,108 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setGsheetStatusMsg(res.message);
   };
 
+  const filteredDrivers = useMemo(() => {
+    const q = driverSearch.trim().toLowerCase();
+    if (!q) return drivers;
+    return drivers.filter(
+      (d) =>
+        d.name.toLowerCase().includes(q) ||
+        d.phone.toLowerCase().includes(q) ||
+        d.centerName.toLowerCase().includes(q) ||
+        d.plateNumber.toLowerCase().includes(q) ||
+        d.carModel.toLowerCase().includes(q)
+    );
+  }, [drivers, driverSearch]);
+
+  const sortedWalletDrivers = useMemo(() => {
+    return [...filteredDrivers].sort((a, b) => {
+      const aLow = isDriverWalletBlocked(a.walletBalance, settings.minWalletLimit) ? 1 : 0;
+      const bLow = isDriverWalletBlocked(b.walletBalance, settings.minWalletLimit) ? 1 : 0;
+      if (aLow !== bLow) return bLow - aLow;
+      return a.walletBalance - b.walletBalance;
+    });
+  }, [filteredDrivers, settings.minWalletLimit]);
+
+  const riderAccounts = useMemo(() => {
+    const list = accounts.filter((a) => a.role === 'rider');
+    const q = riderSearch.trim().toLowerCase();
+    if (!q) return list;
+    return list.filter(
+      (a) =>
+        a.fullName.toLowerCase().includes(q) ||
+        a.phone.toLowerCase().includes(q) ||
+        a.id.toLowerCase().includes(q)
+    );
+  }, [accounts, riderSearch]);
+
+  const visibleAdminTabs = useMemo(() => {
+    const tabs: {
+      id: 'orders' | 'drivers' | 'riders' | 'wallets' | 'settings';
+      label: string;
+      badge?: number;
+      Icon: React.ComponentType<{ className?: string }>;
+    }[] = [
+      { id: 'orders', label: 'الطلبات الحالية', badge: liveRides.length, Icon: Car },
+      { id: 'drivers', label: 'الكباتن', badge: drivers.length, Icon: ShieldCheck },
+      {
+        id: 'riders',
+        label: 'الركاب',
+        badge: kpis.ridersCount + (kpis.pendingRegsCount > 0 ? kpis.pendingRegsCount : 0),
+        Icon: Users,
+      },
+      {
+        id: 'wallets',
+        label: 'طلبات شحن المحفظة',
+        badge: kpis.lowWalletDriversCount,
+        Icon: Wallet,
+      },
+    ];
+    if (canEditSettings) {
+      tabs.push({ id: 'settings', label: 'الإعدادات', Icon: Settings });
+    }
+    return tabs;
+  }, [
+    liveRides.length,
+    drivers.length,
+    kpis.ridersCount,
+    kpis.pendingRegsCount,
+    kpis.lowWalletDriversCount,
+    canEditSettings,
+  ]);
+
   return (
-    <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5 sm:space-y-6 overflow-x-clip">
-      {/* Executive Header */}
+    <div className="w-full max-w-7xl mx-auto px-3 sm:px-6 py-4 sm:py-6 space-y-5 overflow-x-clip">
+      {/* Unified Executive Header */}
       <div className="flex flex-col lg:flex-row lg:items-center justify-between gap-3 min-w-0">
-        <div className="flex items-start gap-2.5 sm:gap-3 min-w-0 flex-1">
+        <div className="flex items-start gap-3 min-w-0 flex-1">
           <button
             type="button"
             onClick={() => setShowAdminMenu(true)}
             aria-label="القائمة الجانبية"
             title="القائمة الجانبية"
-            className="w-10 h-10 rounded-xl bg-[#0B0F19] hover:bg-slate-800 text-[#B5F329] flex items-center justify-center shrink-0 cursor-pointer transition-colors mt-0.5"
+            className="w-11 h-11 rounded-2xl bg-[#0B1220] hover:bg-slate-800 text-[#B5F329] flex items-center justify-center shrink-0 cursor-pointer transition-colors"
           >
             <Menu className="w-5 h-5" />
           </button>
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
-              <h1 className="text-lg sm:text-2xl font-black text-slate-950 leading-snug break-words">
-                لوحة إدارة <span dir="ltr">Twsilh</span> — إدارة أحمد عبدالحميد
+              <h1 className="text-lg sm:text-2xl font-black text-[#0B1220] leading-snug break-words">
+                إدارة <span dir="ltr">Twsilh</span>
               </h1>
               {staffProfile && (
-                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-950 text-lime-400 text-[11px] font-bold max-w-full flex-wrap">
+                <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#0B1220] text-[#B5F329] text-[11px] font-bold">
                   <BadgeCheck className="w-3.5 h-3.5 shrink-0" />
-                  <span className="break-words">
+                  <span>
                     {staffProfile.name} ·{' '}
                     {isFullAdmin
-                      ? 'مدير نظام (Admin)'
-                      : `موظف تشغيل (Operator) · ${PERMISSION_LABELS[activePermission]}`}
+                      ? 'المالك / الإدارة'
+                      : PERMISSION_LABELS[activePermission]}
                   </span>
                 </span>
               )}
             </div>
-            <p className="text-xs sm:text-sm text-slate-500 mt-1 leading-relaxed">
-              {isFullAdmin
-                ? 'مراقبة الإيرادات، مراجعة رخص الكباتن، إدارة المحافظ، إعدادات العمولات وأرقام التحويل، وإدارة فريق العمل'
-                : 'لوحة تشغيل فريق Twsilh حسب الصلاحية الممنوحة من إدارة المنصة'}
+            <p className="text-xs sm:text-sm text-slate-500 mt-0.5 leading-relaxed">
+              متابعة الطلبات الحية، الكباتن والركاب، شحن المحافظ، وإعدادات المنصة
             </p>
           </div>
         </div>
@@ -656,56 +783,58 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <div className="w-full lg:w-auto flex flex-col sm:flex-row sm:items-center gap-2 min-w-0">
           {isFullAdmin && onChangePreviewMode && (
             <div
-              className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-xl bg-[#0B0F19] border border-slate-800 shadow-xs w-full sm:w-auto"
+              className="grid grid-cols-3 sm:inline-flex items-center gap-1 p-1 rounded-2xl bg-[#0B1220] border border-white/10 shadow-xs w-full sm:w-auto"
               aria-label="معاينة الواجهات للمدير العام"
             >
               <button
                 type="button"
                 onClick={() => onChangePreviewMode('admin')}
-                className={`justify-center px-1.5 sm:px-2.5 py-2 sm:py-1.5 rounded-lg text-[10px] sm:text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1 min-w-0 ${
+                className={`justify-center px-2 sm:px-3 py-2 sm:py-1.5 rounded-xl text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1 min-w-0 ${
                   previewMode === 'admin'
-                    ? 'bg-[#B5F329] text-[#0F172A]'
-                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                    ? 'bg-[#B5F329] text-[#0B1220]'
+                    : 'text-slate-300 hover:text-white hover:bg-white/10'
                 }`}
               >
                 <LayoutDashboard className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">لوحة الإدارة</span>
+                <span className="truncate">الإدارة</span>
               </button>
               <button
                 type="button"
                 onClick={() => onChangePreviewMode('passenger')}
-                className={`justify-center px-1.5 sm:px-2.5 py-2 sm:py-1.5 rounded-lg text-[10px] sm:text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1 min-w-0 ${
+                className={`justify-center px-2 sm:px-3 py-2 sm:py-1.5 rounded-xl text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1 min-w-0 ${
                   previewMode === 'passenger'
-                    ? 'bg-[#B5F329] text-[#0F172A]'
-                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                    ? 'bg-[#B5F329] text-[#0B1220]'
+                    : 'text-slate-300 hover:text-white hover:bg-white/10'
                 }`}
               >
                 <User className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">معاينة الراكب</span>
+                <span className="truncate">الراكب</span>
               </button>
               <button
                 type="button"
                 onClick={() => onChangePreviewMode('driver')}
-                className={`justify-center px-1.5 sm:px-2.5 py-2 sm:py-1.5 rounded-lg text-[10px] sm:text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1 min-w-0 ${
+                className={`justify-center px-2 sm:px-3 py-2 sm:py-1.5 rounded-xl text-[11px] font-black transition-colors cursor-pointer flex items-center gap-1 min-w-0 ${
                   previewMode === 'driver'
-                    ? 'bg-[#B5F329] text-[#0F172A]'
-                    : 'text-slate-300 hover:text-white hover:bg-slate-800'
+                    ? 'bg-[#B5F329] text-[#0B1220]'
+                    : 'text-slate-300 hover:text-white hover:bg-white/10'
                 }`}
               >
                 <Car className="w-3.5 h-3.5 shrink-0" />
-                <span className="truncate">معاينة الكابتن</span>
+                <span className="truncate">الكابتن</span>
               </button>
             </div>
           )}
 
-          <div className="w-full sm:w-auto flex items-center justify-between sm:justify-start gap-2 text-xs text-slate-600 bg-white border border-slate-200 px-3 sm:px-3.5 py-2 rounded-xl flex-wrap">
-            <span className="font-semibold">نموذج الربح النشط:</span>
-            <span className="font-extrabold text-slate-900">
-              {settings.revenueModel === 'percentage'
-                ? `نسبة مئوية (${settings.commissionRate}%)`
-                : `اشتراك ثابت (${settings.subscriptionCadence === 'daily' ? 'يومي' : 'شهري'})`}
-            </span>
-          </div>
+          {onRefreshData && (
+            <button
+              type="button"
+              onClick={onRefreshData}
+              className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-2xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0B1220] text-xs font-extrabold whitespace-nowrap cursor-pointer shrink-0"
+            >
+              <RefreshCw className="w-3.5 h-3.5" />
+              <span>تحديث البيانات</span>
+            </button>
+          )}
         </div>
       </div>
 
@@ -724,7 +853,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <span className="font-mono-num font-bold break-all">
                     drivers, rides, ride_offers, wallet_transactions, platform_settings
                   </span>
-                  . نفّذ هذا السكربت في Supabase SQL Editor ثم اضغط إعادة المزامنة:
+                  .
                 </p>
               </div>
             </div>
@@ -741,16 +870,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setCopiedSql(true);
                   setTimeout(() => setCopiedSql(false), 2500);
                 }}
-                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#0B1220] hover:bg-slate-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
               >
-                {copiedSql ? <Check className="w-3.5 h-3.5 text-emerald-400" /> : <Copy className="w-3.5 h-3.5" />}
+                {copiedSql ? <Check className="w-3.5 h-3.5 text-[#B5F329]" /> : <Copy className="w-3.5 h-3.5" />}
                 <span>{copiedSql ? 'تم نسخ SQL' : 'نسخ كود SQL'}</span>
               </button>
               {onRetrySupabaseSync && (
                 <button
                   type="button"
                   onClick={onRetrySupabaseSync}
-                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                  className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer whitespace-nowrap"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>إعادة المزامنة</span>
@@ -761,320 +890,922 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* 4 KPI Summary Cards (Admin or Wallet/Orders Operator) */}
-      {(isFullAdmin || canManageWallets) && (
-        <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 min-w-0">
-            <div className="flex items-center justify-between text-xs font-semibold text-slate-500 gap-2">
-              <span>إجمالي قيمة المشاوير والطرود</span>
-              <TrendingUp className="w-4 h-4 text-slate-400 shrink-0" />
-            </div>
-            <div className="text-xl sm:text-2xl font-extrabold text-slate-900 font-mono-num">
-              {kpis.grossBookingValue.toLocaleString('en-US')}{' '}
-              <span className="text-sm font-bold text-slate-500">ج.م</span>
-            </div>
-            <div className="text-[11px] text-slate-500 font-mono-num">
-              مشاوير {kpis.rideGmv} · طرود {kpis.deliveryGmv} · COD {kpis.totalCodSettled} ج.م
-            </div>
+      {/* 4 Core Summary Cards */}
+      <section className="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+        <button
+          type="button"
+          onClick={() => setAdminTab('orders')}
+          className="text-right bg-white hover:border-[#0B1220]/30 rounded-2xl border border-slate-200 p-4 space-y-1.5 min-w-0 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-xs font-bold text-slate-500 gap-2">
+            <span>إجمالي الطلبات</span>
+            <TrendingUp className="w-4 h-4 text-[#0B1220] shrink-0" />
           </div>
-
-          <div className="bg-[#0B0F19] text-white rounded-2xl border border-slate-800 p-4 space-y-2 min-w-0">
-            <div className="flex items-center justify-between text-xs font-semibold text-slate-300 gap-2">
-              <span>صافي أرباح التطبيق (العمولات)</span>
-              <Coins className="w-4 h-4 text-lime-400 shrink-0" />
-            </div>
-            <div className="text-xl sm:text-2xl font-extrabold text-lime-400 font-mono-num">
-              {kpis.netPlatformRevenue.toLocaleString('en-US')}{' '}
-              <span className="text-sm font-bold text-lime-200">ج.م</span>
-            </div>
-            <div className="text-[11px] text-slate-400">العمولات المحصلة + رسوم الاشتراكات</div>
+          <div className="text-2xl sm:text-3xl font-black text-[#0B1220] font-mono-num">
+            {kpis.totalOrdersCount.toLocaleString('en-US')}
           </div>
-
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 min-w-0">
-            <div className="flex items-center justify-between text-xs font-semibold text-slate-500 gap-2">
-              <span>إجمالي أرصدة محافظ الكباتن</span>
-              <Wallet className="w-4 h-4 text-slate-400 shrink-0" />
-            </div>
-            <div className="text-xl sm:text-2xl font-extrabold text-slate-900 font-mono-num">
-              {kpis.totalWalletLiquidity.toLocaleString('en-US')}{' '}
-              <span className="text-sm font-bold text-slate-500">ج.م</span>
-            </div>
-            <div className="text-[11px] text-slate-500">
-              موزعة على {drivers.length} كباتن مسجلين
-            </div>
+          <div className="text-[11px] text-slate-500 font-mono-num truncate">
+            {kpis.completedCount} مكتمل · {liveRides.length} مسجل
           </div>
+        </button>
 
-          <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-2 min-w-0">
-            <div className="flex items-center justify-between text-xs font-semibold text-slate-500 gap-2">
-              <span>الطلبات المكتملة والنشطة</span>
-              <Users className="w-4 h-4 text-slate-400 shrink-0" />
-            </div>
-            <div className="text-xl sm:text-2xl font-extrabold text-slate-900 font-mono-num">
-              {kpis.completedCount}{' '}
-              <span className="text-sm font-bold text-emerald-600">
-                {activeTripsCount > 0 ? `+ ${activeTripsCount} نشطة` : 'مكتملة'}
-              </span>
-            </div>
-            <div className="text-[11px] text-slate-500 font-mono-num">
-              منها {kpis.deliveryCount} طرود وتوصيلات أمانات
-            </div>
+        <button
+          type="button"
+          onClick={() => setAdminTab('orders')}
+          className="text-right bg-[#0B1220] text-white rounded-2xl border border-[#0B1220] p-4 space-y-1.5 min-w-0 transition-opacity hover:opacity-95 cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-xs font-bold text-slate-300 gap-2">
+            <span>الطلبات النشطة الآن</span>
+            <Car className="w-4 h-4 text-[#B5F329] shrink-0" />
           </div>
-        </section>
-      )}
+          <div className="text-2xl sm:text-3xl font-black text-[#B5F329] font-mono-num">
+            {kpis.activeOrdersCount.toLocaleString('en-US')}
+          </div>
+          <div className="text-[11px] text-slate-300 font-mono-num truncate">
+            {kpis.biddingLiveCount} تفاوض · {kpis.ongoingLiveCount} قيد التنفيذ
+          </div>
+        </button>
 
-      {/* Live Supabase Rides & Orders Feed */}
-      {(isFullAdmin || canManageWallets) && (
-        <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
-          <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="flex items-center gap-2.5 min-w-0">
-              <div className="w-9 h-9 rounded-xl bg-slate-950 text-[#B5F329] flex items-center justify-center shrink-0">
-                <Car className="w-4 h-4" />
+        <button
+          type="button"
+          onClick={() => setAdminTab('drivers')}
+          className="text-right bg-white hover:border-[#0B1220]/30 rounded-2xl border border-slate-200 p-4 space-y-1.5 min-w-0 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-xs font-bold text-slate-500 gap-2">
+            <span>عدد الكباتن</span>
+            <ShieldCheck className="w-4 h-4 text-[#0B1220] shrink-0" />
+          </div>
+          <div className="text-2xl sm:text-3xl font-black text-[#0B1220] font-mono-num">
+            {drivers.length.toLocaleString('en-US')}
+          </div>
+          <div className="text-[11px] text-slate-500 font-mono-num truncate">
+            {kpis.onlineDriversCount} متاح الآن · {kpis.verifiedDriversCount} موثق
+          </div>
+        </button>
+
+        <button
+          type="button"
+          onClick={() => setAdminTab('riders')}
+          className="text-right bg-white hover:border-[#0B1220]/30 rounded-2xl border border-slate-200 p-4 space-y-1.5 min-w-0 transition-colors cursor-pointer"
+        >
+          <div className="flex items-center justify-between text-xs font-bold text-slate-500 gap-2">
+            <span>عدد الركاب</span>
+            <Users className="w-4 h-4 text-[#0B1220] shrink-0" />
+          </div>
+          <div className="text-2xl sm:text-3xl font-black text-[#0B1220] font-mono-num">
+            {kpis.ridersCount.toLocaleString('en-US')}
+          </div>
+          <div className="text-[11px] text-slate-500 font-mono-num truncate">
+            {kpis.activeRidersCount} نشط
+            {kpis.pendingRegsCount > 0 ? ` · ${kpis.pendingRegsCount} بانتظار المراجعة` : ''}
+          </div>
+        </button>
+      </section>
+
+      {/* Primary 5-Tab Navigation Bar */}
+      <nav
+        aria-label="أقسام لوحة الإدارة"
+        className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar"
+      >
+        {visibleAdminTabs.map(({ id, label, badge, Icon }) => {
+          const isActive = adminTab === id;
+          return (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setAdminTab(id)}
+              className={`min-h-[44px] px-4 py-2 rounded-2xl text-xs font-black flex items-center gap-2 whitespace-nowrap shrink-0 cursor-pointer transition-colors border ${
+                isActive
+                  ? 'bg-[#0B1220] text-[#B5F329] border-[#0B1220] shadow-xs'
+                  : 'bg-white hover:bg-[#F8FAFC] text-[#0B1220] border-slate-200'
+              }`}
+            >
+              <Icon className="w-4 h-4 shrink-0" />
+              <span>{label}</span>
+              {typeof badge === 'number' && badge > 0 && (
+                <span
+                  className={`px-2 py-0.5 rounded-lg text-[10px] font-mono-num font-black ${
+                    isActive
+                      ? 'bg-[#B5F329] text-[#0B1220]'
+                      : 'bg-[#F8FAFC] text-[#0B1220] border border-slate-200'
+                  }`}
+                >
+                  {badge}
+                </span>
+              )}
+            </button>
+          );
+        })}
+      </nav>
+
+      {/* TAB 1: CURRENT ORDERS (الطلبات الحالية + السجل المكتمل + التنبيهات) */}
+      {adminTab === 'orders' && (
+        <div className="space-y-5">
+          {/* Live Supabase Rides & Orders Feed */}
+          <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-[#0B1220] text-[#B5F329] flex items-center justify-center shrink-0">
+                  <Car className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                    الطلبات والرحلات الحالية ({liveRides.length})
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    طلبات التفاوض المفتوحة والرحلات الجارية لحظياً من جدول rides
+                  </p>
+                </div>
               </div>
-              <div className="min-w-0">
-                <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                  الطلبات والرحلات الحية الآن ({liveRides.length})
+
+              {onRefreshData && (
+                <button
+                  type="button"
+                  onClick={onRefreshData}
+                  className="w-full sm:w-auto min-h-[40px] inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0B1220] text-xs font-bold whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>تحديث من Supabase</span>
+                </button>
+              )}
+            </div>
+
+            {liveRideActionMsg && (
+              <div className="mx-4 mt-3 p-3 rounded-2xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
+                {liveRideActionMsg}
+              </div>
+            )}
+
+            {liveRides.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                لا توجد طلبات نشطة أو قيد التفاوض حالياً في قاعدة البيانات.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-[34rem] overflow-y-auto">
+                {liveRides.map((ride) => {
+                  const statusMap: Record<TripStatus, { label: string; cls: string }> = {
+                    bidding: { label: 'قيد التفاوض', cls: 'bg-[#B5F329] text-[#0B1220]' },
+                    driver_assigned: { label: 'تم تعيين كابتن', cls: 'bg-sky-100 text-sky-900' },
+                    arrived: { label: 'الكابتن وصل', cls: 'bg-indigo-100 text-indigo-900' },
+                    in_progress: { label: 'الرحلة جارية', cls: 'bg-[#0B1220] text-[#B5F329]' },
+                    arrived_pickup: { label: 'وصل للاستلام', cls: 'bg-sky-100 text-sky-900' },
+                    picked_up: { label: 'استلم الطرد', cls: 'bg-indigo-100 text-indigo-900' },
+                    in_transit: { label: 'في الطريق', cls: 'bg-[#0B1220] text-[#B5F329]' },
+                    arrived_dropoff: { label: 'وصل للمستلم', cls: 'bg-teal-100 text-teal-900' },
+                    failed_delivery: { label: 'تعذر التسليم', cls: 'bg-rose-100 text-rose-900' },
+                    completed: { label: 'مكتملة', cls: 'bg-emerald-100 text-emerald-800' },
+                    delivered: { label: 'تم التسليم', cls: 'bg-emerald-100 text-emerald-800' },
+                    returned: { label: 'مرتجع', cls: 'bg-rose-100 text-rose-800' },
+                    cancelled: { label: 'ملغاة', cls: 'bg-slate-200 text-slate-700' },
+                  };
+                  const badge = statusMap[ride.status] || {
+                    label: ride.status,
+                    cls: 'bg-slate-100 text-slate-800',
+                  };
+                  const vehicleOpt = getVehicleOption(ride.vehicleType);
+                  const fareDisplay = ride.finalFare ?? ride.offeredFare;
+
+                  return (
+                    <div
+                      key={ride.id}
+                      className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs min-w-0 hover:bg-[#F8FAFC]/80 transition-colors"
+                    >
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className={`px-2.5 py-0.5 rounded-lg text-[10px] font-black ${badge.cls}`}>
+                            {badge.label}
+                          </span>
+                          <span className="px-2 py-0.5 rounded-lg bg-[#0B1220] text-white text-[10px] font-bold">
+                            {vehicleOpt.shortName}
+                          </span>
+                          <span className="font-black text-[#0B1220]">{ride.passengerName}</span>
+                          {ride.passengerPhone && (
+                            <span dir="ltr" className="font-mono-num text-slate-600">
+                              {ride.passengerPhone}
+                            </span>
+                          )}
+                          <span className="font-mono-num font-black text-[#0B1220] bg-[#B5F329]/30 px-2 py-0.5 rounded-lg">
+                            {fareDisplay} ج.م
+                          </span>
+                        </div>
+                        <div className="text-xs text-slate-700 break-words">
+                          من <span className="font-black text-[#0B1220]">{ride.pickupDistrict}</span> → إلى{' '}
+                          <span className="font-black text-[#0B1220]">{ride.dropoffDistrict}</span>
+                          {ride.assignedOffer?.driverName && (
+                            <span>
+                              {' '}
+                              · الكابتن:{' '}
+                              <span className="font-black text-[#0B1220]">
+                                {ride.assignedOffer.driverName}
+                              </span>
+                            </span>
+                          )}
+                        </div>
+                        <div className="text-[11px] text-slate-400 font-mono-num break-all">
+                          #{ride.id} · {ride.distanceKm} كم · {ride.createdAt}
+                        </div>
+                      </div>
+
+                      {onAdminCancelRide && (
+                        <button
+                          type="button"
+                          disabled={cancellingRideId === ride.id}
+                          onClick={async () => {
+                            setCancellingRideId(ride.id);
+                            setLiveRideActionMsg(null);
+                            try {
+                              const res = await onAdminCancelRide(ride.id);
+                              if (!res.ok && res.error) {
+                                setLiveRideActionMsg(`تعذر إلغاء الطلب #${ride.id}: ${res.error}`);
+                              }
+                            } finally {
+                              setCancellingRideId(null);
+                            }
+                          }}
+                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer shrink-0 disabled:opacity-50"
+                        >
+                          {cancellingRideId === ride.id ? 'جاري الإلغاء...' : 'إلغاء إداري'}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Completed Trips History */}
+          <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                  سجل المشاوير المكتملة ({completedTrips.length})
                 </h2>
-                <p className="text-xs text-slate-500 leading-relaxed">
-                  مربوطة مباشرة بجدول الطلبات (rides) في Supabase — تشمل طلبات التفاوض والرحلات الجارية
-                </p>
+                <p className="text-xs text-slate-500">كافة الرحلات والطرود التي تم إنهاؤها وتسويتها</p>
+              </div>
+              <div className="relative w-full sm:w-72">
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="بحث برقم الرحلة، الكابتن، الراكب..."
+                  className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
+                />
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
               </div>
             </div>
 
-            {onRefreshData && (
+            <div className="w-full overflow-x-auto">
+              <table className="w-full min-w-[700px] text-right text-xs">
+                <thead className="bg-[#F8FAFC] border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="py-3 px-4 font-bold">رقم الرحلة</th>
+                    <th className="py-3 px-3 font-bold">المسار والفئة</th>
+                    <th className="py-3 px-3 font-bold">الراكب</th>
+                    <th className="py-3 px-3 font-bold">الكابتن</th>
+                    <th className="py-3 px-3 font-bold">الأجرة</th>
+                    <th className="py-3 px-3 font-bold">ربح المنصة</th>
+                    <th className="py-3 px-4 font-bold">الدفع</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredTrips.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-500">
+                        لا توجد رحلات مكتملة مطابقة لبحثك.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredTrips.map((trip) => (
+                      <tr key={trip.id} className="hover:bg-[#F8FAFC]">
+                        <td className="py-3 px-4">
+                          <div className="font-bold font-mono-num text-[#0B1220]">#{trip.id}</div>
+                          <div className="text-[11px] text-slate-400 font-mono-num">{trip.dateTime}</div>
+                        </td>
+                        <td className="py-3 px-3">
+                          <div className="font-bold text-[#0B1220]">
+                            {trip.pickupLabel} ← {trip.dropoffLabel}
+                          </div>
+                          <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5">
+                            <VehicleIcon type={trip.vehicleType} className="w-3.5 h-3.5" />
+                            <span>{getVehicleOption(trip.vehicleType).shortName}</span>
+                            <span>·</span>
+                            <span className="font-mono-num">{trip.distanceKm} كم</span>
+                          </div>
+                        </td>
+                        <td className="py-3 px-3 font-semibold text-slate-800">{trip.passengerName}</td>
+                        <td className="py-3 px-3 font-semibold text-slate-800">{trip.driverName}</td>
+                        <td className="py-3 px-3 font-black font-mono-num text-[#0B1220]">{trip.finalFare} ج.م</td>
+                        <td className="py-3 px-3 font-black font-mono-num text-emerald-700">+{trip.platformProfit} ج.م</td>
+                        <td className="py-3 px-4 font-semibold text-slate-700">{trip.paymentMethod}</td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Operational Alerts Log */}
+          <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#0B1220] text-[#B5F329] flex items-center justify-center shrink-0">
+                  <BellRing className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                    تنبيهات التشغيل والطوارئ ({adminAlerts.filter((a) => !a.resolved).length} مفتوحة)
+                  </h2>
+                  <p className="text-xs text-slate-500">تنبيهات SOS وتعثرات التشغيل الفورية</p>
+                </div>
+              </div>
+
               <button
                 type="button"
-                onClick={onRefreshData}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-800 text-xs font-bold whitespace-nowrap cursor-pointer shrink-0"
+                onClick={onTriggerDailyDigest}
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-2xl bg-[#0B1220] hover:bg-slate-800 text-[#B5F329] text-xs font-bold whitespace-nowrap cursor-pointer shrink-0"
               >
-                <RefreshCw className="w-3.5 h-3.5" />
-                <span>تحديث من Supabase</span>
+                <span>إصدار ملخص التشغيل اليومي</span>
               </button>
-            )}
-          </div>
-
-          {liveRideActionMsg && (
-            <div className="mx-4 mt-3 p-2.5 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs font-bold">
-              {liveRideActionMsg}
             </div>
-          )}
 
-          {liveRides.length === 0 ? (
-            <div className="p-6 text-center text-xs text-slate-500">
-              لا توجد طلبات نشطة أو قيد التفاوض حالياً في قاعدة البيانات.
-            </div>
-          ) : (
-            <div className="divide-y divide-slate-100 max-h-80 overflow-y-auto">
-              {liveRides.map((ride) => {
-                const statusMap: Record<TripStatus, { label: string; cls: string }> = {
-                  bidding: { label: 'قيد التفاوض', cls: 'bg-amber-100 text-amber-900' },
-                  driver_assigned: { label: 'تم تعيين كابتن', cls: 'bg-sky-100 text-sky-900' },
-                  arrived: { label: 'الكابتن وصل', cls: 'bg-indigo-100 text-indigo-900' },
-                  in_progress: { label: 'الرحلة جارية', cls: 'bg-emerald-100 text-emerald-900' },
-                  arrived_pickup: { label: 'وصل للاستلام', cls: 'bg-sky-100 text-sky-900' },
-                  picked_up: { label: 'استلم الطرد', cls: 'bg-indigo-100 text-indigo-900' },
-                  in_transit: { label: 'في الطريق', cls: 'bg-emerald-100 text-emerald-900' },
-                  arrived_dropoff: { label: 'وصل للمستلم', cls: 'bg-teal-100 text-teal-900' },
-                  failed_delivery: { label: 'تعذر التسليم', cls: 'bg-rose-100 text-rose-900' },
-                  completed: { label: 'مكتملة', cls: 'bg-emerald-100 text-emerald-800' },
-                  delivered: { label: 'تم التسليم', cls: 'bg-emerald-100 text-emerald-800' },
-                  returned: { label: 'مرتجع', cls: 'bg-rose-100 text-rose-800' },
-                  cancelled: { label: 'ملغاة', cls: 'bg-slate-200 text-slate-700' },
-                };
-                const badge = statusMap[ride.status] || {
-                  label: ride.status,
-                  cls: 'bg-slate-100 text-slate-800',
-                };
-                const vehicleOpt = getVehicleOption(ride.vehicleType);
-                const fareDisplay = ride.finalFare ?? ride.offeredFare;
-
-                return (
+            {adminAlerts.length === 0 ? (
+              <div className="p-6 text-center text-xs text-slate-500">
+                لا توجد تنبيهات عمليات حالياً — كافة الطلبات والمحافظ تعمل بشكل طبيعي.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
+                {adminAlerts.map((alert) => (
                   <div
-                    key={ride.id}
-                    className="p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs min-w-0"
+                    key={alert.id}
+                    className={`p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
+                      alert.resolved
+                        ? 'bg-[#F8FAFC] opacity-70'
+                        : alert.priority === 'P0'
+                        ? 'bg-rose-50/70'
+                        : alert.priority === 'P1'
+                        ? 'bg-amber-50/50'
+                        : 'bg-white'
+                    }`}
                   >
                     <div className="space-y-1 min-w-0">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className={`px-2 py-0.5 rounded text-[10px] font-black ${badge.cls}`}>
-                          {badge.label}
+                        <span
+                          className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                            alert.priority === 'P0'
+                              ? 'bg-rose-600 text-white'
+                              : alert.priority === 'P1'
+                              ? 'bg-amber-400 text-[#0B1220]'
+                              : 'bg-[#0B1220] text-[#B5F329]'
+                          }`}
+                        >
+                          {alert.priority}
                         </span>
-                        <span className="px-2 py-0.5 rounded bg-slate-900 text-lime-400 text-[10px] font-black">
-                          {vehicleOpt.shortName}
-                        </span>
-                        <span className="font-black text-slate-900">{ride.passengerName}</span>
-                        {ride.passengerPhone && (
-                          <span dir="ltr" className="font-mono-num text-slate-600">
-                            {ride.passengerPhone}
-                          </span>
-                        )}
-                        <span className="font-mono-num font-black text-emerald-700">
-                          {fareDisplay} ج.م
-                        </span>
+                        <span className="text-xs font-extrabold text-[#0B1220]">{alert.title}</span>
+                        <span className="text-[11px] font-mono-num text-slate-400">{alert.createdAt}</span>
                       </div>
-                      <div className="text-[11px] text-slate-600 break-words">
-                        من <span className="font-bold text-slate-900">{ride.pickupDistrict}</span> → إلى{' '}
-                        <span className="font-bold text-slate-900">{ride.dropoffDistrict}</span>
-                        {ride.assignedOffer?.driverName && (
-                          <span>
-                            {' '}
-                            · الكابتن:{' '}
-                            <span className="font-bold text-slate-900">
-                              {ride.assignedOffer.driverName}
-                            </span>
-                          </span>
-                        )}
-                      </div>
-                      <div className="text-[10px] text-slate-400 font-mono-num break-all">
-                        ID: {ride.id} · {ride.distanceKm} كم · {ride.createdAt}
-                      </div>
+                      <p className="text-xs text-slate-600 break-words">{alert.body}</p>
                     </div>
-
-                    {onAdminCancelRide && (
-                      <button
-                        type="button"
-                        disabled={cancellingRideId === ride.id}
-                        onClick={async () => {
-                          setCancellingRideId(ride.id);
-                          setLiveRideActionMsg(null);
-                          try {
-                            const res = await onAdminCancelRide(ride.id);
-                            if (!res.ok && res.error) {
-                              setLiveRideActionMsg(`تعذر إلغاء الطلب #${ride.id}: ${res.error}`);
-                            }
-                          } finally {
-                            setCancellingRideId(null);
-                          }
-                        }}
-                        className="px-3 py-1.5 rounded-lg bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer shrink-0 disabled:opacity-50"
-                      >
-                        {cancellingRideId === ride.id ? 'جاري الإلغاء...' : 'إلغاء إداري'}
-                      </button>
-                    )}
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </section>
-      )}
-
-      {/* Admin Support Inbox Console (Rider <-> Admin & Captain <-> Admin) */}
-      {onSendAdminSupportReply && (
-        <AdminSupportInbox
-          threads={supportThreads}
-          messagesByThreadId={supportMessagesByThreadId}
-          adminName={staffProfile?.name || 'إدارة Twsilh'}
-          onSendReply={onSendAdminSupportReply}
-          onMarkThreadRead={(threadId) => onMarkSupportThreadReadByAdmin?.(threadId)}
-          onResolveThread={(threadId) => onResolveSupportThread?.(threadId)}
-          onReopenThread={(threadId) => onReopenSupportThread?.(threadId)}
-        />
-      )}
-
-      {/* Live Operations & Notification Alerts Log */}
-      <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-[#0B0F19] text-lime-400 flex items-center justify-center shrink-0">
-              <BellRing className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                سجل تنبيهات التشغيل والطوارئ ({adminAlerts.filter((a) => !a.resolved).length} مفتوحة)
-              </h2>
-              <p className="text-xs text-slate-500 leading-relaxed">
-                تنبيهات SOS العاجلة P0، تعثرات COD/OTP، وضغط المناطق (مع تجميع التكرار خلال 15 دقيقة)
-              </p>
-            </div>
-          </div>
-
-          <button
-            type="button"
-            onClick={onTriggerDailyDigest}
-            className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-lime-400 text-xs font-bold whitespace-nowrap cursor-pointer shrink-0"
-          >
-            <span>إصدار ملخص التشغيل اليومي (P3)</span>
-          </button>
-        </div>
-
-        {adminAlerts.length === 0 ? (
-          <div className="p-6 text-center text-xs text-slate-500">
-            لا توجد تنبيهات عمليات حالياً — كافة الطلبات والمحافظ تعمل بشكل طبيعي.
-          </div>
-        ) : (
-          <div className="divide-y divide-slate-100 max-h-72 overflow-y-auto">
-            {adminAlerts.map((alert) => (
-              <div
-                key={alert.id}
-                className={`p-3.5 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 ${
-                  alert.resolved
-                    ? 'bg-slate-50/70 opacity-70'
-                    : alert.priority === 'P0'
-                    ? 'bg-rose-50/70'
-                    : alert.priority === 'P1'
-                    ? 'bg-amber-50/50'
-                    : 'bg-white'
-                }`}
-              >
-                <div className="space-y-1 min-w-0">
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span
-                      className={`px-2 py-0.5 rounded text-[10px] font-black ${
-                        alert.priority === 'P0'
-                          ? 'bg-rose-600 text-white'
-                          : alert.priority === 'P1'
-                          ? 'bg-amber-400 text-slate-950'
-                          : alert.priority === 'P2'
-                          ? 'bg-slate-900 text-lime-400'
-                          : 'bg-slate-200 text-slate-700'
-                      }`}
-                    >
-                      {alert.priority}
-                    </span>
-                    <span className="text-xs font-extrabold text-slate-900 flex items-center gap-1">
-                      {alert.priority === 'P0' && (
-                        <ShieldAlert className="w-3.5 h-3.5 text-rose-600 shrink-0" />
+                    <div className="shrink-0">
+                      {alert.resolved ? (
+                        <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>تمت المعالجة</span>
+                        </span>
+                      ) : (
+                        <button
+                          type="button"
+                          onClick={() => onResolveAdminAlert(alert.id)}
+                          className="px-3 py-1.5 rounded-xl bg-[#0B1220] hover:bg-slate-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
+                        >
+                          تأكيد ومعالجة
+                        </button>
                       )}
-                      {alert.title}
-                    </span>
-                    {alert.occurrenceCount > 1 && (
-                      <span className="px-1.5 py-0.5 rounded bg-slate-900 text-amber-300 text-[10px] font-mono-num font-bold">
-                        ×{alert.occurrenceCount} تكرار
-                      </span>
-                    )}
-                    <span className="text-[11px] font-mono-num text-slate-400">
-                      {alert.createdAt}
-                    </span>
+                    </div>
                   </div>
-                  <p className="text-xs text-slate-600 leading-relaxed break-words">{alert.body}</p>
+                ))}
+              </div>
+            )}
+          </section>
+        </div>
+      )}
+
+      {/* TAB 2: CAPTAINS (الكباتن: التفعيل، التوثيق، إضافة كابتن، الشكاوى والجزاءات) */}
+      {adminTab === 'drivers' && (
+        <div className="space-y-5">
+          <section
+            id="admin-ops-section"
+            className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden"
+          >
+            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                  إدارة الكباتن ({filteredDrivers.length})
+                </h2>
+                <p className="text-xs text-slate-500 mt-0.5">
+                  توثيق الرخص، تفعيل أو إيقاف الكابتن، وشحن الرصيد السريع
+                </p>
+              </div>
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                <div className="relative w-full sm:w-64">
+                  <input
+                    type="text"
+                    value={driverSearch}
+                    onChange={(e) => setDriverSearch(e.target.value)}
+                    placeholder="بحث بالاسم، الموبايل، اللوحة..."
+                    className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
+                  />
+                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setShowAddDriver(true)}
+                  className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black whitespace-nowrap cursor-pointer shrink-0"
+                >
+                  <UserPlus className="w-4 h-4" />
+                  <span>تسجيل كابتن جديد</span>
+                </button>
+              </div>
+            </div>
+
+            <div className="w-full overflow-x-auto">
+              <table className="w-full min-w-[700px] text-right text-xs">
+                <thead className="bg-[#F8FAFC] border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="py-3 px-4 font-bold">الكابتن والمركز</th>
+                    <th className="py-3 px-3 font-bold">المركبة</th>
+                    <th className="py-3 px-3 font-bold">التوثيق</th>
+                    <th className="py-3 px-3 font-bold">الحالة</th>
+                    <th className="py-3 px-3 font-bold">الالتزام والجزاءات</th>
+                    <th className="py-3 px-3 font-bold">المحفظة</th>
+                    <th className="py-3 px-4 font-bold text-left">إجراءات</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredDrivers.length === 0 ? (
+                    <tr>
+                      <td colSpan={7} className="py-8 text-center text-slate-500">
+                        لا يوجد كباتن مطابقون للبحث.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredDrivers.map((driver) => {
+                      const belowLimit = isDriverWalletBlocked(
+                        driver.walletBalance,
+                        settings.minWalletLimit
+                      );
+                      const vehicleOpt = getVehicleOption(driver.vehicleType);
+                      const docStatus = driver.docStatus || 'verified';
+                      const isVerified = driver.isVerified ?? docStatus === 'verified';
+                      return (
+                        <tr key={driver.id} className="hover:bg-[#F8FAFC]/80 transition-colors">
+                          <td className="py-3 px-4">
+                            <div className="flex items-center gap-2.5">
+                              <CaptainAvatar
+                                avatarUrl={driver.avatarUrl}
+                                name={driver.name}
+                                size="sm"
+                                verified={isVerified}
+                                onClick={
+                                  driver.avatarUrl
+                                    ? () =>
+                                        setZoomAvatarTarget({
+                                          name: driver.name,
+                                          avatarUrl: driver.avatarUrl!,
+                                          subtitle: `${driver.phone} · ${vehicleOpt.shortName} (${driver.plateNumber})`,
+                                        })
+                                    : undefined
+                                }
+                              />
+                              <div>
+                                <div className="font-black text-[#0B1220]">{driver.name}</div>
+                                <div className="text-[11px] text-slate-500 mt-0.5">
+                                  <span className="font-mono-num">{driver.phone}</span> ·{' '}
+                                  <span>{driver.centerName}</span>
+                                </div>
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="font-bold text-[#0B1220] flex items-center gap-1.5">
+                              <VehicleIcon type={driver.vehicleType} className="w-4 h-4 text-slate-600" />
+                              <span>{vehicleOpt.shortName}</span>
+                              <span className="text-slate-400 font-normal">· {driver.carModel}</span>
+                            </div>
+                            <div className="text-[11px] text-slate-500 mt-0.5">
+                              {driver.plateNumber} · <span className="font-mono-num">{driver.completedTrips} مشوار</span>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <div className="flex flex-col items-start gap-1">
+                              <span
+                                className={`text-[11px] font-bold ${
+                                  isVerified
+                                    ? 'text-emerald-700'
+                                    : docStatus === 'rejected'
+                                    ? 'text-rose-600'
+                                    : 'text-amber-700'
+                                }`}
+                              >
+                                {isVerified
+                                  ? 'مستند موثق'
+                                  : docStatus === 'rejected'
+                                  ? 'مستند مرفوض'
+                                  : 'بانتظار التوثيق'}
+                              </span>
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                {canReviewDrivers && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setReviewDriver(driver)}
+                                    className="inline-flex items-center gap-1 text-[11px] font-bold text-[#0B1220] hover:underline cursor-pointer"
+                                  >
+                                    <Eye className="w-3 h-3" />
+                                    <span>مراجعة</span>
+                                  </button>
+                                )}
+                                {canReviewDrivers && !isVerified && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onReviewDriverDoc(driver.id, 'verified')}
+                                    className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-[10px] font-black cursor-pointer"
+                                  >
+                                    <BadgeCheck className="w-3 h-3" />
+                                    <span>توثيق</span>
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          </td>
+                          <td className="py-3 px-3">
+                            <button
+                              type="button"
+                              disabled={!canReviewDrivers}
+                              onClick={() => onToggleDriverStatus(driver.id)}
+                              className={`px-3 py-1 rounded-xl text-[11px] font-black border transition-colors ${
+                                !canReviewDrivers
+                                  ? 'opacity-60 cursor-not-allowed bg-slate-100 text-slate-600 border-slate-200'
+                                  : driver.status === 'active'
+                                  ? 'bg-[#B5F329]/25 text-[#0B1220] border-[#B5F329] hover:bg-[#B5F329]/40 cursor-pointer'
+                                  : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 cursor-pointer'
+                              }`}
+                            >
+                              {driver.status === 'active' ? 'نشط' : 'موقوف'}
+                            </button>
+                          </td>
+                          <td className="py-3 px-3">
+                            {(() => {
+                              const pts = driver.penaltyPoints ?? 0;
+                              const score = driver.reliabilityScore ?? 100;
+                              const complaints = driver.complaintsCount ?? 0;
+                              return (
+                                <div className="space-y-0.5">
+                                  <div className="font-extrabold font-mono-num text-[#0B1220]">
+                                    {score}% ·{' '}
+                                    <span className={pts > 0 ? 'text-rose-600' : 'text-emerald-700'}>
+                                      {pts} جزاء
+                                    </span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-500 font-mono-num">
+                                    شكاوى: {complaints}
+                                  </div>
+                                </div>
+                              );
+                            })()}
+                          </td>
+                          <td className="py-3 px-3">
+                            <div
+                              className={`font-black font-mono-num text-sm ${
+                                belowLimit ? 'text-rose-600' : 'text-[#0B1220]'
+                              }`}
+                            >
+                              {driver.walletBalance} ج.م
+                            </div>
+                            {belowLimit && (
+                              <div className="text-[10px] font-bold text-rose-600">تحت الحد</div>
+                            )}
+                          </td>
+                          <td className="py-3 px-4 text-left">
+                            <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                              {canManageWallets && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setTopUpDriver(driver);
+                                    setTopUpAmount(belowLimit ? 150 : 100);
+                                    setTopUpError(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-[11px] font-black whitespace-nowrap cursor-pointer"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  <span>شحن رصيد</span>
+                                </button>
+                              )}
+                              {canReviewDrivers &&
+                                ((driver.penaltyPoints ?? 0) > 0 ||
+                                  (driver.complaintsCount ?? 0) > 0 ||
+                                  driver.needsAdminReview ||
+                                  driver.accountStatus === 'suspended_review') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => onResetCaptainPenalties?.(driver.id)}
+                                    className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                                  >
+                                    <RotateCcw className="w-3 h-3" />
+                                    <span>تصفير النقاط</span>
+                                  </button>
+                                )}
+                              {canReviewDrivers && (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setManualPenaltyDriver(driver);
+                                    setManualPenaltyPoints(10);
+                                    setManualPenaltyNotes('');
+                                    setManualPenaltyError(null);
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                                >
+                                  <span>خصم نقاط</span>
+                                </button>
+                              )}
+                            </div>
+                          </td>
+                        </tr>
+                      );
+                    })
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Rider Complaints & Captain Penalty Logs */}
+          {(canReviewDrivers || isFullAdmin) && (
+            <section id="admin-complaints-section" className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+              <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
+                    <ShieldAlert className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                      شكاوى الركاب وسجل الجزاءات
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      مراجعة الشكاوى الواردة ضد الكباتن وسجل خصم النقاط
+                    </p>
+                  </div>
                 </div>
 
-                <div className="shrink-0">
-                  {alert.resolved ? (
-                    <span className="inline-flex items-center gap-1 text-xs font-bold text-emerald-700">
-                      <CheckCircle2 className="w-4 h-4" />
-                      <span>تمت المعالجة</span>
-                    </span>
+                <div className="flex items-center gap-2 text-xs flex-wrap">
+                  <span className="px-2.5 py-1 rounded-xl bg-rose-50 text-rose-700 border border-rose-200 font-bold font-mono-num">
+                    شكاوى معلقة: {riderComplaints.filter((c) => c.status === 'pending').length}
+                  </span>
+                  <span className="px-2.5 py-1 rounded-xl bg-[#F8FAFC] text-slate-700 border border-slate-200 font-bold font-mono-num">
+                    الجزاءات: {penaltyLogs.length}
+                  </span>
+                </div>
+              </div>
+
+              <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-5">
+                <div className="lg:col-span-5 min-w-0 space-y-3">
+                  <h3 className="text-xs font-extrabold text-[#0B1220]">
+                    شكاوى الركاب ({riderComplaints.length})
+                  </h3>
+
+                  {riderComplaints.length === 0 ? (
+                    <div className="p-6 rounded-2xl bg-[#F8FAFC] border border-dashed border-slate-200 text-center text-xs text-slate-500">
+                      لا توجد شكاوى مسجلة من الركاب حتى الآن.
+                    </div>
                   ) : (
-                    <button
-                      type="button"
-                      onClick={() => onResolveAdminAlert(alert.id)}
-                      className="px-3 py-1.5 rounded-lg bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold cursor-pointer whitespace-nowrap"
-                    >
-                      تأكيد ومعالجة
-                    </button>
+                    <div className="space-y-2.5 max-h-96 overflow-y-auto pl-1">
+                      {riderComplaints.map((c) => (
+                        <div
+                          key={c.id}
+                          className={`p-3.5 rounded-2xl border space-y-2 text-xs ${
+                            c.status === 'pending'
+                              ? 'bg-rose-50/70 border-rose-200'
+                              : c.status === 'penalty_applied'
+                              ? 'bg-amber-50/50 border-amber-200'
+                              : 'bg-[#F8FAFC] border-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0">
+                              <div className="font-extrabold text-[#0B1220]">ضد الكابتن: {c.captainName}</div>
+                              <div className="text-[11px] text-slate-600 mt-0.5">
+                                الراكب: {c.riderName} · #{c.orderId}
+                              </div>
+                            </div>
+                            <span
+                              className={`px-2 py-0.5 rounded-md text-[10px] font-black shrink-0 ${
+                                c.status === 'pending'
+                                  ? 'bg-rose-600 text-white'
+                                  : c.status === 'penalty_applied'
+                                  ? 'bg-amber-400 text-[#0B1220]'
+                                  : 'bg-slate-200 text-slate-700'
+                              }`}
+                            >
+                              {c.status === 'pending'
+                                ? 'قيد المراجعة'
+                                : c.status === 'penalty_applied'
+                                ? `خُصم ${c.pointsDeducted ?? 0} نقطة`
+                                : 'محفوظة'}
+                            </span>
+                          </div>
+                          <div className="px-2.5 py-1.5 rounded-xl bg-white border border-slate-200 space-y-1">
+                            <div className="font-bold text-rose-800">{c.category}</div>
+                            <p className="text-slate-700 break-words">{c.details}</p>
+                          </div>
+                          {c.status === 'pending' && canReviewDrivers && (
+                            <div className="grid grid-cols-2 gap-2 pt-1">
+                              <button
+                                type="button"
+                                onClick={() => onConfirmComplaintPenalty?.(c.id)}
+                                className="h-9 px-2 rounded-xl bg-rose-600 hover:bg-rose-500 text-white font-black cursor-pointer"
+                              >
+                                اعتماد وخصم ({settings.complaintPenaltyPoints ?? 15})
+                              </button>
+                              <button
+                                type="button"
+                                onClick={() => onDismissComplaint?.(c.id)}
+                                className="h-9 px-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer"
+                              >
+                                حفظ بدون خصم
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="lg:col-span-7 min-w-0 space-y-3">
+                  <h3 className="text-xs font-extrabold text-[#0B1220]">
+                    سجل خصم نقاط الكباتن ({penaltyLogs.length})
+                  </h3>
+
+                  {penaltyLogs.length === 0 ? (
+                    <div className="p-6 rounded-2xl bg-[#F8FAFC] border border-dashed border-slate-200 text-center text-xs text-slate-500">
+                      لا توجد نقاط جزاء مسجلة حتى الآن — التزام الكباتن 100%.
+                    </div>
+                  ) : (
+                    <div className="w-full overflow-x-auto border border-slate-200 rounded-2xl max-h-96 overflow-y-auto">
+                      <table className="w-full min-w-[460px] text-right text-xs">
+                        <thead className="bg-[#F8FAFC] border-b border-slate-200 text-slate-600 sticky top-0">
+                          <tr>
+                            <th className="py-2.5 px-3 font-bold">الكابتن</th>
+                            <th className="py-2.5 px-3 font-bold">السبب</th>
+                            <th className="py-2.5 px-3 font-bold">النقاط</th>
+                            <th className="py-2.5 px-3 font-bold">التفاصيل</th>
+                          </tr>
+                        </thead>
+                        <tbody className="divide-y divide-slate-100">
+                          {penaltyLogs.map((log) => (
+                            <tr key={log.id} className="hover:bg-[#F8FAFC]">
+                              <td className="py-2.5 px-3 font-bold text-[#0B1220]">{log.captainName}</td>
+                              <td className="py-2.5 px-3 font-semibold text-slate-800">
+                                {PENALTY_REASON_LABELS[log.reasonType] || log.reasonType}
+                              </td>
+                              <td className="py-2.5 px-3 font-black font-mono-num text-rose-600">
+                                -{log.pointsDeducted}
+                              </td>
+                              <td className="py-2.5 px-3">
+                                <div className="text-slate-700">{log.notes}</div>
+                                <div className="text-[10px] text-slate-400 font-mono-num">
+                                  {log.createdBy} · {log.createdAt}
+                                </div>
+                              </td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    </div>
                   )}
                 </div>
               </div>
-            ))}
-          </div>
-        )}
-      </section>
+            </section>
+          )}
+        </div>
+      )}
 
-      {/* Owner Manual Registration Review Queue & Immutable Audit Trail */}
+      {/* TAB 3: RIDERS & APPROVALS & TEAM & SUPPORT (الركاب والمستخدمين) */}
+      {adminTab === 'riders' && (
+        <div className="space-y-5">
+          {/* Direct Registered Riders Table */}
+          <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                  حسابات الركاب المسجلة ({riderAccounts.length})
+                </h2>
+                <p className="text-xs text-slate-500">عرض، تفعيل، أو إيقاف حسابات الركاب</p>
+              </div>
+              <div className="relative w-full sm:w-72">
+                <input
+                  type="text"
+                  value={riderSearch}
+                  onChange={(e) => setRiderSearch(e.target.value)}
+                  placeholder="بحث باسم الراكب أو رقم الموبايل..."
+                  className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
+                />
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+            </div>
+
+            {riderAccounts.length === 0 ? (
+              <div className="p-8 text-center text-xs text-slate-500">
+                لا توجد حسابات ركاب مطابقة.
+              </div>
+            ) : (
+              <div className="divide-y divide-slate-100 max-h-96 overflow-y-auto">
+                {riderAccounts.map((acc) => {
+                  const statusPill =
+                    acc.status === 'approved'
+                      ? 'bg-[#B5F329]/25 text-[#0B1220]'
+                      : acc.status === 'pending_approval'
+                      ? 'bg-amber-100 text-amber-800'
+                      : 'bg-rose-100 text-rose-800';
+                  const statusText =
+                    acc.status === 'approved'
+                      ? 'مفعل'
+                      : acc.status === 'pending_approval'
+                      ? 'قيد المراجعة'
+                      : acc.status === 'rejected'
+                      ? 'مرفوض'
+                      : 'موقوف';
+                  return (
+                    <div
+                      key={acc.id}
+                      className="p-4 sm:px-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-xs min-w-0 hover:bg-[#F8FAFC]/80"
+                    >
+                      <div className="space-y-1 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="font-black text-sm text-[#0B1220]">{acc.fullName}</span>
+                          <span dir="ltr" className="font-mono-num text-slate-600 font-bold">
+                            {acc.phone}
+                          </span>
+                          <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black ${statusPill}`}>
+                            {statusText}
+                          </span>
+                        </div>
+                        <div className="text-[11px] text-slate-400 font-mono-num">
+                          تاريخ الإنشاء: {acc.createdAt}
+                        </div>
+                      </div>
+
+                      <div className="flex items-center gap-2 shrink-0 flex-wrap">
+                        {canManageStaff && onPromoteUserToAdmin && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setPromoteTarget(acc);
+                              setPromotePermission('review_drivers');
+                            }}
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-xl bg-[#0B1220] hover:bg-slate-800 text-[#B5F329] text-xs font-black cursor-pointer"
+                          >
+                            <UserCheck className="w-3.5 h-3.5" />
+                            <span>ترقية لمشرف</span>
+                          </button>
+                        )}
+                        {onToggleAccountStatus && (
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onToggleAccountStatus(
+                                acc.id,
+                                acc.status === 'approved' ? 'suspended' : 'approved'
+                              )
+                            }
+                            className={`px-3 py-1.5 rounded-xl text-xs font-black cursor-pointer ${
+                              acc.status === 'approved'
+                                ? 'bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700'
+                                : 'bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220]'
+                            }`}
+                          >
+                            {acc.status === 'approved'
+                              ? 'إيقاف الحساب'
+                              : acc.status === 'suspended'
+                              ? 'إعادة التفعيل'
+                              : 'اعتماد وتفعيل'}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Pending Registration Review & Team Accounts */}
       <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
         <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-slate-950 text-lime-400 flex items-center justify-center shrink-0">
+            <div className="w-9 h-9 rounded-xl bg-[#0B1220] text-[#B5F329] flex items-center justify-center shrink-0">
               <Lock className="w-4 h-4" />
             </div>
             <div className="min-w-0">
@@ -1094,7 +1825,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={() => setRegTab('pending')}
                 className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
-                  regTab === 'pending' ? 'bg-slate-950 text-lime-400' : 'text-slate-600'
+                  regTab === 'pending' ? 'bg-[#0B1220] text-[#B5F329]' : 'text-slate-600'
                 }`}
               >
                 معلّق ({registrationRequests.filter((r) => r.status === 'pending_approval').length})
@@ -1123,7 +1854,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     type="button"
                     onClick={() => setRegTab('accounts')}
                     className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
-                      regTab === 'accounts' ? 'bg-slate-950 text-lime-400' : 'text-slate-600'
+                      regTab === 'accounts' ? 'bg-[#0B1220] text-[#B5F329]' : 'text-slate-600'
                     }`}
                   >
                     المستخدمين والإدارة ({accounts.length})
@@ -1132,7 +1863,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     type="button"
                     onClick={() => setRegTab('audit')}
                     className={`px-2.5 sm:px-3 py-1.5 rounded-lg text-xs font-extrabold cursor-pointer ${
-                      regTab === 'audit' ? 'bg-slate-900 text-white' : 'text-slate-600'
+                      regTab === 'audit' ? 'bg-[#0B1220] text-white' : 'text-slate-600'
                     }`}
                   >
                     سجل التدقيق ({registrationAuditLog.length})
@@ -1155,7 +1886,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setStaffError(null);
                   setShowAddStaffModal(true);
                 }}
-                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer whitespace-nowrap"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#0B1220] hover:bg-[#131C31] text-[#B5F329] text-xs font-black cursor-pointer whitespace-nowrap"
               >
                 <UserPlus className="w-4 h-4" />
                 <span>إضافة موظف / مدير جديد</span>
@@ -1201,7 +1932,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       setStaffError(null);
                       setShowAddStaffModal(true);
                     }}
-                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] text-xs font-black cursor-pointer shrink-0"
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer shrink-0"
                   >
                     <UserPlus className="w-3.5 h-3.5" />
                     <span>إضافة موظف / مدير جديد</span>
@@ -1221,7 +1952,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         key={staffAcc.id}
                         className={`p-3 rounded-xl border flex flex-col sm:flex-row sm:items-center justify-between gap-2.5 text-xs min-w-0 ${
                           isOwnerAcc
-                            ? 'bg-[#0B0F19] text-white border-slate-800'
+                            ? 'bg-[#0B1220] text-white border-white/10'
                             : 'bg-white text-slate-900 border-slate-200'
                         }`}
                       >
@@ -1230,8 +1961,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <span
                               className={`px-2 py-0.5 rounded text-[10px] font-black ${
                                 isOwnerAcc
-                                  ? 'bg-[#A6E22E] text-[#0F172A]'
-                                  : 'bg-slate-900 text-[#A6E22E]'
+                                  ? 'bg-[#B5F329] text-[#0B1220]'
+                                  : 'bg-[#0B1220] text-[#B5F329]'
                               }`}
                             >
                               {isOwnerAcc ? 'المالك (Owner)' : 'مشرف (Admin)'}
@@ -1435,7 +2166,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       >
                         <div className="space-y-1 min-w-0">
                           <div className="flex items-center gap-2 flex-wrap">
-                            <span className="px-2 py-0.5 rounded bg-slate-900 text-lime-400 text-[10px] font-black">
+                            <span className="px-2 py-0.5 rounded bg-[#0B1220] text-[#B5F329] text-[10px] font-black">
                               {acc.role === 'captain' ? 'كابتن' : 'راكب'}
                             </span>
                             <span className="font-black text-slate-900">{acc.fullName}</span>
@@ -1459,7 +2190,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 setPromoteTarget(acc);
                                 setPromotePermission('review_drivers');
                               }}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
+                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#0B1220] hover:bg-[#131C31] text-[#B5F329] text-xs font-black cursor-pointer"
                             >
                               <UserCheck className="w-3.5 h-3.5" />
                               <span>ترقية إلى مشرف</span>
@@ -1592,7 +2323,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                     approvalRequest: req,
                                   })
                                 }
-                                className="group relative w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden border-2 border-[#A6E22E] bg-slate-900 shadow-sm cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#A6E22E]"
+                                className="group relative w-16 h-16 sm:w-20 sm:h-20 rounded-2xl overflow-hidden border-2 border-[#B5F329] bg-[#0B1220] shadow-sm cursor-pointer focus:outline-none focus:ring-2 focus:ring-[#B5F329]"
                                 title="اضغط لتكبير الصورة الشخصية للكابتن"
                               >
                                 <img
@@ -1600,7 +2331,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   alt={`الصورة الشخصية للكابتن ${req.full_name}`}
                                   className="w-full h-full object-cover transition-transform duration-200 group-hover:scale-105"
                                 />
-                                <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded-md bg-[#0F172A]/85 text-[#A6E22E] text-[10px] font-black flex items-center gap-0.5">
+                                <span className="absolute bottom-1 left-1 px-1.5 py-0.5 rounded-md bg-[#0B1220]/90 text-[#B5F329] text-[10px] font-black flex items-center gap-0.5">
                                   <ZoomIn className="w-3 h-3" />
                                   <span>تكبير</span>
                                 </span>
@@ -1620,7 +2351,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 req.requested_role === 'admin'
                                   ? 'bg-rose-600 text-white'
                                   : req.requested_role === 'captain'
-                                  ? 'bg-slate-900 text-lime-400'
+                                  ? 'bg-[#0B1220] text-[#B5F329]'
                                   : 'bg-sky-100 text-sky-900'
                               }`}
                             >
@@ -1674,7 +2405,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 approvalRequest: req,
                               })
                             }
-                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#A6E22E] bg-lime-50 hover:bg-lime-100 text-[#0F172A] text-xs font-black cursor-pointer"
+                            className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg border border-[#B5F329] bg-[#B5F329]/15 hover:bg-[#B5F329]/25 text-[#0B1220] text-xs font-black cursor-pointer"
                           >
                             <ZoomIn className="w-3.5 h-3.5" />
                             <span>فحص الصورة</span>
@@ -1696,7 +2427,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <button
                               type="button"
                               onClick={() => onApproveRegistration(req.approval_request_id)}
-                              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+                              className="inline-flex items-center gap-1 px-3.5 py-1.5 rounded-lg bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer"
                             >
                               <CheckCircle2 className="w-3.5 h-3.5" />
                               <span>موافقة وتفعيل</span>
@@ -1724,10 +2455,271 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         )}
       </section>
 
-      {/* Revenue & Commission Settings + Drivers Wallet Table */}
-      <div id="admin-settings-section" className="grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6 items-start">
-        {canEditSettings && (
-          <section className="lg:col-span-4 min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
+      {onSendAdminSupportReply && (
+        <AdminSupportInbox
+          threads={supportThreads}
+          messagesByThreadId={supportMessagesByThreadId}
+          adminName={staffProfile?.name || 'إدارة Twsilh'}
+          onSendReply={onSendAdminSupportReply}
+          onMarkThreadRead={(threadId) => onMarkSupportThreadReadByAdmin?.(threadId)}
+          onResolveThread={(threadId) => onResolveSupportThread?.(threadId)}
+          onReopenThread={(threadId) => onReopenSupportThread?.(threadId)}
+        />
+      )}
+    </div>
+  )}
+
+      {/* TAB 4: WALLET TOP-UPS & LEDGER (طلبات شحن المحفظة والمحافظ المالية) */}
+      {adminTab === 'wallets' && (
+        <div className="space-y-5">
+          {/* Financial Summary Row */}
+          <section className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+            <div className="bg-[#0B1220] text-white rounded-2xl border border-[#0B1220] p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-300">
+                <span>صافي أرباح المنصة</span>
+                <Coins className="w-4 h-4 text-[#B5F329]" />
+              </div>
+              <div className="text-2xl font-black text-[#B5F329] font-mono-num">
+                {kpis.netPlatformRevenue.toLocaleString('en-US')} <span className="text-xs">ج.م</span>
+              </div>
+              <div className="text-[11px] text-slate-400">العمولات + الاشتراكات</div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-500">
+                <span>إجمالي أرصدة الكباتن</span>
+                <Wallet className="w-4 h-4 text-[#0B1220]" />
+              </div>
+              <div className="text-2xl font-black text-[#0B1220] font-mono-num">
+                {kpis.totalWalletLiquidity.toLocaleString('en-US')} <span className="text-xs">ج.م</span>
+              </div>
+              <div className="text-[11px] text-slate-500">الحد الأدنى: {settings.minWalletLimit} ج.م</div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-500">
+                <span>كباتن بحاجة لشحن</span>
+                <AlertTriangle className="w-4 h-4 text-rose-600" />
+              </div>
+              <div className="text-2xl font-black text-rose-600 font-mono-num">
+                {kpis.lowWalletDriversCount}
+              </div>
+              <div className="text-[11px] text-slate-500">أقل من الحد الأدنى المسموح</div>
+            </div>
+
+            <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-1.5">
+              <div className="flex items-center justify-between text-xs font-bold text-slate-500">
+                <span>أرقام التحويل الرسمية</span>
+                <Phone className="w-4 h-4 text-[#0B1220]" />
+              </div>
+              <div dir="ltr" className="text-lg font-black text-[#0B1220] font-mono-num text-right">
+                {settings.vodafoneCashNumber || '01022628521'}
+              </div>
+              <div className="text-[11px] text-slate-500">فودافون كاش / إنستاباي</div>
+            </div>
+          </section>
+
+          {/* Driver Wallets & Top-up Confirmation Table */}
+          <section className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                  محافظ الكباتن وتأكيد الشحن
+                </h2>
+                <p className="text-xs text-slate-500">
+                  مرتبة بالأرصدة المنخفضة أولاً — اضغط «تأكيد شحن الرصيد» بعد استلام التحويل
+                </p>
+              </div>
+              <div className="relative w-full sm:w-64">
+                <input
+                  type="text"
+                  value={driverSearch}
+                  onChange={(e) => setDriverSearch(e.target.value)}
+                  placeholder="بحث باسم الكابتن أو الموبايل..."
+                  className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
+                />
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+            </div>
+
+            <div className="w-full overflow-x-auto">
+              <table className="w-full min-w-[640px] text-right text-xs">
+                <thead className="bg-[#F8FAFC] border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="py-3 px-4 font-bold">الكابتن</th>
+                    <th className="py-3 px-3 font-bold">الموبايل</th>
+                    <th className="py-3 px-3 font-bold">الرصيد الحالي</th>
+                    <th className="py-3 px-3 font-bold">عهدة COD</th>
+                    <th className="py-3 px-4 font-bold text-left">تأكيد الشحن / التسوية</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {sortedWalletDrivers.map((driver) => {
+                    const belowLimit = isDriverWalletBlocked(
+                      driver.walletBalance,
+                      settings.minWalletLimit
+                    );
+                    return (
+                      <tr key={driver.id} className="hover:bg-[#F8FAFC]">
+                        <td className="py-3 px-4 font-black text-[#0B1220]">
+                          {driver.name}{' '}
+                          <span className="text-[11px] font-semibold text-slate-500">
+                            · {driver.centerName}
+                          </span>
+                        </td>
+                        <td dir="ltr" className="py-3 px-3 font-mono-num text-slate-700 text-right">
+                          {driver.phone}
+                        </td>
+                        <td className="py-3 px-3">
+                          <span
+                            className={`font-black font-mono-num text-sm ${
+                              belowLimit ? 'text-rose-600' : 'text-emerald-700'
+                            }`}
+                          >
+                            {driver.walletBalance} ج.م
+                          </span>
+                          {belowLimit && (
+                            <span className="mr-2 px-2 py-0.5 rounded-md bg-rose-50 text-rose-700 text-[10px] font-bold">
+                              بحاجة للشحن
+                            </span>
+                          )}
+                        </td>
+                        <td className="py-3 px-3 font-mono-num font-bold text-amber-800">
+                          {driver.codCashHeld ?? 0} ج.م
+                        </td>
+                        <td className="py-3 px-4 text-left">
+                          <div className="flex items-center justify-end gap-1.5 flex-wrap">
+                            {canManageWallets && (
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  setTopUpDriver(driver);
+                                  setTopUpAmount(belowLimit ? 150 : 100);
+                                  setTopUpError(null);
+                                }}
+                                className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black whitespace-nowrap cursor-pointer"
+                              >
+                                <Plus className="w-3.5 h-3.5" />
+                                <span>تأكيد شحن الرصيد</span>
+                              </button>
+                            )}
+                            {canManageWallets && (driver.codCashHeld ?? 0) > 0 && (
+                              <button
+                                type="button"
+                                onClick={() => onSettleDriverCod(driver.id)}
+                                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-xs font-bold whitespace-nowrap cursor-pointer"
+                              >
+                                <span>تصفير COD</span>
+                              </button>
+                            )}
+                            {canManageWallets && settings.revenueModel === 'subscription' && (
+                              <button
+                                type="button"
+                                onClick={() => onChargeSubscription(driver.id)}
+                                className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-slate-200 bg-[#F8FAFC] hover:bg-slate-100 text-[#0B1220] text-xs font-bold whitespace-nowrap cursor-pointer"
+                              >
+                                <CreditCard className="w-3.5 h-3.5" />
+                                <span>تحصيل اشتراك</span>
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          </section>
+
+          {/* Support / Top-up Receipts Inbox */}
+          {onSendAdminSupportReply && (
+            <AdminSupportInbox
+              threads={supportThreads}
+              messagesByThreadId={supportMessagesByThreadId}
+              adminName={staffProfile?.name || 'إدارة Twsilh'}
+              onSendReply={onSendAdminSupportReply}
+              onMarkThreadRead={(threadId) => onMarkSupportThreadReadByAdmin?.(threadId)}
+              onResolveThread={(threadId) => onResolveSupportThread?.(threadId)}
+              onReopenThread={(threadId) => onReopenSupportThread?.(threadId)}
+            />
+          )}
+
+          {/* Wallet Transactions Ledger */}
+          <section id="admin-ledger-section" className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
+              <div>
+                <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                  سجل حركات المحافظ والعمولات ({transactions.length})
+                </h2>
+                <p className="text-xs text-slate-500">كل عمليات الشحن، العمولات، والمكافآت الترحيبية</p>
+              </div>
+              <div className="relative w-full md:w-72">
+                <input
+                  type="text"
+                  value={searchQuery}
+                  onChange={(e) => setSearchQuery(e.target.value)}
+                  placeholder="بحث بالكابتن أو رقم العملية..."
+                  className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
+                />
+                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              </div>
+            </div>
+
+            <div className="w-full overflow-x-auto">
+              <table className="w-full min-w-[620px] text-right text-xs">
+                <thead className="bg-[#F8FAFC] border-b border-slate-200 text-slate-600">
+                  <tr>
+                    <th className="py-3 px-4 font-bold">رقم العملية</th>
+                    <th className="py-3 px-3 font-bold">التاريخ</th>
+                    <th className="py-3 px-3 font-bold">الكابتن</th>
+                    <th className="py-3 px-3 font-bold">البيان</th>
+                    <th className="py-3 px-3 font-bold">المبلغ</th>
+                    <th className="py-3 px-4 font-bold">الرصيد بعد</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-100">
+                  {filteredTransactions.length === 0 ? (
+                    <tr>
+                      <td colSpan={6} className="py-8 text-center text-slate-500">
+                        لا توجد حركات مالية مطابقة.
+                      </td>
+                    </tr>
+                  ) : (
+                    filteredTransactions.map((tx) => (
+                      <tr key={tx.id} className="hover:bg-[#F8FAFC]">
+                        <td className="py-3 px-4 font-bold font-mono-num text-[#0B1220]">#{tx.id}</td>
+                        <td className="py-3 px-3 font-mono-num text-slate-500">{tx.dateTime}</td>
+                        <td className="py-3 px-3 font-bold text-[#0B1220]">{tx.driverName}</td>
+                        <td className="py-3 px-3">
+                          <div className="font-semibold text-slate-800">{tx.label}</div>
+                          {tx.note && <div className="text-[11px] text-slate-400 mt-0.5">{tx.note}</div>}
+                        </td>
+                        <td
+                          className={`py-3 px-3 font-black font-mono-num ${
+                            tx.amount >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                          }`}
+                        >
+                          {tx.amount >= 0 ? `+${tx.amount}` : tx.amount} ج.م
+                        </td>
+                        <td className="py-3 px-4 font-black font-mono-num text-[#0B1220]">
+                          {tx.balanceAfter} ج.م
+                        </td>
+                      </tr>
+                    ))
+                  )}
+                </tbody>
+              </table>
+            </div>
+          </section>
+        </div>
+      )}
+
+      {/* TAB 5: SETTINGS (الإعدادات) */}
+      {adminTab === 'settings' && canEditSettings && (
+        <div className="space-y-5">
+          <div id="admin-settings-section" className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
+            <section className="lg:col-span-6 min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
             <div className="flex items-center gap-2 border-b border-slate-100 pb-3">
               <Settings className="w-5 h-5 text-slate-700 shrink-0" />
               <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
@@ -1740,7 +2732,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <label className="block text-xs font-bold text-slate-700">
                 نموذج احتساب ربح المنصة
               </label>
-              <div className="grid grid-cols-2 gap-2 p-1 bg-slate-100 rounded-xl">
+              <div className="grid grid-cols-2 gap-2 p-1 bg-[#F8FAFC] border border-slate-200 rounded-2xl">
                 <button
                   type="button"
                   onClick={() =>
@@ -1749,10 +2741,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       revenueModel: 'percentage' as RevenueModel,
                     }))
                   }
-                  className={`py-2 px-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  className={`py-2 px-2 rounded-xl text-xs font-black transition-colors cursor-pointer ${
                     draftSettings.revenueModel === 'percentage'
-                      ? 'bg-slate-900 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-[#0B1220] text-[#B5F329] shadow-xs'
+                      : 'text-slate-600 hover:text-[#0B1220]'
                   }`}
                 >
                   نظام النسبة المئوية (%)
@@ -1765,10 +2757,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       revenueModel: 'subscription' as RevenueModel,
                     }))
                   }
-                  className={`py-2 px-2 rounded-lg text-xs font-bold transition-colors cursor-pointer ${
+                  className={`py-2 px-2 rounded-xl text-xs font-black transition-colors cursor-pointer ${
                     draftSettings.revenueModel === 'subscription'
-                      ? 'bg-slate-900 text-white shadow-xs'
-                      : 'text-slate-600 hover:text-slate-900'
+                      ? 'bg-[#0B1220] text-[#B5F329] shadow-xs'
+                      : 'text-slate-600 hover:text-[#0B1220]'
                   }`}
                 >
                   نظام الاشتراك الثابت
@@ -1954,8 +2946,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       }
                       className={`h-11 rounded-xl border text-xs font-extrabold font-mono-num cursor-pointer transition-colors ${
                         selected
-                          ? 'bg-[#0B0F19] text-[#A6E22E] border-[#0B0F19]'
-                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                          ? 'bg-[#0B1220] text-[#B5F329] border-[#0B1220]'
+                          : 'bg-[#F8FAFC] text-slate-800 border-slate-200 hover:bg-slate-100'
                       }`}
                     >
                       {km} كم
@@ -2111,9 +3103,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <button
               type="submit"
               disabled={!canEditSettings}
-              className={`w-full h-11 rounded-xl text-sm font-black transition-colors ${
+              className={`w-full h-11 rounded-2xl text-sm font-black transition-colors ${
                 canEditSettings
-                  ? 'bg-lime-400 hover:bg-lime-300 text-slate-950 cursor-pointer'
+                  ? 'bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] cursor-pointer'
                   : 'bg-slate-200 text-slate-500 cursor-not-allowed'
               }`}
             >
@@ -2121,8 +3113,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </button>
 
             {settingsSavedMsg && (
-              <div className="p-2.5 rounded-xl bg-lime-50 border border-lime-300 text-slate-900 text-xs font-bold flex items-center gap-1.5">
-                <CheckCircle2 className="w-4 h-4 text-lime-700 shrink-0" />
+              <div className="p-2.5 rounded-xl bg-[#B5F329]/15 border border-[#B5F329]/50 text-[#0B1220] text-xs font-bold flex items-center gap-1.5">
+                <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
                 <span>تم حفظ الإعدادات وتطبيقها فوراً على كافة المشاوير والمحافظ.</span>
               </div>
             )}
@@ -2251,7 +3243,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="submit"
                   disabled={pwdBusy}
-                  className="w-full h-10 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
+                  className="w-full h-11 rounded-2xl bg-[#0B1220] hover:bg-[#131C31] text-[#B5F329] text-xs font-black cursor-pointer"
                 >
                   {pwdBusy ? 'جاري التحديث...' : 'حفظ كلمة المرور الجديدة'}
                 </button>
@@ -2259,289 +3251,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
           </section>
-        )}
 
-        {/* Drivers & Wallet Management Table */}
-        <section
-          id="admin-ops-section"
-          className={`${
-            canEditSettings ? 'lg:col-span-8' : 'lg:col-span-12'
-          } min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden`}
-        >
-          <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-            <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                إدارة كباتن كفر الشيخ والمحافظ المالية
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                شحن المحافظ، تسوية المديونيات، وتسجيل الكباتن الجدد
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => setShowAddDriver(true)}
-              className="w-full sm:w-auto inline-flex items-center justify-center gap-1.5 px-3.5 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs font-bold whitespace-nowrap cursor-pointer shrink-0"
-            >
-              <UserPlus className="w-4 h-4 text-emerald-400" />
-              <span>تسجيل كابتن جديد</span>
-            </button>
-          </div>
-
-          <div className="w-full overflow-x-auto">
-            <table className="w-full min-w-[680px] text-right text-xs">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <tr>
-                  <th className="py-3 px-4 font-bold">الكابتن والمركز</th>
-                  <th className="py-3 px-3 font-bold">الفئة والمركبة</th>
-                  <th className="py-3 px-3 font-bold">التوثيق</th>
-                  <th className="py-3 px-3 font-bold">الحالة</th>
-                  <th className="py-3 px-3 font-bold">الالتزام والجزاءات</th>
-                  <th className="py-3 px-3 font-bold">رصيد المحفظة</th>
-                  <th className="py-3 px-4 font-bold text-left">إجراء مالي</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {drivers.map((driver) => {
-                  const belowLimit = isDriverWalletBlocked(
-                    driver.walletBalance,
-                    settings.minWalletLimit
-                  );
-                  const vehicleOpt = getVehicleOption(driver.vehicleType);
-                  const docStatus = driver.docStatus || 'verified';
-                  const isVerified = driver.isVerified ?? docStatus === 'verified';
-                  return (
-                    <tr key={driver.id} className="hover:bg-slate-50/80 transition-colors">
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-2.5">
-                          <CaptainAvatar
-                            avatarUrl={driver.avatarUrl}
-                            name={driver.name}
-                            size="sm"
-                            verified={isVerified}
-                            onClick={
-                              driver.avatarUrl
-                                ? () =>
-                                    setZoomAvatarTarget({
-                                      name: driver.name,
-                                      avatarUrl: driver.avatarUrl!,
-                                      subtitle: `${driver.phone} · ${vehicleOpt.shortName} (${driver.plateNumber})`,
-                                    })
-                                : undefined
-                            }
-                          />
-                          <div>
-                            <div className="font-bold text-slate-900">{driver.name}</div>
-                            <div className="text-[11px] text-slate-500 mt-0.5">
-                              <span className="font-mono-num">{driver.phone}</span> ·{' '}
-                              <span>{driver.centerName}</span>
-                            </div>
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        <div className="font-bold text-slate-800 flex items-center gap-1.5">
-                          <VehicleIcon type={driver.vehicleType} className="w-4 h-4 text-slate-600" />
-                          <span>{vehicleOpt.shortName}</span>
-                          <span className="text-slate-400 font-normal">· {driver.carModel}</span>
-                        </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5">
-                          {driver.plateNumber} · <span className="font-mono-num">{driver.completedTrips} مشوار</span>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        <div className="flex flex-col items-start gap-1">
-                          <span
-                            className={`text-[11px] font-bold ${
-                              isVerified
-                                ? 'text-emerald-700'
-                                : docStatus === 'rejected'
-                                ? 'text-rose-600'
-                                : 'text-amber-700'
-                            }`}
-                          >
-                            {isVerified
-                              ? 'مستند موثق'
-                              : docStatus === 'rejected'
-                              ? 'مستند مرفوض'
-                              : 'بانتظار التوثيق'}
-                          </span>
-                          <div className="flex items-center gap-1.5 flex-wrap">
-                            {canReviewDrivers && (
-                              <button
-                                type="button"
-                                onClick={() => setReviewDriver(driver)}
-                                className="inline-flex items-center gap-1 text-[11px] font-bold text-slate-700 hover:text-slate-950 underline cursor-pointer"
-                              >
-                                <Eye className="w-3 h-3" />
-                                <span>مراجعة الرخصة</span>
-                              </button>
-                            )}
-                            {canReviewDrivers && !isVerified && (
-                              <button
-                                type="button"
-                                onClick={() => onReviewDriverDoc(driver.id, 'verified')}
-                                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] text-[10px] font-black cursor-pointer"
-                              >
-                                <BadgeCheck className="w-3 h-3" />
-                                <span>توثيق الكابتن</span>
-                              </button>
-                            )}
-                          </div>
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        <button
-                          type="button"
-                          disabled={!canReviewDrivers}
-                          onClick={() => onToggleDriverStatus(driver.id)}
-                          className={`px-2.5 py-1 rounded-lg text-[11px] font-bold border transition-colors ${
-                            !canReviewDrivers
-                              ? 'opacity-60 cursor-not-allowed bg-slate-100 text-slate-600 border-slate-200'
-                              : driver.status === 'active'
-                              ? 'bg-emerald-50 text-emerald-700 border-emerald-200 hover:bg-emerald-100 cursor-pointer'
-                              : 'bg-rose-50 text-rose-700 border-rose-200 hover:bg-rose-100 cursor-pointer'
-                          }`}
-                        >
-                          {driver.status === 'active' ? 'نشط' : 'موقوف'}
-                        </button>
-                      </td>
-                      <td className="py-3 px-3">
-                        {(() => {
-                          const pts = driver.penaltyPoints ?? 0;
-                          const score = driver.reliabilityScore ?? 100;
-                          const complaints = driver.complaintsCount ?? 0;
-                          const isReview =
-                            driver.needsAdminReview || driver.accountStatus === 'suspended_review';
-                          const isWarn = driver.accountStatus === 'warning';
-                          return (
-                            <div className="space-y-0.5">
-                              <div className="font-extrabold font-mono-num text-slate-900">
-                                {score}% ·{' '}
-                                <span
-                                  className={
-                                    pts >= (settings.penaltySuspendThreshold ?? 50)
-                                      ? 'text-rose-600'
-                                      : pts > 0
-                                      ? 'text-amber-700'
-                                      : 'text-emerald-700'
-                                  }
-                                >
-                                  {pts} جزاء
-                                </span>
-                              </div>
-                              <div className="text-[10px] text-slate-500 font-mono-num">
-                                شكاوى: {complaints}
-                              </div>
-                              {isReview && (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-rose-100 text-rose-800 text-[10px] font-black">
-                                  مراجعة إدارية
-                                </span>
-                              )}
-                              {!isReview && isWarn && (
-                                <span className="inline-block px-1.5 py-0.5 rounded bg-amber-100 text-amber-800 text-[10px] font-black">
-                                  تنبيه التزام
-                                </span>
-                              )}
-                            </div>
-                          );
-                        })()}
-                      </td>
-                      <td className="py-3 px-3">
-                        <div
-                          className={`font-extrabold font-mono-num text-sm ${
-                            belowLimit ? 'text-rose-600' : 'text-emerald-700'
-                          }`}
-                        >
-                          {driver.walletBalance} ج.م
-                        </div>
-                        {belowLimit && (
-                          <div className="text-[10px] font-bold text-rose-600">
-                            تحت الحد الأدنى
-                          </div>
-                        )}
-                        {(driver.codCashHeld ?? 0) > 0 && (
-                          <div className="text-[10px] font-bold text-amber-700 font-mono-num mt-0.5">
-                            عهدة COD: {driver.codCashHeld} ج.م
-                          </div>
-                        )}
-                      </td>
-                      <td className="py-3 px-4 text-left">
-                        <div className="flex items-center justify-end gap-1.5 flex-wrap">
-                          {canManageWallets && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setTopUpDriver(driver);
-                                setTopUpAmount(belowLimit ? 150 : 100);
-                                setTopUpError(null);
-                              }}
-                              className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-[11px] font-black whitespace-nowrap cursor-pointer"
-                            >
-                              <Plus className="w-3.5 h-3.5" />
-                              <span>شحن رصيد</span>
-                            </button>
-                          )}
-                          {canReviewDrivers &&
-                            ((driver.penaltyPoints ?? 0) > 0 ||
-                              (driver.complaintsCount ?? 0) > 0 ||
-                              driver.needsAdminReview ||
-                              driver.accountStatus === 'suspended_review') && (
-                              <button
-                                type="button"
-                                onClick={() => onResetCaptainPenalties?.(driver.id)}
-                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-emerald-300 bg-emerald-50 hover:bg-emerald-100 text-emerald-800 text-[11px] font-bold whitespace-nowrap cursor-pointer"
-                              >
-                                <RotateCcw className="w-3 h-3" />
-                                <span>تصفير النقاط وتفعيل</span>
-                              </button>
-                            )}
-                          {canReviewDrivers && (
-                            <button
-                              type="button"
-                              onClick={() => {
-                                setManualPenaltyDriver(driver);
-                                setManualPenaltyPoints(10);
-                                setManualPenaltyNotes('');
-                                setManualPenaltyError(null);
-                              }}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-[11px] font-bold whitespace-nowrap cursor-pointer"
-                            >
-                              <span>خصم نقاط</span>
-                            </button>
-                          )}
-                          {canManageWallets && (driver.codCashHeld ?? 0) > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => onSettleDriverCod(driver.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-bold whitespace-nowrap cursor-pointer"
-                            >
-                              <span>تصفير COD</span>
-                            </button>
-                          )}
-                          {canManageWallets && settings.revenueModel === 'subscription' && (
-                            <button
-                              type="button"
-                              onClick={() => onChargeSubscription(driver.id)}
-                              className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg border border-amber-300 bg-amber-50 hover:bg-amber-100 text-amber-900 text-[11px] font-bold whitespace-nowrap cursor-pointer"
-                            >
-                              <CreditCard className="w-3.5 h-3.5" />
-                              <span>تحصيل اشتراك</span>
-                            </button>
-                          )}
-                        </div>
-                      </td>
-                    </tr>
-                  );
-                })}
-              </tbody>
-            </table>
-          </div>
-        </section>
-      </div>
-
-      {/* Brand Logo Customization + Google Sheets Integration (Admin Only) */}
-      {canEditSettings && (
-        <section className="grid grid-cols-1 lg:grid-cols-2 gap-5 sm:gap-6">
+            {/* Brand Logo + Google Sheets in second column of Settings */}
+            <div className="lg:col-span-6 space-y-5 min-w-0">
         {/* Custom Brand Logo Card */}
         <div className="min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
           <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3 flex-wrap">
@@ -2567,7 +3279,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </div>
 
-          <div className="bg-[#0B0F19] rounded-2xl p-4 flex items-center justify-between gap-3 border border-slate-800 flex-wrap">
+          <div className="bg-[#0B1220] rounded-2xl p-4 flex items-center justify-between gap-3 border border-white/10 flex-wrap">
             <BrandLogo logoUrl={settings.brandLogoUrl} size="md" theme="dark" />
             <span className="text-[11px] text-slate-400">معاينة الترويسة الحالية</span>
           </div>
@@ -2602,7 +3314,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="submit"
                 disabled={!canEditSettings}
-                className="w-full sm:w-auto h-10 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-lime-400 text-xs font-black whitespace-nowrap cursor-pointer shrink-0"
+                className="w-full sm:w-auto h-10 px-4 rounded-xl bg-[#0B1220] hover:bg-[#131C31] text-[#B5F329] text-xs font-black whitespace-nowrap cursor-pointer shrink-0"
               >
                 تطبيق الرابط
               </button>
@@ -2633,7 +3345,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   ? 'bg-amber-50 text-amber-800 border-amber-300'
                   : gsheetSyncStatus.state === 'error'
                   ? 'bg-rose-50 text-rose-800 border-rose-300'
-                  : 'bg-lime-50 text-lime-900 border-lime-300'
+                  : 'bg-[#B5F329]/20 text-[#0B1220] border-[#B5F329]/60'
               }`}
             >
               {!effectiveGsheetUrl
@@ -2693,7 +3405,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="submit"
                 disabled={!canEditSettings || testingGsheet}
-                className="h-10 px-4 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+                className="h-10 px-4 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer"
               >
                 {testingGsheet ? 'جاري المزامنة...' : 'حفظ وربط'}
               </button>
@@ -2701,7 +3413,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 type="button"
                 onClick={handleQuickTestGsheetsNow}
                 disabled={testingGsheet}
-                className="h-10 px-4 rounded-xl bg-slate-950 hover:bg-slate-800 text-lime-400 text-xs font-black cursor-pointer inline-flex items-center gap-1.5"
+                className="h-10 px-4 rounded-xl bg-[#0B1220] hover:bg-[#131C31] text-[#B5F329] text-xs font-black cursor-pointer inline-flex items-center gap-1.5"
               >
                 <RefreshCw className={`w-3.5 h-3.5 ${testingGsheet ? 'animate-spin' : ''}`} />
                 <span>اختبار الربط والمزامنة الآن</span>
@@ -2734,16 +3446,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           </div>
 
           {showAppsScript && (
-            <div className="space-y-3 bg-slate-950 text-slate-100 rounded-xl p-3.5 sm:p-4 border border-slate-800 min-w-0">
-              <div className="space-y-1.5 text-[11px] text-slate-300 border-b border-slate-800 pb-3">
-                <p className="font-black text-lime-400">خطوات الربط السريع في 4 خطوات:</p>
+            <div className="space-y-3 bg-[#0B1220] text-slate-100 rounded-xl p-3.5 sm:p-4 border border-white/10 min-w-0">
+              <div className="space-y-1.5 text-[11px] text-slate-300 border-b border-white/10 pb-3">
+                <p className="font-black text-[#B5F329]">خطوات الربط السريع في 4 خطوات:</p>
                 <p>1. افتح ملف Google Sheet جديد ثم من القائمة العلوية اختر: الإضافات (Extensions) ← Apps Script.</p>
                 <p>2. امسح الكود الموجود والصق كود Code.gs بالأسفل ثم اضغط حفظ (Ctrl+S).</p>
                 <p>3. اضغط نشر (Deploy) ← نشر جديد (New deployment) ← اختر نوع Web app ← Execute as: Me ← Who has access: Anyone.</p>
                 <p>4. انسخ رابط Web App (/exec) والصقه في الحقل بالأعلى أو في متغير البيئة VITE_GOOGLE_SHEETS_WEBHOOK_URL.</p>
               </div>
               <div className="flex items-center justify-between gap-2 flex-wrap">
-                <span className="text-[11px] font-bold text-lime-400">
+                <span className="text-[11px] font-bold text-[#B5F329]">
                   كود Google Apps Script الكامل (Code.gs) — ينشئ الـ 7 تبويبات تلقائياً
                 </span>
                 <button
@@ -2757,9 +3469,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       // ignore
                     }
                   }}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold cursor-pointer shrink-0"
+                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-[#131C31] hover:bg-white/15 text-xs font-bold cursor-pointer shrink-0"
                 >
-                  {copiedAppsScript ? <Check className="w-3.5 h-3.5 text-lime-400" /> : <Copy className="w-3.5 h-3.5" />}
+                  {copiedAppsScript ? <Check className="w-3.5 h-3.5 text-[#B5F329]" /> : <Copy className="w-3.5 h-3.5" />}
                   <span>{copiedAppsScript ? 'تم النسخ' : 'نسخ Code.gs'}</span>
                 </button>
               </div>
@@ -2772,385 +3484,219 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
           )}
         </div>
-      </section>
-      )}
-
-      {/* Rider Complaints & Captain Penalty Logs */}
-      {(canReviewDrivers || isFullAdmin) && (
-      <section id="admin-complaints-section" className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-rose-100 text-rose-700 flex items-center justify-center shrink-0">
-              <ShieldAlert className="w-5 h-5" />
-            </div>
-            <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                شكاوى الركاب وسجل خصم نقاط الكباتن
-              </h2>
-              <p className="text-xs text-slate-500 mt-0.5">
-                مراجعة شكاوى الركاب، اعتماد أو حفظ الشكوى، ومتابعة سجل نقاط الجزاء والتزام الكباتن
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 text-xs flex-wrap">
-            <span className="px-2.5 py-1 rounded-lg bg-rose-50 text-rose-700 border border-rose-200 font-bold font-mono-num">
-              شكاوى معلقة: {riderComplaints.filter((c) => c.status === 'pending').length}
-            </span>
-            <span className="px-2.5 py-1 rounded-lg bg-slate-100 text-slate-700 border border-slate-200 font-bold font-mono-num">
-              سجل الجزاءات: {penaltyLogs.length}
-            </span>
           </div>
         </div>
 
-        <div className="p-4 sm:p-5 grid grid-cols-1 lg:grid-cols-12 gap-5 sm:gap-6">
-          {/* Rider Complaints Queue */}
-          <div className="lg:col-span-5 min-w-0 space-y-3">
-            <h3 className="text-xs font-extrabold text-slate-800">
-              شكاوى الركاب الواردة ({riderComplaints.length})
-            </h3>
-
-            {riderComplaints.length === 0 ? (
-              <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-center text-xs text-slate-500">
-                لا توجد شكاوى مسجلة من الركاب حتى الآن.
+          {/* Architecture Schema & Guard Self-Test Console */}
+          <section className="w-full min-w-0 bg-[#0B1220] text-white rounded-2xl border border-white/10 overflow-hidden">
+            <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#B5F329] text-[#0B1220] flex items-center justify-center shrink-0">
+                  <Database className="w-4 h-4" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-black text-white">
+                    مختبر الحماية، الجداول، واختبارات المحرك
+                  </h2>
+                  <p className="text-xs text-slate-400">
+                    أدوات المطورين وفحص البنية البرمجية
+                  </p>
+                </div>
               </div>
-            ) : (
-              <div className="space-y-2.5 max-h-96 overflow-y-auto pl-1">
-                {riderComplaints.map((c) => (
-                  <div
-                    key={c.id}
-                    className={`p-3.5 rounded-xl border space-y-2 text-xs ${
-                      c.status === 'pending'
-                        ? 'bg-rose-50/70 border-rose-200'
-                        : c.status === 'penalty_applied'
-                        ? 'bg-amber-50/50 border-amber-200'
-                        : 'bg-slate-50 border-slate-200'
-                    }`}
-                  >
-                    <div className="flex items-start justify-between gap-2">
-                      <div className="min-w-0">
-                        <div className="font-extrabold text-slate-900">
-                          ضد الكابتن: {c.captainName}
-                        </div>
-                        <div className="text-[11px] text-slate-600 mt-0.5">
-                          الراكب: {c.riderName} · طلب{' '}
-                          <span className="font-mono-num font-bold">#{c.orderId}</span>
-                        </div>
-                      </div>
-                      <span
-                        className={`px-2 py-0.5 rounded-md text-[10px] font-black shrink-0 ${
-                          c.status === 'pending'
-                            ? 'bg-rose-600 text-white'
-                            : c.status === 'penalty_applied'
-                            ? 'bg-amber-500 text-slate-950'
-                            : 'bg-slate-200 text-slate-700'
-                        }`}
-                      >
-                        {c.status === 'pending'
-                          ? 'قيد المراجعة'
-                          : c.status === 'penalty_applied'
-                          ? `خُصم ${c.pointsDeducted ?? 0} نقطة`
-                          : 'محفوظة بدون خصم'}
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  disabled={runningTests}
+                  onClick={async () => {
+                    setShowEngineLab(true);
+                    setRunningTests(true);
+                    const res = await runNotificationAndGateSuite();
+                    setSelfTestResults(res);
+                    setRunningTests(false);
+                  }}
+                  className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer"
+                >
+                  <FlaskConical className="w-4 h-4" />
+                  <span>{runningTests ? 'جاري الفحص...' : 'تشغيل اختبارات المحرك'}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowEngineLab((v) => !v)}
+                  className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 text-xs font-bold cursor-pointer"
+                >
+                  {showEngineLab ? 'إخفاء التفاصيل' : 'عرض التفاصيل'}
+                </button>
+              </div>
+            </div>
+
+            {showEngineLab && (
+              <div className="border-t border-white/10 p-4 sm:p-5 space-y-5 min-w-0">
+                {selfTestResults && (
+                  <div className="space-y-2 min-w-0">
+                    <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
+                      <span className="font-black text-[#B5F329]">نتائج الاختبارات:</span>
+                      <span className="font-mono-num text-slate-300">
+                        {selfTestResults.filter((r) => r.passed).length} / {selfTestResults.length} PASSED
                       </span>
                     </div>
-
-                    <div className="px-2.5 py-1.5 rounded-lg bg-white border border-slate-200 space-y-1">
-                      <div className="font-bold text-rose-800">{c.category}</div>
-                      <p className="text-slate-700 leading-relaxed break-words">{c.details}</p>
-                    </div>
-
-                    <div className="flex items-center justify-between gap-2 text-[10px] text-slate-500 font-mono-num flex-wrap">
-                      <span>{c.createdAt}</span>
-                      {c.reviewedBy && <span>مراجعة: {c.reviewedBy}</span>}
-                    </div>
-
-                    {c.status === 'pending' && canReviewDrivers && (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 pt-1">
-                        <button
-                          type="button"
-                          onClick={() => onConfirmComplaintPenalty?.(c.id)}
-                          className="h-9 px-2 rounded-lg bg-rose-600 hover:bg-rose-500 text-white font-black cursor-pointer transition-colors"
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
+                      {selfTestResults.map((r) => (
+                        <div
+                          key={r.id}
+                          className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-2 min-w-0 ${
+                            r.passed
+                              ? 'border-emerald-500/40 bg-emerald-950/20 text-emerald-200'
+                              : 'border-rose-500/50 bg-rose-950/30 text-rose-200'
+                          }`}
                         >
-                          اعتماد وخصم ({settings.complaintPenaltyPoints ?? 15} نقطة)
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => onDismissComplaint?.(c.id)}
-                          className="h-9 px-2 rounded-lg border border-slate-300 bg-white hover:bg-slate-100 text-slate-700 font-bold cursor-pointer transition-colors"
-                        >
-                          حفظ بدون خصم
-                        </button>
-                      </div>
-                    )}
+                          <span dir="ltr" className="text-[11px] leading-snug break-words min-w-0">
+                            {r.name}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded font-mono-num text-[10px] font-black shrink-0 ${
+                              r.passed ? 'bg-[#B5F329] text-[#0B1220]' : 'bg-rose-600 text-white'
+                            }`}
+                          >
+                            {r.passed ? 'PASS' : 'FAIL'}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
                   </div>
-                ))}
-              </div>
-            )}
-          </div>
+                )}
 
-          {/* Captain Penalty Logs Table */}
-          <div className="lg:col-span-7 min-w-0 space-y-3">
-            <h3 className="text-xs font-extrabold text-slate-800">
-              سجل خصم نقاط الكباتن ({penaltyLogs.length})
-            </h3>
-
-            {penaltyLogs.length === 0 ? (
-              <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-200 text-center text-xs text-slate-500">
-                لا توجد نقاط جزاء مسجلة حتى الآن — التزام الكباتن 100%.
-              </div>
-            ) : (
-              <div className="w-full overflow-x-auto border border-slate-200 rounded-xl max-h-96 overflow-y-auto">
-                <table className="w-full min-w-[460px] text-right text-xs">
-                  <thead className="bg-slate-50 border-b border-slate-200 text-slate-600 sticky top-0">
-                    <tr>
-                      <th className="py-2.5 px-3 font-bold">الكابتن</th>
-                      <th className="py-2.5 px-3 font-bold">سبب الجزاء</th>
-                      <th className="py-2.5 px-3 font-bold">النقاط</th>
-                      <th className="py-2.5 px-3 font-bold">التفاصيل والمنفّذ</th>
-                    </tr>
-                  </thead>
-                  <tbody className="divide-y divide-slate-100">
-                    {penaltyLogs.map((log) => (
-                      <tr key={log.id} className="hover:bg-slate-50">
-                        <td className="py-2.5 px-3">
-                          <div className="font-bold text-slate-900">{log.captainName}</div>
-                          {log.orderId && (
-                            <div className="text-[10px] text-slate-500 font-mono-num">
-                              طلب #{log.orderId}
-                            </div>
-                          )}
-                        </td>
-                        <td className="py-2.5 px-3 font-semibold text-slate-800">
-                          {PENALTY_REASON_LABELS[log.reasonType] || log.reasonType}
-                        </td>
-                        <td className="py-2.5 px-3 font-extrabold font-mono-num text-rose-600">
-                          -{log.pointsDeducted}
-                        </td>
-                        <td className="py-2.5 px-3">
-                          <div className="text-slate-700">{log.notes}</div>
-                          <div className="text-[10px] text-slate-400 font-mono-num mt-0.5">
-                            بواسطة: {log.createdBy} · {log.createdAt}
-                          </div>
-                        </td>
-                      </tr>
-                    ))}
-                  </tbody>
-                </table>
-              </div>
-            )}
-          </div>
-        </div>
-      </section>
-      )}
-
-      {/* Financial Transactions & Trips Ledger */}
-      {(canManageWallets || isFullAdmin) && (
-      <section id="admin-ledger-section" className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
-        <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
-          <div className="grid grid-cols-2 sm:inline-flex items-center gap-1 p-1 bg-slate-100 rounded-xl w-full md:w-fit">
-            <button
-              type="button"
-              onClick={() => setLedgerTab('trips')}
-              className={`px-2.5 sm:px-4 py-2 rounded-lg text-[11px] sm:text-xs font-bold transition-colors cursor-pointer text-center ${
-                ledgerTab === 'trips'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              سجل المشاوير المنفذة ({completedTrips.length})
-            </button>
-            <button
-              type="button"
-              onClick={() => setLedgerTab('wallet')}
-              className={`px-2.5 sm:px-4 py-2 rounded-lg text-[11px] sm:text-xs font-bold transition-colors cursor-pointer text-center ${
-                ledgerTab === 'wallet'
-                  ? 'bg-white text-slate-900 shadow-xs'
-                  : 'text-slate-600 hover:text-slate-900'
-              }`}
-            >
-              سجل حركات المحفظة والعمولات ({transactions.length})
-            </button>
-          </div>
-
-          <div className="relative w-full md:w-72">
-            <input
-              type="text"
-              value={searchQuery}
-              onChange={(e) => setSearchQuery(e.target.value)}
-              placeholder="بحث برقم الرحلة، الكابتن، المركز..."
-              className="w-full h-10 pr-9 pl-3 rounded-xl border border-slate-200 bg-slate-50 text-xs focus:outline-none focus:border-slate-900"
-            />
-            <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-          </div>
-        </div>
-
-        {ledgerTab === 'trips' ? (
-          <div className="w-full overflow-x-auto">
-            <table className="w-full min-w-[720px] text-right text-xs">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <tr>
-                  <th className="py-3 px-4 font-bold">رقم الرحلة والتاريخ</th>
-                  <th className="py-3 px-3 font-bold">المسار والفئة</th>
-                  <th className="py-3 px-3 font-bold">الراكب</th>
-                  <th className="py-3 px-3 font-bold">الكابتن</th>
-                  <th className="py-3 px-3 font-bold">الأجرة النهائية</th>
-                  <th className="py-3 px-3 font-bold">نسبة العمولة</th>
-                  <th className="py-3 px-3 font-bold">ربح التطبيق</th>
-                  <th className="py-3 px-4 font-bold">الدفع</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredTrips.length === 0 ? (
-                  <tr>
-                    <td colSpan={8} className="py-8 text-center text-slate-500">
-                      لا توجد رحلات مطابقة لبحثك.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredTrips.map((trip) => (
-                    <tr key={trip.id} className="hover:bg-slate-50/80">
-                      <td className="py-3 px-4">
-                        <div className="flex items-center gap-1.5">
-                          <span className="font-bold font-mono-num text-slate-900">#{trip.id}</span>
-                          {trip.serviceType === 'delivery' && (
-                            <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded bg-amber-100 text-amber-900 text-[10px] font-extrabold">
-                              <Package className="w-3 h-3" />
-                              <span>طرد</span>
+                <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+                  <div className="space-y-2 min-w-0">
+                    <h3 className="text-xs font-black text-[#B5F329]">
+                      طوابير المعالجة (Redis / BullMQ)
+                    </h3>
+                    <div className="space-y-2">
+                      {QUEUE_TOPOLOGY_SPEC.map((q) => (
+                        <div
+                          key={q.name}
+                          className="p-3 rounded-xl bg-[#131C31] border border-white/10 space-y-1 text-xs min-w-0"
+                        >
+                          <div className="flex items-center justify-between gap-2 flex-wrap">
+                            <span dir="ltr" className="font-mono-num font-black text-white break-all">
+                              {q.name}
                             </span>
-                          )}
+                            <span className="font-mono-num text-[11px] text-[#B5F329]">
+                              concurrency: {q.concurrency}
+                            </span>
+                          </div>
+                          <div dir="ltr" className="text-[11px] text-amber-300 font-mono-num break-words">
+                            {q.windowOrSla}
+                          </div>
+                          <div className="text-[11px] text-slate-400">{q.purpose}</div>
                         </div>
-                        <div className="text-[11px] text-slate-400 font-mono-num">
-                          {trip.dateTime}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3">
-                        <div className="font-semibold text-slate-800">
-                          {trip.pickupLabel} ← {trip.dropoffLabel}
-                        </div>
-                        <div className="text-[11px] text-slate-500 mt-0.5 flex items-center gap-1.5 flex-wrap">
-                          <VehicleIcon type={trip.vehicleType} className="w-3.5 h-3.5" />
-                          <span>{getVehicleOption(trip.vehicleType).shortName}</span>
-                          <span>·</span>
-                          <span className="font-mono-num">{trip.distanceKm} كم</span>
-                          {trip.serviceType === 'delivery' && Boolean(trip.codAmount) && (
-                            <>
-                              <span>·</span>
-                              <span className="font-bold text-amber-700 font-mono-num">
-                                COD {trip.codAmount} ج.م
-                              </span>
-                            </>
-                          )}
-                        </div>
-                      </td>
-                      <td className="py-3 px-3 font-semibold text-slate-800">
-                        {trip.passengerName}
-                      </td>
-                      <td className="py-3 px-3 font-semibold text-slate-800">
-                        {trip.driverName}
-                      </td>
-                      <td className="py-3 px-3 font-extrabold font-mono-num text-slate-900">
-                        {trip.finalFare} ج.م
-                      </td>
-                      <td className="py-3 px-3 font-mono-num text-slate-600">
-                        {trip.revenueModel === 'percentage'
-                          ? `${trip.commissionRate}%`
-                          : 'اشتراك ثابت'}
-                      </td>
-                      <td className="py-3 px-3 font-extrabold font-mono-num text-emerald-700">
-                        +{trip.platformProfit} ج.م
-                      </td>
-                      <td className="py-3 px-4 font-semibold text-slate-700">
-                        {trip.paymentMethod}
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        ) : (
-          <div className="w-full overflow-x-auto">
-            <table className="w-full min-w-[620px] text-right text-xs">
-              <thead className="bg-slate-50 border-b border-slate-200 text-slate-600">
-                <tr>
-                  <th className="py-3 px-4 font-bold">رقم العملية</th>
-                  <th className="py-3 px-3 font-bold">التاريخ والوقت</th>
-                  <th className="py-3 px-3 font-bold">الكابتن</th>
-                  <th className="py-3 px-3 font-bold">البيان والمرجع</th>
-                  <th className="py-3 px-3 font-bold">المبلغ</th>
-                  <th className="py-3 px-4 font-bold">الرصيد بعد العملية</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-100">
-                {filteredTransactions.length === 0 ? (
-                  <tr>
-                    <td colSpan={6} className="py-8 text-center text-slate-500">
-                      لا توجد حركات مالية مطابقة.
-                    </td>
-                  </tr>
-                ) : (
-                  filteredTransactions.map((tx) => (
-                    <tr key={tx.id} className="hover:bg-slate-50/80">
-                      <td className="py-3 px-4 font-bold font-mono-num text-slate-900">
-                        #{tx.id}
-                      </td>
-                      <td className="py-3 px-3 font-mono-num text-slate-500">{tx.dateTime}</td>
-                      <td className="py-3 px-3 font-bold text-slate-800">{tx.driverName}</td>
-                      <td className="py-3 px-3">
-                        <div className="font-semibold text-slate-800">{tx.label}</div>
-                        {tx.note && (
-                          <div className="text-[11px] text-slate-400 mt-0.5">{tx.note}</div>
-                        )}
-                      </td>
-                      <td
-                        className={`py-3 px-3 font-extrabold font-mono-num ${
-                          tx.amount >= 0 ? 'text-emerald-700' : 'text-rose-600'
-                        }`}
+                      ))}
+                    </div>
+                  </div>
+
+                  <div className="space-y-2 min-w-0">
+                    <div className="flex items-center justify-between gap-2 flex-wrap">
+                      <h3 className="text-xs font-black text-[#B5F329]">PostgreSQL Schema DDL</h3>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await navigator.clipboard.writeText(SQL_SCHEMA_DDL);
+                            setCopiedSchemaDdl(true);
+                            setTimeout(() => setCopiedSchemaDdl(false), 2500);
+                          } catch {
+                            // ignore
+                          }
+                        }}
+                        className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/15 text-xs font-bold cursor-pointer shrink-0"
                       >
-                        {tx.amount >= 0 ? `+${tx.amount}` : tx.amount} ج.م
-                      </td>
-                      <td className="py-3 px-4 font-bold font-mono-num text-slate-900">
-                        {tx.balanceAfter} ج.م
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
-        )}
-      </section>
+                        {copiedSchemaDdl ? (
+                          <Check className="w-3.5 h-3.5 text-[#B5F329]" />
+                        ) : (
+                          <Copy className="w-3.5 h-3.5" />
+                        )}
+                        <span>{copiedSchemaDdl ? 'تم النسخ' : 'نسخ SQL'}</span>
+                      </button>
+                    </div>
+                    <pre
+                      dir="ltr"
+                      className="w-full max-w-full p-3 rounded-xl bg-[#070B14] border border-white/10 text-[10px] leading-relaxed text-slate-300 font-mono-num max-h-72 overflow-auto"
+                    >
+                      {SQL_SCHEMA_DDL}
+                    </pre>
+                  </div>
+                </div>
+
+                <div className="space-y-2 pt-2 border-t border-white/10 min-w-0">
+                  <div className="flex items-center justify-between gap-2 flex-wrap">
+                    <h3 className="text-xs font-black text-[#B5F329]">
+                      Supabase Production Row-Level Security (RLS)
+                    </h3>
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await navigator.clipboard.writeText(SUPABASE_PRODUCTION_RLS_SQL);
+                          setCopiedRlsSql(true);
+                          setTimeout(() => setCopiedRlsSql(false), 2500);
+                        } catch {
+                          // ignore
+                        }
+                      }}
+                      className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer"
+                    >
+                      {copiedRlsSql ? (
+                        <Check className="w-3.5 h-3.5" />
+                      ) : (
+                        <Copy className="w-3.5 h-3.5" />
+                      )}
+                      <span>{copiedRlsSql ? 'تم نسخ سياسات RLS' : 'نسخ Supabase RLS SQL'}</span>
+                    </button>
+                  </div>
+                  <pre
+                    dir="ltr"
+                    className="p-3 rounded-xl bg-[#070B14] border border-white/10 text-[10px] leading-relaxed text-emerald-200 font-mono-num max-h-64 overflow-auto"
+                  >
+                    {SUPABASE_PRODUCTION_RLS_SQL}
+                  </pre>
+                </div>
+              </div>
+            )}
+          </section>
+        </div>
       )}
 
       {/* Top-up Modal */}
       {topUpDriver && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+        <div className="fixed inset-0 z-50 bg-[#0B1220]/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-4 sm:p-5 space-y-4 border border-slate-200 shadow-2xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
-                <ArrowDownUp className="w-5 h-5 text-emerald-600" />
-                <h3 className="text-base font-extrabold text-slate-900">
+                <div className="w-8 h-8 rounded-xl bg-[#0B1220] text-[#B5F329] flex items-center justify-center">
+                  <ArrowDownUp className="w-4 h-4" />
+                </div>
+                <h3 className="text-base font-black text-[#0B1220]">
                   شحن رصيد / تسوية محفظة
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setTopUpDriver(null)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                className="p-1.5 rounded-xl hover:bg-slate-100 text-slate-500 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            <div className="bg-slate-50 rounded-xl p-3 flex items-center justify-between text-xs border border-slate-200">
+            <div className="bg-[#F8FAFC] rounded-2xl p-3 flex items-center justify-between text-xs border border-slate-200">
               <div>
-                <div className="font-bold text-slate-900">كابتن {topUpDriver.name}</div>
+                <div className="font-black text-[#0B1220]">كابتن {topUpDriver.name}</div>
                 <div className="text-slate-500 font-mono-num">{topUpDriver.phone}</div>
               </div>
               <div className="text-left">
                 <div className="text-slate-500">الرصيد الحالي</div>
                 <div
-                  className={`font-extrabold font-mono-num text-sm ${
+                  className={`font-black font-mono-num text-sm ${
                     isDriverWalletBlocked(topUpDriver.walletBalance, settings.minWalletLimit)
                       ? 'text-rose-600'
                       : 'text-emerald-700'
@@ -3163,7 +3709,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <form onSubmit={handleConfirmTopUp} className="space-y-4">
               <div className="space-y-2">
-                <label className="block text-xs font-bold text-slate-700">
+                <label className="block text-xs font-bold text-[#0B1220]">
                   مبلغ الشحن (ج.م)
                 </label>
                 <div className="grid grid-cols-4 gap-2">
@@ -3175,10 +3721,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setTopUpAmount(amt);
                         setTopUpError(null);
                       }}
-                      className={`h-9 rounded-lg border text-xs font-extrabold font-mono-num cursor-pointer ${
+                      className={`h-9 rounded-xl border text-xs font-black font-mono-num cursor-pointer transition-colors ${
                         topUpAmount === amt
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-white border-slate-200 text-slate-700 hover:bg-slate-50'
+                          ? 'bg-[#0B1220] text-[#B5F329] border-[#0B1220]'
+                          : 'bg-[#F8FAFC] border-slate-200 text-[#0B1220] hover:bg-slate-100'
                       }`}
                     >
                       +{amt}
@@ -3197,7 +3743,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     setTopUpAmount(safeVal);
                     if (safeVal > 0) setTopUpError(null);
                   }}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 font-mono-num font-extrabold text-slate-900 focus:outline-none focus:border-emerald-500"
+                  className="w-full h-11 px-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] font-mono-num font-black text-[#0B1220] focus:outline-none focus:border-[#0B1220]"
                 />
                 {topUpError && (
                   <p className="text-[11px] font-bold text-rose-600">{topUpError}</p>
@@ -3205,11 +3751,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-slate-700">طريقة الدفع</label>
+                <label className="block text-xs font-bold text-[#0B1220]">طريقة الدفع</label>
                 <select
                   value={topUpMethod}
                   onChange={(e) => setTopUpMethod(e.target.value as TopUpMethod)}
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-900"
+                  className="w-full h-11 px-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs font-bold text-[#0B1220]"
                 >
                   <option value="إنستاباي">إنستاباي (InstaPay)</option>
                   <option value="فودافون كاش">فودافون كاش</option>
@@ -3219,7 +3765,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="space-y-1.5">
-                <label className="block text-xs font-bold text-slate-700">
+                <label className="block text-xs font-bold text-[#0B1220]">
                   ملاحظة أو رقم مرجعي (اختياري)
                 </label>
                 <input
@@ -3227,16 +3773,16 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   value={topUpNote}
                   onChange={(e) => setTopUpNote(e.target.value)}
                   placeholder="مثال: تحويل إنستاباي رقم 4581..."
-                  className="w-full h-10 px-3 rounded-xl border border-slate-200 text-xs"
+                  className="w-full h-10 px-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
                 />
               </div>
 
-              <div className="flex items-center justify-between text-xs bg-emerald-50 border border-emerald-200 text-emerald-900 rounded-xl px-3 py-2.5">
-                <span className="flex items-center gap-1.5 font-semibold">
-                  <ShieldCheck className="w-4 h-4 text-emerald-600" />
+              <div className="flex items-center justify-between text-xs bg-[#B5F329]/15 border border-[#B5F329]/60 text-[#0B1220] rounded-2xl px-3.5 py-2.5">
+                <span className="flex items-center gap-1.5 font-bold">
+                  <ShieldCheck className="w-4 h-4 text-[#0B1220]" />
                   الرصيد الجديد المتوقع:
                 </span>
-                <span className="font-extrabold font-mono-num text-sm">
+                <span className="font-black font-mono-num text-sm">
                   {Math.round(
                     (Number(topUpDriver.walletBalance) +
                       (Number.isFinite(Number(topUpAmount)) && Number(topUpAmount) > 0
@@ -3251,14 +3797,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
                   type="submit"
-                  className="h-11 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-sm font-bold cursor-pointer"
+                  className="h-11 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-sm font-black cursor-pointer"
                 >
                   تأكيد الشحن
                 </button>
                 <button
                   type="button"
                   onClick={() => setTopUpDriver(null)}
-                  className="h-11 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-sm font-bold cursor-pointer"
+                  className="h-11 rounded-2xl border border-slate-200 bg-[#F8FAFC] hover:bg-slate-100 text-slate-700 text-sm font-bold cursor-pointer"
                 >
                   إلغاء
                 </button>
@@ -3270,19 +3816,21 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
       {/* Driver Registration Modal */}
       {showAddDriver && (
-        <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+        <div className="fixed inset-0 z-50 bg-[#0B1220]/70 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
           <div className="bg-white rounded-2xl max-w-md w-full p-4 sm:p-5 space-y-4 border border-slate-200 shadow-2xl max-h-[90dvh] overflow-y-auto">
             <div className="flex items-center justify-between border-b border-slate-100 pb-3">
               <div className="flex items-center gap-2">
-                <UserPlus className="w-5 h-5 text-emerald-600" />
-                <h3 className="text-base font-extrabold text-slate-900">
+                <div className="w-8 h-8 rounded-xl bg-[#0B1220] text-[#B5F329] flex items-center justify-center">
+                  <UserPlus className="w-4 h-4" />
+                </div>
+                <h3 className="text-base font-black text-[#0B1220]">
                   تسجيل كابتن جديد في كفر الشيخ
                 </h3>
               </div>
               <button
                 type="button"
                 onClick={() => setShowAddDriver(false)}
-                className="p-1.5 rounded-lg hover:bg-slate-100 text-slate-500 cursor-pointer"
+                className="p-1.5 rounded-xl hover:bg-slate-100 text-slate-500 cursor-pointer"
               >
                 <X className="w-4 h-4" />
               </button>
@@ -3290,7 +3838,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <form onSubmit={handleRegisterSubmit} className="space-y-3">
               <div>
-                <label className="block text-xs font-bold text-slate-700 mb-1.5">
+                <label className="block text-xs font-bold text-[#0B1220] mb-1.5">
                   فئة المركبة
                 </label>
                 <div className="grid grid-cols-3 gap-2">
@@ -3299,14 +3847,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       key={v.id}
                       type="button"
                       onClick={() => setRegVehicleType(v.id)}
-                      className={`p-2.5 rounded-xl border text-center flex flex-col items-center gap-1 cursor-pointer transition-colors ${
+                      className={`p-2.5 rounded-2xl border text-center flex flex-col items-center gap-1 cursor-pointer transition-colors ${
                         regVehicleType === v.id
-                          ? 'bg-slate-900 text-white border-slate-900'
-                          : 'bg-slate-50 text-slate-800 border-slate-200 hover:bg-slate-100'
+                          ? 'bg-[#0B1220] text-[#B5F329] border-[#0B1220]'
+                          : 'bg-[#F8FAFC] text-[#0B1220] border-slate-200 hover:bg-slate-100'
                       }`}
                     >
                       <VehicleIcon type={v.id} className="w-5 h-5" />
-                      <span className="text-xs font-bold">{v.shortName}</span>
+                      <span className="text-xs font-black">{v.shortName}</span>
                     </button>
                   ))}
                 </div>
@@ -3392,7 +3940,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               {settings.welcomeBonus > 0 && (
-                <div className="p-2.5 rounded-xl bg-slate-950 text-lime-400 text-xs font-bold text-center">
+                <div className="p-2.5 rounded-xl bg-[#0B1220] text-[#B5F329] text-xs font-bold text-center">
                   سيتم إضافة {settings.welcomeBonus} ج.م رصيد ترحيبي مجاني فور التسجيل
                 </div>
               )}
@@ -3400,7 +3948,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <div className="grid grid-cols-2 gap-2 pt-1">
                 <button
                   type="submit"
-                  className="h-11 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-sm font-black cursor-pointer"
+                  className="h-11 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-sm font-black cursor-pointer"
                 >
                   تسجيل وتفعيل
                 </button>
@@ -3478,7 +4026,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onReviewDriverDoc(reviewDriver.id, 'verified');
                   setReviewDriver(null);
                 }}
-                className="h-11 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+                className="h-11 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer"
               >
                 توثيق المستند
               </button>
@@ -3592,7 +4140,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   onApproveRegistration(previewRegDoc.approval_request_id);
                   setPreviewRegDoc(null);
                 }}
-                className="px-4 h-10 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
+                className="px-4 h-10 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer"
               >
                 اعتماد وتفعيل الحساب
               </button>
@@ -3623,7 +4171,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <div className="text-[11px] font-black text-[#4D7805]">
                   مراجعة الصورة الشخصية للكابتن
                 </div>
-                <h3 className="text-base font-black text-[#0F172A] truncate">
+                <h3 className="text-base font-black text-[#0B1220] truncate">
                   {zoomAvatarTarget.name}
                 </h3>
                 {zoomAvatarTarget.subtitle && (
@@ -3640,7 +4188,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </button>
             </div>
 
-            <div className="rounded-2xl bg-[#0F172A] p-2 border-2 border-[#A6E22E] overflow-hidden flex items-center justify-center">
+            <div className="rounded-2xl bg-[#0B1220] p-2 border-2 border-[#B5F329] overflow-hidden flex items-center justify-center">
               <img
                 src={zoomAvatarTarget.avatarUrl}
                 alt={`الصورة الشخصية المكبرة للكابتن ${zoomAvatarTarget.name}`}
@@ -3658,7 +4206,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     setZoomAvatarTarget(null);
                     onApproveRegistration(id);
                   }}
-                  className="h-11 rounded-xl bg-[#A6E22E] hover:bg-[#95ce24] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
+                  className="h-11 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer"
                 >
                   <CheckCircle2 className="w-4 h-4" />
                   <span>موافقة وتفعيل</span>
@@ -3681,7 +4229,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <button
                 type="button"
                 onClick={() => setZoomAvatarTarget(null)}
-                className="w-full h-11 rounded-xl bg-[#0F172A] text-white text-xs font-bold cursor-pointer"
+                className="w-full h-11 rounded-xl bg-[#0B1220] text-white text-xs font-bold cursor-pointer"
               >
                 إغلاق
               </button>
@@ -3690,190 +4238,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </div>
       )}
 
-      {/* Architecture Schema & Guard Self-Test Console (Admin Only) */}
-      {canEditSettings && (
-      <section className="w-full min-w-0 bg-[#0B0F19] text-white rounded-2xl border border-slate-800 overflow-hidden">
-        <div className="p-4 sm:p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-lime-400 text-slate-950 flex items-center justify-center shrink-0">
-              <Database className="w-4 h-4" />
-            </div>
-            <div className="min-w-0">
-              <h2 className="text-sm sm:text-base font-black text-white">
-                مختبر الحماية، الجداول (PostgreSQL / BullMQ)، واختبارات المحرك
-              </h2>
-              <p className="text-xs text-slate-400 leading-relaxed">
-                فحص فوري لقواعد الترتيب الصارم (state_version)، TTL، التجميع (Coalescing)، وبوابة
-                اعتماد المالك
-              </p>
-            </div>
-          </div>
-
-          <div className="flex items-center gap-2 flex-wrap">
-            <button
-              type="button"
-              disabled={runningTests}
-              onClick={async () => {
-                setShowEngineLab(true);
-                setRunningTests(true);
-                const res = await runNotificationAndGateSuite();
-                setSelfTestResults(res);
-                setRunningTests(false);
-              }}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
-            >
-              <FlaskConical className="w-4 h-4" />
-              <span>{runningTests ? 'جاري الفحص...' : 'تشغيل اختبارات المحرك (11/11)'}</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => setShowEngineLab((v) => !v)}
-              className="px-3 py-2 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer"
-            >
-              {showEngineLab ? 'إخفاء التفاصيل' : 'عرض SQL Schema والطوابير'}
-            </button>
-          </div>
-        </div>
-
-        {showEngineLab && (
-          <div className="border-t border-slate-800 p-4 sm:p-5 space-y-5 min-w-0">
-            {selfTestResults && (
-              <div className="space-y-2 min-w-0">
-                <div className="flex items-center justify-between text-xs gap-2 flex-wrap">
-                  <span className="font-black text-lime-400">
-                    نتائج اختبار الحراس وبوابة التسجيل:
-                  </span>
-                  <span className="font-mono-num text-slate-300">
-                    {selfTestResults.filter((r) => r.passed).length} / {selfTestResults.length}{' '}
-                    PASSED
-                  </span>
-                </div>
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-2">
-                  {selfTestResults.map((r) => (
-                    <div
-                      key={r.id}
-                      className={`p-2.5 rounded-xl border text-xs flex items-start justify-between gap-2 min-w-0 ${
-                        r.passed
-                          ? 'border-emerald-500/40 bg-emerald-950/20 text-emerald-200'
-                          : 'border-rose-500/50 bg-rose-950/30 text-rose-200'
-                      }`}
-                    >
-                      <span dir="ltr" className="text-[11px] leading-snug break-words min-w-0">
-                        {r.name}
-                      </span>
-                      <span
-                        className={`px-2 py-0.5 rounded font-mono-num text-[10px] font-black shrink-0 ${
-                          r.passed ? 'bg-emerald-500 text-slate-950' : 'bg-rose-600 text-white'
-                        }`}
-                      >
-                        {r.passed ? 'PASS' : 'FAIL'}
-                      </span>
-                    </div>
-                  ))}
-                </div>
-              </div>
-            )}
-
-            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
-              <div className="space-y-2 min-w-0">
-                <h3 className="text-xs font-black text-lime-400">
-                  طوابير المعالجة (Redis / BullMQ Topology)
-                </h3>
-                <div className="space-y-2">
-                  {QUEUE_TOPOLOGY_SPEC.map((q) => (
-                    <div
-                      key={q.name}
-                      className="p-3 rounded-xl bg-slate-900 border border-slate-800 space-y-1 text-xs min-w-0"
-                    >
-                      <div className="flex items-center justify-between gap-2 flex-wrap">
-                        <span dir="ltr" className="font-mono-num font-black text-white break-all">
-                          {q.name}
-                        </span>
-                        <span className="font-mono-num text-[11px] text-lime-400">
-                          concurrency: {q.concurrency}
-                        </span>
-                      </div>
-                      <div dir="ltr" className="text-[11px] text-amber-300 font-mono-num break-words">
-                        {q.windowOrSla}
-                      </div>
-                      <div className="text-[11px] text-slate-400">{q.purpose}</div>
-                    </div>
-                  ))}
-                </div>
-              </div>
-
-              <div className="space-y-2 min-w-0">
-                <div className="flex items-center justify-between gap-2 flex-wrap">
-                  <h3 className="text-xs font-black text-lime-400">
-                    PostgreSQL Schema DDL (التسجيلات، التدقيق، الإشعارات)
-                  </h3>
-                  <button
-                    type="button"
-                    onClick={async () => {
-                      try {
-                        await navigator.clipboard.writeText(SQL_SCHEMA_DDL);
-                        setCopiedSchemaDdl(true);
-                        setTimeout(() => setCopiedSchemaDdl(false), 2500);
-                      } catch {
-                        // ignore
-                      }
-                    }}
-                    className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-slate-800 hover:bg-slate-700 text-xs font-bold cursor-pointer shrink-0"
-                  >
-                    {copiedSchemaDdl ? (
-                      <Check className="w-3.5 h-3.5 text-lime-400" />
-                    ) : (
-                      <Copy className="w-3.5 h-3.5" />
-                    )}
-                    <span>{copiedSchemaDdl ? 'تم النسخ' : 'نسخ SQL'}</span>
-                  </button>
-                </div>
-                <pre
-                  dir="ltr"
-                  className="w-full max-w-full p-3 rounded-xl bg-slate-950 border border-slate-800 text-[10px] leading-relaxed text-slate-300 font-mono-num max-h-80 overflow-auto"
-                >
-                  {SQL_SCHEMA_DDL}
-                </pre>
-              </div>
-            </div>
-
-            <div className="space-y-2 pt-2 border-t border-slate-800 min-w-0">
-              <div className="flex items-center justify-between gap-2 flex-wrap">
-                <h3 className="text-xs font-black text-lime-400">
-                  Supabase Production Row-Level Security (RLS) Policies — عزل البيانات الصارم
-                </h3>
-                <button
-                  type="button"
-                  onClick={async () => {
-                    try {
-                      await navigator.clipboard.writeText(SUPABASE_PRODUCTION_RLS_SQL);
-                      setCopiedRlsSql(true);
-                      setTimeout(() => setCopiedRlsSql(false), 2500);
-                    } catch {
-                      // ignore
-                    }
-                  }}
-                  className="inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-lime-400 hover:bg-lime-300 text-slate-950 text-xs font-black cursor-pointer"
-                >
-                  {copiedRlsSql ? (
-                    <Check className="w-3.5 h-3.5" />
-                  ) : (
-                    <Copy className="w-3.5 h-3.5" />
-                  )}
-                  <span>{copiedRlsSql ? 'تم نسخ سياسات RLS' : 'نسخ Supabase RLS SQL'}</span>
-                </button>
-              </div>
-              <pre
-                dir="ltr"
-                className="p-3 rounded-xl bg-slate-950 border border-slate-800 text-[10px] leading-relaxed text-emerald-200 font-mono-num max-h-72 overflow-auto"
-              >
-                {SUPABASE_PRODUCTION_RLS_SQL}
-              </pre>
-            </div>
-          </div>
-        )}
-      </section>
-      )}
+      {/* Bottom Spacer — Diagnostics & Schema Console Moved Inside Settings Tab */}
 
       {/* Manual Captain Penalty Modal */}
       {manualPenaltyDriver && (
@@ -4155,7 +4520,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="submit"
                   disabled={staffBusy}
-                  className="h-11 rounded-xl bg-[#A6E22E] hover:bg-[#95cf22] text-[#0F172A] font-black cursor-pointer"
+                  className="h-11 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] font-black cursor-pointer"
                 >
                   {staffBusy
                     ? 'جاري الإنشاء...'
@@ -4166,7 +4531,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 <button
                   type="button"
                   onClick={() => setShowAddStaffModal(false)}
-                  className="h-11 rounded-xl border border-slate-200 bg-slate-50 text-slate-700 font-bold cursor-pointer"
+                  className="h-11 rounded-2xl border border-slate-200 bg-slate-50 text-slate-700 font-bold cursor-pointer"
                 >
                   إلغاء
                 </button>
@@ -4226,7 +4591,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   setPromoteBusy(false);
                   setPromoteTarget(null);
                 }}
-                className="h-11 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] text-xs font-black cursor-pointer"
+                className="h-11 rounded-2xl bg-[#0B1220] hover:bg-[#131C31] text-[#B5F329] text-xs font-black cursor-pointer"
               >
                 {promoteBusy ? 'جاري الترقية...' : 'تأكيد الترقية الآن'}
               </button>
@@ -4253,14 +4618,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             onClick={(e) => e.stopPropagation()}
           >
             <div>
-              <div className="bg-[#0B0F19] text-white p-5 space-y-3 border-b border-slate-800">
+              <div className="bg-[#0B1220] text-white p-5 space-y-3 border-b border-white/10">
                 <div className="flex items-center justify-between">
                   <BrandLogo logoUrl={settings.brandLogoUrl} size="sm" theme="dark" />
                   <button
                     type="button"
                     onClick={() => setShowAdminMenu(false)}
                     aria-label="إغلاق القائمة"
-                    className="p-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-200 cursor-pointer"
+                    className="p-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-slate-200 cursor-pointer"
                   >
                     <X className="w-4 h-4" />
                   </button>
@@ -4272,7 +4637,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                   <div dir="ltr" className="text-[11px] font-mono-num text-slate-400 text-right">
                     {staffProfile?.codeOrEmail || '—'}
                   </div>
-                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-[#B5F329] text-[#0F172A] text-[10px] font-black">
+                  <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-[#B5F329] text-[#0B1220] text-[10px] font-black">
                     {isFullAdmin
                       ? 'مدير نظام (Admin)'
                       : `موظف تشغيل (Operator)`}
@@ -4281,61 +4646,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
 
               <div className="p-4 space-y-2">
-                <a
-                  href="#admin-ops-section"
-                  onClick={() => setShowAdminMenu(false)}
-                  className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A]"
-                >
-                  <span className="flex items-center gap-2">
-                    <Users className="w-4 h-4" />
-                    <span>الطلبات والكباتن والمحافظ</span>
-                  </span>
-                </a>
-
-                {(canReviewDrivers || isFullAdmin) && (
-                  <a
-                    href="#admin-complaints-section"
-                    onClick={() => setShowAdminMenu(false)}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A]"
+                {visibleAdminTabs.map(({ id, label, Icon }) => (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => {
+                      setAdminTab(id);
+                      setShowAdminMenu(false);
+                    }}
+                    className={`w-full px-3.5 py-3 rounded-2xl border flex items-center justify-between text-xs font-bold cursor-pointer transition-colors ${
+                      adminTab === id
+                        ? 'bg-[#0B1220] text-[#B5F329] border-[#0B1220]'
+                        : 'bg-[#F8FAFC] hover:bg-slate-100 border-slate-200 text-[#0B1220]'
+                    }`}
                   >
                     <span className="flex items-center gap-2">
-                      <ShieldAlert className="w-4 h-4" />
-                      <span>شكاوى وجزاءات الكباتن</span>
+                      <Icon className="w-4 h-4" />
+                      <span>{label}</span>
                     </span>
-                  </a>
-                )}
-
-                {(canManageWallets || isFullAdmin) && (
-                  <a
-                    href="#admin-ledger-section"
-                    onClick={() => setShowAdminMenu(false)}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A]"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Wallet className="w-4 h-4" />
-                      <span>السجل المالي والرحلات</span>
-                    </span>
-                  </a>
-                )}
-
-                {canEditSettings && (
-                  <a
-                    href="#admin-settings-section"
-                    onClick={() => setShowAdminMenu(false)}
-                    className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A]"
-                  >
-                    <span className="flex items-center gap-2">
-                      <Settings className="w-4 h-4" />
-                      <span>إعدادات العمولات وأرقام التحويل</span>
-                    </span>
-                  </a>
-                )}
+                  </button>
+                ))}
 
                 {isFullAdmin && onChangePreviewMode && (
                   <div className="pt-2 mt-2 border-t border-slate-200 space-y-1.5">
                     <div className="px-1 text-[11px] font-black text-slate-500 flex items-center gap-1.5">
-                      <Eye className="w-3.5 h-3.5 text-[#4D7805]" />
-                      <span>معاينة الواجهات للمدير العام (للقراءة فقط)</span>
+                      <Eye className="w-3.5 h-3.5 text-[#0B1220]" />
+                      <span>معاينة الواجهات للمدير العام</span>
                     </div>
                     <button
                       type="button"
@@ -4343,7 +4679,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setShowAdminMenu(false);
                         onChangePreviewMode('passenger');
                       }}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0B0F19] hover:bg-slate-800 text-[#B5F329] flex items-center justify-between text-xs font-black cursor-pointer"
+                      className="w-full px-3.5 py-2.5 rounded-2xl bg-[#0B1220] hover:bg-slate-800 text-[#B5F329] flex items-center justify-between text-xs font-black cursor-pointer"
                     >
                       <span className="flex items-center gap-2">
                         <User className="w-4 h-4" />
@@ -4357,7 +4693,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         setShowAdminMenu(false);
                         onChangePreviewMode('driver');
                       }}
-                      className="w-full px-3 py-2.5 rounded-xl bg-[#0B0F19] hover:bg-slate-800 text-[#B5F329] flex items-center justify-between text-xs font-black cursor-pointer"
+                      className="w-full px-3.5 py-2.5 rounded-2xl bg-[#0B1220] hover:bg-slate-800 text-[#B5F329] flex items-center justify-between text-xs font-black cursor-pointer"
                     >
                       <span className="flex items-center gap-2">
                         <Car className="w-4 h-4" />

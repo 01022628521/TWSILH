@@ -107,18 +107,28 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
     setDraft('');
   };
 
+  const isCaptainLight = viewerRole === 'captain';
+
   return (
     <div
-      className="fixed inset-0 z-50 bg-slate-950/65 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4"
+      className={`fixed inset-0 z-50 backdrop-blur-xs flex items-end sm:items-center justify-center p-0 sm:p-4 ${
+        isCaptainLight ? 'bg-slate-900/40' : 'bg-slate-950/65'
+      }`}
       role="dialog"
       aria-modal="true"
       aria-label="محادثة الطلب المباشرة"
     >
       <div className="bg-white w-full sm:max-w-md rounded-t-[28px] sm:rounded-[28px] border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[88vh]">
         {/* Header */}
-        <div className="bg-[#0F172A] text-white px-4 py-3.5 flex items-center justify-between gap-3 border-b border-slate-800 shrink-0">
+        <div
+          className={`px-4 py-3.5 flex items-center justify-between gap-3 border-b shrink-0 ${
+            isCaptainLight
+              ? 'bg-white text-[#0F172A] border-slate-200'
+              : 'bg-[#0F172A] text-white border-slate-800'
+          }`}
+        >
           <div className="flex items-center gap-2.5 min-w-0">
-            <div className="w-10 h-10 rounded-xl bg-[#A6E22E] text-[#0F172A] flex items-center justify-center shrink-0">
+            <div className="w-10 h-10 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
               <MessageSquare className="w-5 h-5" />
             </div>
             <div className="min-w-0">
@@ -127,7 +137,11 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
                   ? `محادثة كابتن ${counterpartName}`
                   : `محادثة الراكب ${counterpartName}`}
               </h3>
-              <p className="text-[11px] text-slate-300 font-mono-num truncate">
+              <p
+                className={`text-[11px] font-mono-num truncate ${
+                  isCaptainLight ? 'text-slate-500' : 'text-slate-300'
+                }`}
+              >
                 طلب #{orderId} · شات لحظي مشفر
               </p>
             </div>
@@ -137,7 +151,11 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
             type="button"
             onClick={onClose}
             aria-label="إغلاق المحادثة"
-            className="min-w-[44px] min-h-[44px] rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 flex items-center justify-center cursor-pointer transition-colors shrink-0"
+            className={`min-w-[44px] min-h-[44px] rounded-xl flex items-center justify-center cursor-pointer transition-colors shrink-0 ${
+              isCaptainLight
+                ? 'bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0F172A]'
+                : 'bg-slate-800 hover:bg-slate-700 text-slate-200'
+            }`}
           >
             <X className="w-5 h-5" />
           </button>
@@ -147,7 +165,7 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
         <div
           className={`px-4 py-2 text-[11px] font-bold flex items-center gap-2 border-b shrink-0 ${
             hidePhoneNumber
-              ? 'bg-[#A6E22E]/18 text-[#0F172A] border-[#A6E22E]/40'
+              ? 'bg-[#B5F329]/20 text-[#0F172A] border-[#B5F329]/45'
               : 'bg-slate-50 text-slate-600 border-slate-200'
           }`}
         >
@@ -169,10 +187,16 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
         </div>
 
         {/* Messages Feed */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-slate-50 min-h-[220px]">
+        <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#F8FAFC] min-h-[220px]">
           {normalizedMessages.length === 0 ? (
             <div className="py-10 text-center space-y-2">
-              <div className="w-12 h-12 rounded-2xl bg-[#0F172A] text-[#A6E22E] flex items-center justify-center mx-auto">
+              <div
+                className={`w-12 h-12 rounded-2xl flex items-center justify-center mx-auto ${
+                  isCaptainLight
+                    ? 'bg-[#B5F329] text-[#0F172A]'
+                    : 'bg-[#0F172A] text-[#A6E22E]'
+                }`}
+              >
                 <MessageSquare className="w-6 h-6" />
               </div>
               <div className="text-sm font-black text-[#0F172A]">
@@ -193,7 +217,9 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
                   <div
                     className={`px-3.5 py-2.5 rounded-2xl text-xs font-semibold max-w-[84%] shadow-xs leading-relaxed ${
                       isMine
-                        ? 'bg-[#0F172A] text-white rounded-tr-xs'
+                        ? isCaptainLight
+                          ? 'bg-[#B5F329] border border-[#9FE01E] text-[#0F172A] rounded-tr-xs'
+                          : 'bg-[#0F172A] text-white rounded-tr-xs'
                         : 'bg-white border border-slate-200 text-[#0F172A] rounded-tl-xs'
                     }`}
                   >

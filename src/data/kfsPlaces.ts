@@ -2833,11 +2833,12 @@ export function calculateTieredInDriveFare(
   vehicleType: VehicleType
 ): number {
   const km = Number.isFinite(distanceKm) && distanceKm > 0 ? distanceKm : 2.5;
-  const roundTo5 = (val: number) => Math.max(10, Math.round(val / 5) * 5);
+  const extraKm = Math.max(0, km - 1.5);
+  const roundTo5 = (val: number) => Math.max(15, Math.round(val / 5) * 5);
 
-  const moto = Math.max(10, roundTo5(10 + Math.max(0, km - 1.5) * 2.0));
-  const toktok = Math.max(moto + 5, roundTo5(15 + Math.max(0, km - 1.5) * 2.9));
-  const car = Math.max(toktok + 10, roundTo5(25 + Math.max(0, km - 1.5) * 4.5));
+  const moto = Math.max(15, roundTo5(15 + extraKm * 2.4));
+  const toktok = Math.max(moto + 5, roundTo5(20 + extraKm * 3.4));
+  const car = Math.max(toktok + 10, roundTo5(30 + extraKm * 4.8));
 
   if (vehicleType === 'motorcycle') return moto;
   if (vehicleType === 'toktok') return toktok;

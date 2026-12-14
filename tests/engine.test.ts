@@ -349,14 +349,15 @@ test('Free-text manual location resolution & Al-Hamoul comprehensive village cov
   assert.equal(unknownStreetInHamoul.centerId, 'hamoul');
   assert.equal(unknownStreetInHamoul.isCustomAddress, true);
 
-  // 4. Completely arbitrary custom endpoints still resolve and unlock minimum base fare (10-25 EGP)
+  // 4. Completely arbitrary custom endpoints still resolve and unlock minimum base fare (15-30 EGP)
   const arbPickup = resolveCustomTypedLocation('أمام مخبز النور');
   const arbDropoff = resolveCustomTypedLocation('أول كوبري الترعة', { anchor: arbPickup });
   assert.ok(arbPickup && arbDropoff);
   const est = calculateKfsPlacesDistance(arbPickup, arbDropoff);
   assert.equal(est.distanceKm, 1.5);
-  assert.equal(calculateTieredInDriveFare(est.distanceKm, 'motorcycle'), 10);
-  assert.equal(calculateTieredInDriveFare(est.distanceKm, 'toktok'), 15);
+  assert.equal(calculateTieredInDriveFare(est.distanceKm, 'motorcycle'), 15);
+  assert.equal(calculateTieredInDriveFare(est.distanceKm, 'toktok'), 20);
+  assert.equal(calculateTieredInDriveFare(est.distanceKm, 'car'), 30);
 });
 
 test('Kafr El Sheikh 10-Center SVG Vector Engine & Strict Captain Proximity Dispatch', async () => {

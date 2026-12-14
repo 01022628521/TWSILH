@@ -56,21 +56,21 @@ export const AdminPortalAuth: React.FC<AdminPortalAuthProps> = ({
   return (
     <div
       dir="rtl"
-      className="min-h-screen w-full max-w-full overflow-x-clip bg-[#0B0F19] text-white flex flex-col justify-between px-3 sm:px-4 py-6 sm:py-8"
+      className="min-h-screen w-full max-w-full overflow-x-clip bg-[#0B1220] text-white flex flex-col justify-between px-3 sm:px-4 py-6 sm:py-8"
     >
       <div className="max-w-md w-full mx-auto my-auto space-y-5 min-w-0">
         <div className="flex flex-col items-center text-center space-y-3">
           <BrandLogo logoUrl={settings.brandLogoUrl} size="lg" theme="dark" />
-          <div className="inline-flex items-center gap-1.5 text-xs font-black text-[#A6E22E] text-center flex-wrap justify-center">
+          <div className="inline-flex items-center gap-1.5 text-xs font-black text-[#B5F329] text-center flex-wrap justify-center">
             <ShieldCheck className="w-4 h-4 shrink-0" />
             <span>بوابة الإدارة الخاصة — وصول مقيّد للمالك والمشرفين المعتمدين</span>
           </div>
         </div>
 
-        <div className="bg-white text-[#0F172A] rounded-3xl p-4 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
+        <div className="bg-white text-[#0B1220] rounded-2xl p-4 sm:p-6 shadow-2xl border border-slate-200 space-y-4">
           <form onSubmit={handleLoginSubmit} className="space-y-3.5">
               <div className="border-b border-slate-100 pb-3">
-                <h1 className="text-lg font-black text-[#0F172A]">
+                <h1 className="text-lg font-black text-[#0B1220]">
                   تسجيل دخول الإدارة والمالك
                 </h1>
                 <p className="text-xs text-slate-500 mt-0.5">
@@ -90,7 +90,7 @@ export const AdminPortalAuth: React.FC<AdminPortalAuthProps> = ({
                   placeholder="البريد الإلكتروني أو رقم الهاتف"
                   dir="ltr"
                   autoComplete="username"
-                  className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold text-right focus:bg-white focus:outline-none focus:border-[#0F172A]"
+                  className="w-full h-11 px-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs font-bold text-right focus:bg-white focus:outline-none focus:border-[#0B1220]"
                 />
               </div>
 
@@ -107,7 +107,7 @@ export const AdminPortalAuth: React.FC<AdminPortalAuthProps> = ({
                     placeholder="••••••••"
                     dir="ltr"
                     autoComplete="current-password"
-                    className="w-full h-11 pl-10 pr-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold text-right focus:bg-white focus:outline-none focus:border-[#0F172A]"
+                    className="w-full h-11 pl-10 pr-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs font-bold text-right focus:bg-white focus:outline-none focus:border-[#0B1220]"
                   />
                   <button
                     type="button"
@@ -128,7 +128,7 @@ export const AdminPortalAuth: React.FC<AdminPortalAuthProps> = ({
               <button
                 type="submit"
                 disabled={isBusy}
-                className="w-full h-12 rounded-2xl bg-[#0F172A] hover:bg-slate-800 text-[#A6E22E] font-black text-sm cursor-pointer flex items-center justify-center gap-2"
+                className="w-full h-12 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] font-black text-sm cursor-pointer flex items-center justify-center gap-2 transition-colors"
               >
                 {isBusy ? <Loader2 className="w-4 h-4 animate-spin" /> : <Lock className="w-4 h-4" />}
                 <span>فتح لوحة الإدارة</span>
