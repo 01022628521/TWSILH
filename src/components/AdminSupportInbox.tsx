@@ -58,14 +58,14 @@ function formatShortTime(iso: string): string {
 export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
   threads,
   messagesByThreadId,
-  adminName = 'إدارة Twsilh',
+  adminName = 'إدارة TAWSELA',
   onSendReply,
   onMarkThreadRead,
   onResolveThread,
   onReopenThread,
 }) => {
   const [roleFilter, setRoleFilter] = useState<'all' | 'rider' | 'captain'>('all');
-  const [statusFilter, setStatusFilter] = useState<'open' | 'resolved' | 'all'>('open');
+  const [statusFilter, setStatusFilter] = useState<'all' | 'open' | 'resolved'>('all');
   const [searchQuery, setSearchQuery] = useState('');
   const [selectedThreadId, setSelectedThreadId] = useState<string>('');
   const [replyText, setReplyText] = useState('');
@@ -78,6 +78,8 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
 
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
+  const onMarkThreadReadRef = useRef(onMarkThreadRead);
+  onMarkThreadReadRef.current = onMarkThreadRead;
 
   const totalUnreadForAdmin = useMemo(
     () => threads.reduce((sum, t) => sum + (t.unreadForAdmin || 0), 0),
@@ -86,6 +88,21 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
 
   const openThreadsCount = useMemo(
     () => threads.filter((t) => t.status === 'open').length,
+    [threads]
+  );
+
+  const resolvedThreadsCount = useMemo(
+    () => threads.filter((t) => t.status === 'resolved').length,
+    [threads]
+  );
+
+  const riderThreadsCount = useMemo(
+    () => threads.filter((t) => t.userRole === 'rider').length,
+    [threads]
+  );
+
+  const captainThreadsCount = useMemo(
+    () => threads.filter((t) => t.userRole === 'captain').length,
     [threads]
   );
 
@@ -123,16 +140,6 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
     [filteredThreads, threads, selectedThreadId]
   );
 
-  useEffect(() => {
-    if (!activeThread) return;
-    if (selectedThreadId !== activeThread.id) {
-      setSelectedThreadId(activeThread.id);
-    }
-    if ((activeThread.unreadForAdmin || 0) > 0) {
-      onMarkThreadRead(activeThread.id);
-    }
-  }, [activeThread, selectedThreadId, onMarkThreadRead]);
-
   const activeMessages = useMemo(() => {
     if (!activeThread) return [];
     const list = messagesByThreadId[activeThread.id] || [];
@@ -140,6 +147,26 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
       (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
     );
   }, [activeThread, messagesByThreadId]);
+
+  const hasUnreadForAdmin = useMemo(
+    () =>
+      Boolean(
+        activeThread &&
+          ((activeThread.unreadForAdmin || 0) > 0 ||
+            activeMessages.some((m) => m.senderRole !== 'admin' && !m.isRead))
+      ),
+    [activeThread, activeMessages]
+  );
+
+  useEffect(() => {
+    if (!activeThread) return;
+    if (selectedThreadId !== activeThread.id) {
+      setSelectedThreadId(activeThread.id);
+    }
+    if (hasUnreadForAdmin) {
+      onMarkThreadReadRef.current?.(activeThread.id);
+    }
+  }, [activeThread, selectedThreadId, hasUnreadForAdmin]);
 
   useEffect(() => {
     messagesEndRef.current?.scrollIntoView({ behavior: 'smooth', block: 'end' });
@@ -245,9 +272,9 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
           <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-xl border border-slate-800 flex-wrap">
             {(
               [
-                { id: 'all', label: 'الكل' },
-                { id: 'rider', label: 'الركاب' },
-                { id: 'captain', label: 'الكباتن' },
+                { id: 'all', label: `الكل (${threads.length})` },
+                { id: 'rider', label: `الركاب (${riderThreadsCount})` },
+                { id: 'captain', label: `الكباتن (${captainThreadsCount})` },
               ] as const
             ).map((tab) => (
               <button
@@ -268,9 +295,9 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
           <div className="flex items-center gap-1 p-1 bg-slate-900 rounded-xl border border-slate-800 flex-wrap">
             {(
               [
-                { id: 'open', label: 'مفتوحة' },
-                { id: 'resolved', label: 'محلولة' },
-                { id: 'all', label: 'الكل' },
+                { id: 'all', label: `الكل (${threads.length})` },
+                { id: 'open', label: `مفتوحة (${openThreadsCount})` },
+                { id: 'resolved', label: `محلولة (${resolvedThreadsCount})` },
               ] as const
             ).map((tab) => (
               <button
@@ -323,7 +350,9 @@ export const AdminSupportInbox: React.FC<AdminSupportInboxProps> = ({
                     type="button"
                     onClick={() => {
                       setSelectedThreadId(thread.id);
-                      onMarkThreadRead(thread.id);
+                      if ((thread.unreadForAdmin || 0) > 0) {
+                        onMarkThreadReadRef.current?.(thread.id);
+                      }
                     }}
                     className={`w-full text-right p-3.5 transition-colors cursor-pointer block ${
                       isSelected

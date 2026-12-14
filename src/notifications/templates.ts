@@ -61,7 +61,7 @@ export const TRIGGER_SPECS: Record<string, TriggerSpec> = {
     deep_link_template: 'twsila://home',
     ar: {
       title: 'تمت الموافقة على حسابك وتفعيله!',
-      body: 'مبارك {{full_name}}! اعتمد المالك حسابك ({{requested_role}}) برقم #{{approval_request_id}} ويمكنك استخدام Twsila الآن.',
+      body: 'مبارك {{full_name}}! اعتمد المالك حسابك ({{requested_role}}) برقم #{{approval_request_id}} ويمكنك استخدام TAWSELA الآن.',
     },
     en: {
       title: 'Account approved and activated!',
@@ -968,7 +968,7 @@ export const TRIGGER_SPECS: Record<string, TriggerSpec> = {
     ttl_seconds: 86400,
     deep_link_template: 'twsila://admin/reports/daily/{{date}}',
     ar: {
-      title: 'ملخص التشغيل اليومي ({{date}}) — Twsila كفر الشيخ',
+      title: 'ملخص التشغيل اليومي ({{date}}) — TAWSELA كفر الشيخ',
       body: 'المنفذ: {{total_trips}} طلب · GMV المشاوير: {{ride_gmv}} ج.م · GMV الطرود: {{delivery_gmv}} ج.م · إجمالي COD المُسوّى: {{total_cod_settled}} ج.م · صافي الربح: {{net_profit}} ج.م.',
     },
     en: {
@@ -1016,11 +1016,11 @@ export const TRIGGER_SPECS: Record<string, TriggerSpec> = {
     ttl_seconds: 14400,
     deep_link_template: 'twsila://support/{{thread_id}}',
     ar: {
-      title: 'رد جديد من إدارة Twsila',
+      title: 'رد جديد من إدارة TAWSELA',
       body: 'بخصوص "{{subject_category}}": {{message_preview}}',
     },
     en: {
-      title: 'New reply from Twsila Support',
+      title: 'New reply from TAWSELA Support',
       body: 'Regarding "{{subject_category}}": {{message_preview}}',
     },
   },

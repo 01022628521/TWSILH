@@ -5,8 +5,8 @@ import path from 'path';
 import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
-export default defineConfig(() => {
-  const base = '/TWSILH/';
+export default defineConfig(({ command }) => {
+  const base = process.env.VITE_BASE_PATH || (command === 'build' ? '/TWSILH/' : '/');
 
   return {
     base,
@@ -61,10 +61,10 @@ self.addEventListener('activate', async () => {
         ],
         manifest: {
           id: base,
-          name: 'Twsilh — مشاوير كفر الشيخ',
-          short_name: 'Twsilh',
+          name: 'TAWSELA',
+          short_name: 'TAWSELA',
           description:
-            'منصة Twsilh (إدارة أحمد عبدالحميد) لحجز التوكتوك والموتوسيكل والسيارة الملاكي بالتفاوض المباشر في محافظة كفر الشيخ.',
+            'منصة TAWSELA (إدارة أحمد عبدالحميد) لحجز التوكتوك والموتوسيكل والسيارة الملاكي بالتفاوض المباشر في محافظة كفر الشيخ.',
           theme_color: '#B5F329',
           background_color: '#0F172A',
           display: 'standalone',

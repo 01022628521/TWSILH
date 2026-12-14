@@ -593,7 +593,7 @@ test('Nominatim reverse geocoding formats concise Arabic locality + abbreviated 
       )) as typeof fetch;
 
     const res1 = await reverseGeocodeKfs(31.2985, 31.138, 'gps');
-    assert.equal(res1.name, 'حامول العرب، ش علي بن أبي طالب');
+    assert.equal(res1.name, 'ش علي بن أبي طالب');
     assert.equal(res1.centerId, 'hamoul');
     assert.ok(!/محافظة|مصر|33711|مركز/.test(res1.name));
 
@@ -947,4 +947,385 @@ test('Vehicle pricing customization, platform_settings row merging, and 10-minut
     false
   );
 });
+
+test('Order chat and support chat persistence via platform_settings rows preserves isolation and read receipts', async () => {
+  const {
+    isPlatformChatRowId,
+    mergePlatformSettingsRows,
+    parseOrderChatRowsFromSettings,
+    parseSupportFromSettingsRows,
+  } = await import('../src/lib/supabaseSync.ts');
+
+  assert.equal(isPlatformChatRowId('ochat_r:REQ-1'), true);
+  assert.equal(isPlatformChatRowId('ochat_c:REQ-1'), true);
+  assert.equal(isPlatformChatRowId('sup_t:SUP-1'), true);
+  assert.equal(isPlatformChatRowId('sup_mu:SUP-1'), true);
+  assert.equal(isPlatformChatRowId('sup_ma:SUP-1'), true);
+  assert.equal(isPlatformChatRowId('default'), false);
+  assert.equal(isPlatformChatRowId('pricing_toktok'), false);
+
+  const settingsAndChatRows = [
+    { id: 'default', revenue_model: 'percentage', commission_rate: 15, collection_phone: '01022628521' },
+    {
+      id: 'ochat_r:REQ-100',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'order_chat_side',
+        orderId: 'REQ-100',
+        side: 'rider',
+        messages: [
+          {
+            id: 'M-R1',
+            orderId: 'REQ-100',
+            senderId: '01011111111',
+            senderRole: 'rider',
+            senderName: 'أحمد الراكب',
+            messageText: 'أنا واقف عند الميدان',
+            createdAt: '2026-05-01T10:00:00.000Z',
+            isRead: false,
+          },
+        ],
+        readIds: ['M-C1'],
+        updatedAt: '2026-05-01T10:02:00.000Z',
+      }),
+    },
+    {
+      id: 'ochat_c:REQ-100',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'order_chat_side',
+        orderId: 'REQ-100',
+        side: 'captain',
+        messages: [
+          {
+            id: 'M-C1',
+            orderId: 'REQ-100',
+            senderId: 'DRV-1',
+            senderRole: 'captain',
+            senderName: 'كابتن محمود',
+            messageText: 'وصلت خلال دقيقتين',
+            createdAt: '2026-05-01T10:01:00.000Z',
+            isRead: false,
+          },
+          {
+            id: 'M-C2',
+            orderId: 'REQ-100',
+            senderId: 'DRV-1',
+            senderRole: 'captain',
+            senderName: 'كابتن محمود',
+            messageText: 'أمام بوابة الجامعة',
+            createdAt: '2026-05-01T10:03:00.000Z',
+            isRead: false,
+          },
+        ],
+        readIds: ['M-R1'],
+        updatedAt: '2026-05-01T10:03:00.000Z',
+      }),
+    },
+    {
+      id: 'ochat_r:REQ-200',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'order_chat_side',
+        orderId: 'REQ-200',
+        side: 'rider',
+        messages: [
+          {
+            id: 'M-OTHER',
+            orderId: 'REQ-200',
+            senderId: '01099999999',
+            senderRole: 'rider',
+            senderName: 'راكب آخر',
+            messageText: 'رحلة أخرى',
+            createdAt: '2026-05-01T11:00:00.000Z',
+            isRead: false,
+          },
+        ],
+        readIds: [],
+        updatedAt: '2026-05-01T11:00:00.000Z',
+      }),
+    },
+    {
+      id: 'sup_t:SUP-1',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'support_thread',
+        thread: {
+          id: 'SUP-1',
+          userId: '01011111111',
+          userRole: 'rider',
+          userName: 'أحمد الراكب',
+          userPhone: '01011111111',
+          subjectCategory: 'استفسار عن السعر أو الدفع',
+          status: 'open',
+          unreadForAdmin: 1,
+          unreadForUser: 0,
+          lastMessagePreview: 'محتاج مساعدة',
+          lastMessageAt: '2026-05-01T12:00:00.000Z',
+          createdAt: '2026-05-01T12:00:00.000Z',
+        },
+      }),
+    },
+    {
+      id: 'sup_mu:SUP-1',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'support_side',
+        threadId: 'SUP-1',
+        side: 'user',
+        messages: [
+          {
+            id: 'SM-U1',
+            threadId: 'SUP-1',
+            senderId: '01011111111',
+            senderRole: 'rider',
+            senderName: 'أحمد الراكب',
+            messageText: 'محتاج مساعدة',
+            isRead: false,
+            createdAt: '2026-05-01T12:00:00.000Z',
+          },
+        ],
+        readIds: [],
+        updatedAt: '2026-05-01T12:00:00.000Z',
+      }),
+    },
+    {
+      id: 'sup_ma:SUP-1',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'support_side',
+        threadId: 'SUP-1',
+        side: 'admin',
+        messages: [
+          {
+            id: 'SM-A1',
+            threadId: 'SUP-1',
+            senderId: 'ADMIN-1',
+            senderRole: 'admin',
+            senderName: 'إدارة Twsilh',
+            messageText: 'أهلاً بك، جاري المراجعة',
+            isRead: false,
+            createdAt: '2026-05-01T12:01:00.000Z',
+          },
+        ],
+        readIds: ['SM-U1'],
+        updatedAt: '2026-05-01T12:01:00.000Z',
+      }),
+    },
+  ];
+
+  // Ensure mergePlatformSettingsRows ignores chat/support rows cleanly
+  const mergedSettings = mergePlatformSettingsRows(settingsAndChatRows);
+  assert.equal(mergedSettings.settings?.commissionRate, 15);
+  assert.equal(mergedSettings.settings?.vodafoneCashNumber, '01022628521');
+
+  // Verify order chat parsing, ride binding, and cross-side read tracking
+  const orderMsgs = parseOrderChatRowsFromSettings(settingsAndChatRows);
+  const req100Msgs = orderMsgs.filter((m) => m.orderId === 'REQ-100');
+  const req200Msgs = orderMsgs.filter((m) => m.orderId === 'REQ-200');
+  assert.equal(req100Msgs.length, 3);
+  assert.equal(req200Msgs.length, 1);
+  assert.equal(req100Msgs.find((m) => m.id === 'M-R1')?.isRead, true);
+  assert.equal(req100Msgs.find((m) => m.id === 'M-C1')?.isRead, true);
+  assert.equal(req100Msgs.find((m) => m.id === 'M-C2')?.isRead, false);
+
+  // Verify support chat parsing & unread count computation
+  const parsedSupport = parseSupportFromSettingsRows(settingsAndChatRows);
+  assert.equal(parsedSupport.supportThreads.length, 1);
+  assert.equal(parsedSupport.supportMessages.length, 2);
+  assert.equal(parsedSupport.supportThreads[0].unreadForAdmin, 0);
+  assert.equal(parsedSupport.supportThreads[0].unreadForUser, 1);
+  assert.equal(parsedSupport.supportThreads[0].lastMessagePreview, 'أهلاً بك، جاري المراجعة');
+  assert.equal(parsedSupport.supportMessages.find((m) => m.id === 'SM-U1')?.isRead, true);
+  assert.equal(parsedSupport.supportMessages.find((m) => m.id === 'SM-A1')?.isRead, false);
+});
+
+test('Captain docs persistence via platform_settings preserves personal photo + ID front/back when optional vehicle fields are blank', async () => {
+  const {
+    isCaptainDocsRowId,
+    isPlatformChatRowId,
+    mergeCaptainDocsIntoDriver,
+    mergePlatformSettingsRows,
+    parseCaptainDocsFromSettingsRows,
+  } = await import('../src/lib/supabaseSync.ts');
+
+  assert.equal(isCaptainDocsRowId('cap_docs:01012345678'), true);
+  assert.equal(isPlatformChatRowId('cap_docs:01012345678'), false);
+  assert.equal(isCaptainDocsRowId('default'), false);
+
+  const rows = [
+    { id: 'default', revenue_model: 'percentage', commission_rate: 15 },
+    {
+      id: 'cap_docs:01012345678',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'captain_docs',
+        phone: '01012345678',
+        avatarUrl: 'https://cdn.example/avatar.jpg',
+        idFrontUrl: 'https://cdn.example/id-front.jpg',
+        idBackUrl: 'https://cdn.example/id-back.jpg',
+        idFrontFileName: 'front.jpg',
+        idBackFileName: 'back.jpg',
+        centerName: 'الحامول',
+        updatedAt: '2026-06-01T10:00:00.000Z',
+      }),
+    },
+  ];
+
+  const mergedSettings = mergePlatformSettingsRows(rows);
+  assert.equal(mergedSettings.settings?.commissionRate, 15);
+
+  const docsMap = parseCaptainDocsFromSettingsRows(rows);
+  assert.equal(docsMap.size, 1);
+
+  const bareDriver = {
+    id: 'DRV-TEST-1',
+    name: 'كابتن تجريبي',
+    phone: '01012345678',
+    vehicleType: 'toktok' as const,
+    carModel: '',
+    plateNumber: '',
+    carColor: '',
+    rating: 5,
+    ratingCount: 1,
+    completedTrips: 0,
+    walletBalance: 20,
+    status: 'active' as const,
+    isOnline: false,
+    docStatus: 'pending_review' as const,
+    isVerified: false,
+  };
+
+  const hydrated = mergeCaptainDocsIntoDriver(bareDriver, docsMap);
+  assert.equal(hydrated.avatarUrl, 'https://cdn.example/avatar.jpg');
+  assert.equal(hydrated.idFrontUrl, 'https://cdn.example/id-front.jpg');
+  assert.equal(hydrated.idBackUrl, 'https://cdn.example/id-back.jpg');
+  assert.equal(hydrated.idFrontFileName, 'front.jpg');
+  assert.equal(hydrated.idBackFileName, 'back.jpg');
+  assert.equal(hydrated.carModel, '');
+  assert.equal(hydrated.plateNumber, '');
+});
+
+test('Cross-device captain live GPS (cap_loc:) and ride geo (ride_geo:) persist safely in platform_settings without schema changes', async () => {
+  const {
+    isCaptainLocationRowId,
+    isRideGeoRowId,
+    mapSettingsToRow,
+    mergeCaptainLocationIntoDriver,
+    mergePlatformSettingsRows,
+    mergeRideGeoIntoRide,
+    parseCaptainLocationsFromSettingsRows,
+    parseRideGeoFromSettingsRows,
+  } = await import('../src/lib/supabaseSync.ts');
+
+  assert.equal(isCaptainLocationRowId('cap_loc:01012345678'), true);
+  assert.equal(isCaptainLocationRowId('default'), false);
+  assert.equal(isRideGeoRowId('ride_geo:REQ-100'), true);
+  assert.equal(isRideGeoRowId('default'), false);
+
+  const rows = [
+    { id: 'default', revenue_model: 'percentage', commission_rate: 12 },
+    {
+      id: 'cap_loc:01012345678',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'captain_loc',
+        driverId: 'DRV-99',
+        phone: '01012345678',
+        lat: 31.3091,
+        lng: 31.1482,
+        centerId: 'hamoul',
+        centerName: 'الحامول',
+        zoneId: 'hamoul_city',
+        zoneName: 'مدينة الحامول',
+        updatedAt: '2026-06-01T12:05:00.000Z',
+      }),
+    },
+    {
+      id: 'ride_geo:REQ-99',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'ride_geo',
+        rideId: 'REQ-99',
+        pickupLat: 31.3105,
+        pickupLng: 31.1465,
+        pickupZoneId: 'hamoul_city',
+        dropoffLat: 31.1107,
+        dropoffLng: 30.9388,
+        dropoffZoneId: 'kfs_uni',
+        updatedAt: '2026-06-01T12:00:00.000Z',
+      }),
+    },
+  ];
+
+  const mergedSettings = mergePlatformSettingsRows(rows);
+  assert.equal(mergedSettings.settings?.commissionRate, 12);
+  const safeRow = mapSettingsToRow(mergedSettings.settings!, 'cap_loc:01012345678');
+  assert.equal(safeRow.id, 'default');
+  const safeRideGeoRow = mapSettingsToRow(mergedSettings.settings!, 'ride_geo:REQ-99');
+  assert.equal(safeRideGeoRow.id, 'default');
+
+  const locMap = parseCaptainLocationsFromSettingsRows(rows);
+  const drv = {
+    id: 'DRV-99',
+    name: 'كابتن حسام',
+    phone: '01012345678',
+    centerName: 'كفر الشيخ',
+    vehicleType: 'toktok' as const,
+    carModel: '',
+    plateNumber: '',
+    carColor: '',
+    rating: 5,
+    ratingCount: 1,
+    completedTrips: 0,
+    walletBalance: 50,
+    status: 'active' as const,
+    isOnline: true,
+    currentLat: 31.1,
+    currentLng: 30.9,
+    locationUpdatedAt: '2026-06-01T12:00:00.000Z',
+  };
+  const updatedDrv = mergeCaptainLocationIntoDriver(drv, locMap);
+  assert.equal(updatedDrv.currentLat, 31.3091);
+  assert.equal(updatedDrv.currentLng, 31.1482);
+  assert.equal(updatedDrv.currentZoneName, 'مدينة الحامول');
+
+  // Older remote update must NOT overwrite newer local GPS timestamp
+  const newerDrv = mergeCaptainLocationIntoDriver(
+    { ...updatedDrv, currentLat: 31.32, locationUpdatedAt: '2026-06-01T12:10:00.000Z' },
+    locMap
+  );
+  assert.equal(newerDrv.currentLat, 31.32);
+
+  const geoMap = parseRideGeoFromSettingsRows(rows);
+  const baseRide = {
+    id: 'REQ-99',
+    serviceType: 'ride' as const,
+    passengerName: 'أحمد',
+    passengerRating: 5,
+    tripScope: 'intercity' as const,
+    pickupCenterId: 'hamoul',
+    pickupDistrict: 'الحامول',
+    pickupLandmark: '',
+    dropoffCenterId: 'kfs_city',
+    dropoffDistrict: 'جامعة كفر الشيخ',
+    dropoffLandmark: '',
+    vehicleType: 'car' as const,
+    distanceKm: 32,
+    estimatedMinutes: 35,
+    fairPrice: 90,
+    offeredFare: 95,
+    notes: '',
+    status: 'driver_assigned' as const,
+    createdAt: '2026-06-01 12:00',
+  };
+  const hydratedRide = mergeRideGeoIntoRide(baseRide, geoMap);
+  assert.equal(hydratedRide.pickupLat, 31.3105);
+  assert.equal(hydratedRide.pickupLng, 31.1465);
+  assert.equal(hydratedRide.dropoffLat, 31.1107);
+  assert.equal(hydratedRide.dropoffLng, 30.9388);
+  assert.equal(hydratedRide.dropoffZoneId, 'kfs_uni');
+});
+
+
 

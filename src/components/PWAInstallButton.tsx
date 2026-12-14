@@ -99,7 +99,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                 <div className="flex items-center gap-3 min-w-0">
                   <img
                     src={iconSrc}
-                    alt="أيقونة Twsilh"
+                    alt="أيقونة TAWSELA"
                     className="w-11 h-11 rounded-2xl shadow-sm border border-slate-100 shrink-0 object-cover"
                   />
                   <div className="min-w-0">
@@ -108,8 +108,8 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                       className="text-sm sm:text-base font-black text-[#0F172A] truncate"
                     >
                       {isIOS
-                        ? 'تثبيت Twsilh على الآيفون والآيباد'
-                        : 'تثبيت تطبيق Twsilh على هاتفك'}
+                        ? 'تثبيت TAWSELA على الآيفون والآيباد'
+                        : 'تثبيت تطبيق TAWSELA على هاتفك'}
                     </h3>
                     <p className="text-[11px] font-medium text-slate-500">
                       {isIOS
@@ -231,7 +231,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
                       2
                     </span>
                     <div className="flex-1 min-w-0 text-xs font-bold text-[#0F172A] leading-relaxed">
-                      اختر <strong>تثبيت Twsilh</strong> أو{' '}
+                      اختر <strong>تثبيت TAWSELA</strong> أو{' '}
                       <strong>إضافة إلى الصفحة الرئيسية / Dock</strong>
                     </div>
                     <div
@@ -287,7 +287,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           <span className="flex items-center gap-2.5 min-w-0">
             <img
               src={iconSrc}
-              alt="أيقونة Twsilh"
+              alt="أيقونة TAWSELA"
               className="w-8 h-8 rounded-lg shrink-0 object-cover"
             />
             <span className="truncate">تثبيت التطبيق على الموبايل</span>
@@ -302,7 +302,7 @@ export const PWAInstallButton: React.FC<PWAInstallButtonProps> = ({
           type="button"
           onClick={handleClick}
           disabled={isPrompting}
-          title="تثبيت تطبيق Twsilh على الموبايل"
+          title="تثبيت تطبيق TAWSELA على الموبايل"
           className={`flex items-center gap-1.5 min-h-[38px] px-3 py-1.5 rounded-xl text-[11px] font-black whitespace-nowrap shrink-0 cursor-pointer transition-all disabled:opacity-60 ${
             tone === 'dark'
               ? 'bg-[#0F172A] hover:bg-slate-800 text-white shadow-[0_8px_18px_-4px_rgba(11,18,32,0.32)]'

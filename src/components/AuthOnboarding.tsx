@@ -30,7 +30,7 @@ import {
   CompressedAvatarResult,
   compressCaptainAvatarFile,
   uploadCaptainAvatarToStorage,
-  uploadDriverLicenseToStorage,
+  uploadCaptainDocumentToStorage,
 } from '../lib/avatarUpload';
 import { isValidEgyptPhone, normalizePhoneInput } from '../lib/authSecurity';
 import {
@@ -74,14 +74,18 @@ interface AuthOnboardingProps {
     name: string;
     phone: string;
     password: string;
-    centerName: string;
+    centerName?: string;
     vehicleType: VehicleType;
-    carModel: string;
-    plateNumber: string;
-    carColor: string;
+    carModel?: string;
+    plateNumber?: string;
+    carColor?: string;
     avatarUrl: string;
-    licenseDocUrl: string;
-    licenseFileName: string;
+    idFrontUrl: string;
+    idBackUrl: string;
+    idFrontFileName?: string;
+    idBackFileName?: string;
+    licenseDocUrl?: string;
+    licenseFileName?: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   onStaffLogin: (payload: {
     phone: string;
@@ -150,10 +154,18 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [drvVehicleType, setDrvVehicleType] = useState<VehicleType>('toktok');
   const [drvModel, setDrvModel] = useState('');
   const [drvPlate, setDrvPlate] = useState('');
-  const [drvColor, setDrvColor] = useState('أسود / أصفر');
+  const [drvColor, setDrvColor] = useState('');
   const [avatarCompressed, setAvatarCompressed] = useState<CompressedAvatarResult | null>(null);
   const [avatarError, setAvatarError] = useState<string | null>(null);
   const [isProcessingAvatar, setIsProcessingAvatar] = useState(false);
+  const [idFrontFile, setIdFrontFile] = useState<File | null>(null);
+  const [idFrontPreviewUrl, setIdFrontPreviewUrl] = useState('');
+  const [idFrontFileName, setIdFrontFileName] = useState('');
+  const [isReadingIdFront, setIsReadingIdFront] = useState(false);
+  const [idBackFile, setIdBackFile] = useState<File | null>(null);
+  const [idBackPreviewUrl, setIdBackPreviewUrl] = useState('');
+  const [idBackFileName, setIdBackFileName] = useState('');
+  const [isReadingIdBack, setIsReadingIdBack] = useState(false);
   const [licenseFile, setLicenseFile] = useState<File | null>(null);
   const [licensePreviewUrl, setLicensePreviewUrl] = useState('');
   const [licenseFileName, setLicenseFileName] = useState('');
@@ -266,6 +278,40 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     setAvatarCompressed(res);
   };
 
+  const handleIdFrontSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsReadingIdFront(true);
+    setCaptainRegError(null);
+    const compressed = await compressCaptainAvatarFile(file);
+    setIsReadingIdFront(false);
+    if (!compressed.ok) {
+      setCaptainRegError(compressed.error);
+      return;
+    }
+    setIdFrontFile(file);
+    setIdFrontPreviewUrl(compressed.dataUrl);
+    setIdFrontFileName(compressed.fileName);
+  };
+
+  const handleIdBackSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    e.target.value = '';
+    if (!file) return;
+    setIsReadingIdBack(true);
+    setCaptainRegError(null);
+    const compressed = await compressCaptainAvatarFile(file);
+    setIsReadingIdBack(false);
+    if (!compressed.ok) {
+      setCaptainRegError(compressed.error);
+      return;
+    }
+    setIdBackFile(file);
+    setIdBackPreviewUrl(compressed.dataUrl);
+    setIdBackFileName(compressed.fileName);
+  };
+
   const handleLicenseSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     e.target.value = '';
@@ -289,28 +335,28 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     const normalizedPhone = normalizePhoneInput(drvPhone);
 
     if (cleanName.length < 3) {
-      setCaptainRegError('يرجى كتابة الاسم الثلاثي الكامل للكابتن.');
+      setCaptainRegError('يرجى كتابة الاسم بالكامل للكابتن (3 أحرف على الأقل).');
       return;
     }
     if (!isValidEgyptPhone(normalizedPhone)) {
-      setCaptainRegError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم.');
+      setCaptainRegError('يرجى إدخال رقم هاتف مصري صحيح مكون من 11 رقم يبدأ بـ 01.');
       return;
     }
     if (drvPassword.length < 6) {
       setCaptainRegError('يجب أن تتكون كلمة المرور من 6 أحرف على الأقل.');
       return;
     }
-    if (!drvModel.trim() || !drvPlate.trim()) {
-      setCaptainRegError('يرجى إدخال موديل المركبة ورقم اللوحة.');
-      return;
-    }
     if (!avatarCompressed) {
       setAvatarError('الصورة الشخصية للكابتن إجبارية — يرجى رفع صورة واضحة أو التقاط سيلفي.');
-      setCaptainRegError('يرجى رفع صورة شخصية واضحة للكابتن قبل التسجيل.');
+      setCaptainRegError('يرجى رفع الصورة الشخصية للكابتن قبل إتمام التسجيل.');
       return;
     }
-    if (!licenseFile && !licensePreviewUrl) {
-      setCaptainRegError('يرجى رفع صورة رخصة القيادة أو البطاقة الشخصية (مطلوبة للتوثيق).');
+    if (!idFrontFile && !idFrontPreviewUrl) {
+      setCaptainRegError('صورة وجه البطاقة الشخصية إجبارية — يرجى رفع صورة واضحة لوجه البطاقة.');
+      return;
+    }
+    if (!idBackFile && !idBackPreviewUrl) {
+      setCaptainRegError('صورة ظهر البطاقة الشخصية إجبارية — يرجى رفع صورة واضحة لظهر البطاقة.');
       return;
     }
 
@@ -323,10 +369,48 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       normalizedPhone
     );
 
-    let finalLicenseUrl = licensePreviewUrl;
-    let finalLicenseName = licenseFileName || 'مستند_الكابتن';
+    let finalIdFrontUrl = idFrontPreviewUrl;
+    let finalIdFrontName = idFrontFileName || 'وجه_البطاقة';
+    if (idFrontFile) {
+      const frontRes = await uploadCaptainDocumentToStorage(
+        idFrontFile,
+        normalizedPhone,
+        'id_front'
+      );
+      if (!frontRes.ok) {
+        setIsSubmittingCaptain(false);
+        setCaptainRegError(frontRes.error);
+        return;
+      }
+      finalIdFrontUrl = frontRes.publicUrl;
+      finalIdFrontName = frontRes.fileName;
+    }
+
+    let finalIdBackUrl = idBackPreviewUrl;
+    let finalIdBackName = idBackFileName || 'ظهر_البطاقة';
+    if (idBackFile) {
+      const backRes = await uploadCaptainDocumentToStorage(
+        idBackFile,
+        normalizedPhone,
+        'id_back'
+      );
+      if (!backRes.ok) {
+        setIsSubmittingCaptain(false);
+        setCaptainRegError(backRes.error);
+        return;
+      }
+      finalIdBackUrl = backRes.publicUrl;
+      finalIdBackName = backRes.fileName;
+    }
+
+    let finalLicenseUrl = licensePreviewUrl || '';
+    let finalLicenseName = licenseFileName || '';
     if (licenseFile) {
-      const licUploaded = await uploadDriverLicenseToStorage(licenseFile, normalizedPhone);
+      const licUploaded = await uploadCaptainDocumentToStorage(
+        licenseFile,
+        normalizedPhone,
+        'license'
+      );
       if (!licUploaded.ok) {
         setIsSubmittingCaptain(false);
         setCaptainRegError(licUploaded.error);
@@ -344,10 +428,14 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       vehicleType: drvVehicleType,
       carModel: drvModel.trim(),
       plateNumber: drvPlate.trim(),
-      carColor: drvColor.trim() || 'أسود / أصفر',
+      carColor: drvColor.trim(),
       avatarUrl: avatarUploaded.avatarUrl,
-      licenseDocUrl: finalLicenseUrl,
-      licenseFileName: finalLicenseName,
+      idFrontUrl: finalIdFrontUrl,
+      idBackUrl: finalIdBackUrl,
+      idFrontFileName: finalIdFrontName,
+      idBackFileName: finalIdBackName,
+      licenseDocUrl: finalLicenseUrl || undefined,
+      licenseFileName: finalLicenseName || undefined,
     });
     setIsSubmittingCaptain(false);
     if (!res.ok) {
@@ -486,7 +574,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
             <h1 className="text-4xl sm:text-5xl font-black leading-[1.15] tracking-tight text-[#0B1220] text-center lg:text-right drop-shadow-[0_4px_10px_rgba(11,18,32,0.14)]">
               تحرك بذكاء مع
               <span dir="ltr" className="block mt-1">
-                Twsilh
+                TAWSELA
               </span>
             </h1>
           </div>
@@ -569,8 +657,13 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                     <div className="font-black text-[#0F172A] truncate">{gateDisplayName}</div>
                     {pendingCaptain && (
                       <div className="text-slate-600 font-bold">
-                        {getVehicleOption(pendingCaptain.vehicleType).shortName} ·{' '}
-                        {pendingCaptain.carModel} ({pendingCaptain.plateNumber})
+                        {[
+                          getVehicleOption(pendingCaptain.vehicleType).shortName,
+                          pendingCaptain.carModel,
+                          pendingCaptain.plateNumber ? `(${pendingCaptain.plateNumber})` : '',
+                        ]
+                          .filter(Boolean)
+                          .join(' · ')}
                       </div>
                     )}
                     <div className="text-slate-500">
@@ -590,7 +683,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   </div>
                   <p>
                     أهلاً بك يا <strong>{gateDisplayName}</strong>. تم حفظ بياناتك بنجاح وحسابك الآن
-                    بانتظار مراجعة وموافقة إدارة Twsilh، وسيتم تفعيله لاستقبال الطلبات فور الموافقة.
+                    بانتظار مراجعة وموافقة إدارة TAWSELA، وسيتم تفعيله لاستقبال الطلبات فور الموافقة.
                   </p>
                   {onRefreshApprovalStatus && (
                     <button
@@ -641,7 +734,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       onOpenSupportForBlockedUser({
                         userId: gateUserId,
                         userRole: gateDisplayRole,
-                        userName: gateDisplayName || 'مستخدم Twsilh',
+                        userName: gateDisplayName || 'مستخدم TAWSELA',
                         userPhone: gateDisplayPhone,
                       })
                     }
@@ -1140,7 +1233,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                           <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            الاسم الثلاثي الكامل
+                            الاسم بالكامل <span className="text-rose-600 font-black">(إجباري)</span>
                           </label>
                           <input
                             type="text"
@@ -1156,7 +1249,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         </div>
                         <div>
                           <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            رقم الموبايل
+                            رقم الهاتف <span className="text-rose-600 font-black">(إجباري)</span>
                           </label>
                           <input
                             type="tel"
@@ -1178,7 +1271,8 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                           htmlFor="captain-reg-password"
                           className="block text-xs font-extrabold text-slate-800 mb-1"
                         >
-                          كلمة المرور (6 أحرف على الأقل)
+                          كلمة المرور (6 أحرف على الأقل){' '}
+                          <span className="text-rose-600 font-black">(إجباري)</span>
                         </label>
                         <div className="relative">
                           <input
@@ -1213,7 +1307,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
                       <div>
                         <label className="block text-xs font-extrabold text-slate-800 mb-1.5">
-                          نوع المركبة
+                          نوع المركبة <span className="text-slate-500 font-semibold">(اختياري)</span>
                         </label>
                         <div className="grid grid-cols-3 gap-2">
                           {VEHICLE_OPTIONS.map((v) => (
@@ -1237,33 +1331,31 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
                         <div>
                           <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            موديل المركبة
+                            موديل المركبة <span className="text-slate-500 font-semibold">(اختياري)</span>
                           </label>
                           <input
                             type="text"
-                            required
                             value={drvModel}
                             onChange={(e) => setDrvModel(e.target.value)}
-                            placeholder="بجاج RE / صني"
+                            placeholder="اختياري — مثال: بجاج RE"
                             className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-semibold focus:bg-white focus:outline-none focus:border-[#0F172A]"
                           />
                         </div>
                         <div>
                           <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            رقم اللوحة
+                            رقم اللوحة <span className="text-slate-500 font-semibold">(اختياري)</span>
                           </label>
                           <input
                             type="text"
-                            required
                             value={drvPlate}
                             onChange={(e) => setDrvPlate(e.target.value)}
-                            placeholder="ك ف ش 841"
+                            placeholder="اختياري — مثال: ك ف ش 841"
                             className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-bold focus:bg-white focus:outline-none focus:border-[#0F172A]"
                           />
                         </div>
                         <div>
                           <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                            المركز
+                            المركز <span className="text-slate-500 font-semibold">(اختياري)</span>
                           </label>
                           <select
                             value={drvCenter}
@@ -1281,13 +1373,13 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
                       <div>
                         <label className="block text-xs font-extrabold text-slate-800 mb-1">
-                          لون المركبة
+                          لون المركبة <span className="text-slate-500 font-semibold">(اختياري)</span>
                         </label>
                         <input
                           type="text"
                           value={drvColor}
                           onChange={(e) => setDrvColor(e.target.value)}
-                          placeholder="أسود / أصفر"
+                          placeholder="اختياري — مثال: أسود / أصفر"
                           className="w-full h-11 px-3 rounded-xl border border-slate-200 bg-[#F4F6F5] text-xs font-semibold focus:bg-white focus:outline-none focus:border-[#0F172A]"
                         />
                       </div>
@@ -1337,7 +1429,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                                     : 'رفع صورة شخصية واضحة للكابتن'}
                                 </div>
                                 <div className="text-[11px] text-slate-600">
-                                  ترفع مباشرة إلى باكت twsilh-assets وتظهر للراكب.
+                                  تُحفظ بأمان لمراجعة الإدارة وتظهر للراكب.
                                 </div>
                               </div>
                             </div>
@@ -1409,19 +1501,138 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         )}
                       </div>
 
-                      {/* Mandatory Driver License / ID Upload to twsilh-assets */}
+                      {/* Mandatory National ID Front & Back Upload */}
+                      <div className="space-y-2">
+                        <div className="flex items-center justify-between gap-2">
+                          <label className="block text-xs font-extrabold text-slate-800">
+                            صورة البطاقة الشخصية (وجه + ظهر){' '}
+                            <span className="text-rose-600 font-black">(إجبارية)</span>
+                          </label>
+                          <span className="text-[11px] font-bold text-slate-500">
+                            الوجه والظهر مطلوبان
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                          {/* Front ID */}
+                          <div className="space-y-1">
+                            <span className="block text-[11px] font-extrabold text-slate-700">
+                              وجه البطاقة <span className="text-rose-600">(إجباري)</span>
+                            </span>
+                            {!idFrontPreviewUrl ? (
+                              <label className="flex flex-col items-center justify-center gap-1.5 p-3 rounded-2xl border-2 border-dashed border-slate-300 bg-[#F4F6F5] hover:bg-slate-100 cursor-pointer text-center min-h-[88px]">
+                                <Upload className="w-4 h-4 text-slate-700" />
+                                <span className="text-[11px] font-bold text-slate-800">
+                                  {isReadingIdFront
+                                    ? 'جاري تجهيز وجه البطاقة...'
+                                    : 'رفع صورة وجه البطاقة'}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  onChange={handleIdFrontSelected}
+                                  className="sr-only"
+                                />
+                              </label>
+                            ) : (
+                              <div className="flex items-center gap-2.5 p-2 rounded-2xl border-2 border-[#B5F329] bg-lime-50">
+                                <img
+                                  src={idFrontPreviewUrl}
+                                  alt="معاينة وجه البطاقة"
+                                  className="w-12 h-10 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[11px] font-black text-[#0F172A] flex items-center gap-1">
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-[#4D7805] shrink-0" />
+                                    <span className="truncate">وجه البطاقة</span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-600 truncate">
+                                    {idFrontFileName}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setIdFrontFile(null);
+                                    setIdFrontPreviewUrl('');
+                                    setIdFrontFileName('');
+                                  }}
+                                  className="p-1.5 rounded-lg hover:bg-white text-slate-600 cursor-pointer"
+                                  aria-label="حذف صورة وجه البطاقة"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+
+                          {/* Back ID */}
+                          <div className="space-y-1">
+                            <span className="block text-[11px] font-extrabold text-slate-700">
+                              ظهر البطاقة <span className="text-rose-600">(إجباري)</span>
+                            </span>
+                            {!idBackPreviewUrl ? (
+                              <label className="flex flex-col items-center justify-center gap-1.5 p-3 rounded-2xl border-2 border-dashed border-slate-300 bg-[#F4F6F5] hover:bg-slate-100 cursor-pointer text-center min-h-[88px]">
+                                <Upload className="w-4 h-4 text-slate-700" />
+                                <span className="text-[11px] font-bold text-slate-800">
+                                  {isReadingIdBack
+                                    ? 'جاري تجهيز ظهر البطاقة...'
+                                    : 'رفع صورة ظهر البطاقة'}
+                                </span>
+                                <input
+                                  type="file"
+                                  accept="image/png,image/jpeg,image/webp"
+                                  onChange={handleIdBackSelected}
+                                  className="sr-only"
+                                />
+                              </label>
+                            ) : (
+                              <div className="flex items-center gap-2.5 p-2 rounded-2xl border-2 border-[#B5F329] bg-lime-50">
+                                <img
+                                  src={idBackPreviewUrl}
+                                  alt="معاينة ظهر البطاقة"
+                                  className="w-12 h-10 rounded-xl object-cover border border-slate-200 shrink-0 bg-white"
+                                />
+                                <div className="min-w-0 flex-1">
+                                  <div className="text-[11px] font-black text-[#0F172A] flex items-center gap-1">
+                                    <CheckCircle2 className="w-3.5 h-3.5 text-[#4D7805] shrink-0" />
+                                    <span className="truncate">ظهر البطاقة</span>
+                                  </div>
+                                  <div className="text-[10px] text-slate-600 truncate">
+                                    {idBackFileName}
+                                  </div>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setIdBackFile(null);
+                                    setIdBackPreviewUrl('');
+                                    setIdBackFileName('');
+                                  }}
+                                  className="p-1.5 rounded-lg hover:bg-white text-slate-600 cursor-pointer"
+                                  aria-label="حذف صورة ظهر البطاقة"
+                                >
+                                  <X className="w-4 h-4" />
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Optional Driver License Upload */}
                       <div className="space-y-1.5">
                         <label className="block text-xs font-extrabold text-slate-800">
-                          صورة رخصة القيادة أو البطاقة الشخصية{' '}
-                          <span className="text-rose-600 font-black">(إجبارية)</span>
+                          صورة رخصة القيادة{' '}
+                          <span className="text-slate-500 font-semibold">(اختياري)</span>
                         </label>
                         {!licensePreviewUrl ? (
-                          <label className="flex flex-col items-center justify-center gap-1.5 p-3.5 rounded-2xl border-2 border-dashed border-slate-300 bg-[#F4F6F5] hover:bg-slate-100 cursor-pointer text-center">
-                            <Upload className="w-5 h-5 text-slate-700" />
-                            <span className="text-xs font-bold text-slate-800">
+                          <label className="flex flex-col items-center justify-center gap-1.5 p-3 rounded-2xl border border-dashed border-slate-300 bg-[#F4F6F5] hover:bg-slate-100 cursor-pointer text-center">
+                            <Upload className="w-4 h-4 text-slate-600" />
+                            <span className="text-[11px] font-bold text-slate-700">
                               {isReadingLicense
-                                ? 'جاري ضغط وتجهيز المستند...'
-                                : 'اضغط لرفع صورة الرخصة أو البطاقة (PNG / JPG / WEBP)'}
+                                ? 'جاري ضغط وتجهيز الرخصة...'
+                                : 'اضغط لرفع صورة رخصة القيادة إن وجدت (اختياري)'}
                             </span>
                             <input
                               type="file"
@@ -1469,16 +1680,28 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         type="submit"
                         disabled={
                           isSubmittingCaptain ||
+                          drvName.trim().length < 3 ||
+                          !isValidEgyptPhone(normalizePhoneInput(drvPhone)) ||
+                          drvPassword.length < 6 ||
                           !avatarCompressed ||
-                          !licensePreviewUrl ||
+                          !idFrontPreviewUrl ||
+                          !idBackPreviewUrl ||
                           isProcessingAvatar ||
+                          isReadingIdFront ||
+                          isReadingIdBack ||
                           isReadingLicense
                         }
                         className={`w-full min-h-[52px] rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 ${
                           isSubmittingCaptain ||
+                          drvName.trim().length < 3 ||
+                          !isValidEgyptPhone(normalizePhoneInput(drvPhone)) ||
+                          drvPassword.length < 6 ||
                           !avatarCompressed ||
-                          !licensePreviewUrl ||
+                          !idFrontPreviewUrl ||
+                          !idBackPreviewUrl ||
                           isProcessingAvatar ||
+                          isReadingIdFront ||
+                          isReadingIdBack ||
                           isReadingLicense
                             ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
                             : 'bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] shadow-lg shadow-[#B5F329]/25 cursor-pointer'

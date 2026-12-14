@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownUp,
@@ -16,13 +16,16 @@ import {
   EyeOff,
   FileSpreadsheet,
   FlaskConical,
+  Headphones,
   ImagePlus,
   KeyRound,
   LayoutDashboard,
   Loader2,
   Lock,
   LogOut,
+  MapPin,
   Menu,
+  Navigation,
   Package,
   Percent,
   Phone,
@@ -30,6 +33,7 @@ import {
   Power,
   RefreshCw,
   RotateCcw,
+  Route,
   Search,
   Settings,
   ShieldAlert,
@@ -49,9 +53,18 @@ import {
 import {
   KFS_CENTERS,
   VEHICLE_OPTIONS,
+  getCenterById,
   getVehicleOption,
   isDriverWalletBlocked,
 } from '../data/kfsLocations';
+import {
+  fetchOsrmRoute,
+  searchLocalKfsPlaces,
+} from '../data/kfsPlaces';
+import {
+  findZoneNodeById,
+  resolveRequestPickupCoordinates,
+} from '../data/kfsVectorZones';
 import { DEFAULT_VEHICLE_PRICING } from '../data/seedData';
 import { normalizePhoneInput } from '../lib/authSecurity';
 import {
@@ -109,6 +122,7 @@ import {
 import { AdminSupportInbox } from './AdminSupportInbox';
 import { BrandLogo } from './BrandLogo';
 import { CaptainAvatar } from './CaptainAvatar';
+import { TwsilaLiveMap } from './TwsilaLiveMap';
 import { VehicleIcon } from './VehicleIcon';
 
 interface AdminDashboardProps {
@@ -117,6 +131,7 @@ interface AdminDashboardProps {
   activeTripsCount: number;
   liveRides?: RideRequest[];
   onAdminCancelRide?: (rideId: string) => Promise<{ ok: boolean; error?: string }>;
+  onTrackingRideChange?: (rideId: string | null) => void;
   onRefreshData?: () => void;
   transactions: WalletTransaction[];
   settings: PlatformSettings;
@@ -231,6 +246,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   activeTripsCount,
   liveRides = [],
   onAdminCancelRide,
+  onTrackingRideChange,
   onRefreshData,
   transactions,
   settings,
@@ -316,6 +332,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [staffCodeMsg, setStaffCodeMsg] = useState<string | null>(null);
   const [cancellingRideId, setCancellingRideId] = useState<string | null>(null);
   const [liveRideActionMsg, setLiveRideActionMsg] = useState<string | null>(null);
+  const [trackedRideId, setTrackedRideId] = useState<string | null>(null);
+  const [trackedOsrmRoute, setTrackedOsrmRoute] = useState<{
+    key: string;
+    geometry: [number, number][];
+    source: 'osrm' | 'haversine';
+    distanceKm: number;
+    estimatedMinutes: number;
+  } | null>(null);
   const [gsheetInput, setGsheetInput] = useState(settings.gsheetWebhookUrl || '');
   const [gsheetStatusMsg, setGsheetStatusMsg] = useState<string | null>(null);
   const [testingGsheet, setTestingGsheet] = useState(false);
@@ -337,6 +361,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     name: string;
     avatarUrl: string;
     subtitle?: string;
+    label?: string;
     approvalRequest?: RegistrationApprovalRequest;
   } | null>(null);
 
@@ -429,10 +454,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Primary Dashboard Navigation Tabs + Search States
   const [adminTab, setAdminTab] = useState<
-    'orders' | 'drivers' | 'riders' | 'wallets' | 'settings'
+    'orders' | 'drivers' | 'riders' | 'wallets' | 'support' | 'settings'
   >(() => (!isFullAdmin && !canManageWallets ? 'drivers' : 'orders'));
   const [driverSearch, setDriverSearch] = useState('');
   const [riderSearch, setRiderSearch] = useState('');
+
+  const handleMarkSupportThreadRead = useCallback(
+    (threadId: string) => {
+      onMarkSupportThreadReadByAdmin?.(threadId);
+    },
+    [onMarkSupportThreadReadByAdmin]
+  );
 
   useEffect(() => {
     if (!canEditSettings && adminTab === 'settings') {
@@ -565,6 +597,129 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     return result;
   };
+
+  useEffect(() => {
+    onTrackingRideChange?.(trackedRideId);
+    return () => {
+      onTrackingRideChange?.(null);
+    };
+  }, [trackedRideId, onTrackingRideChange]);
+
+  const trackedRide = useMemo(
+    () => (trackedRideId ? liveRides.find((r) => r.id === trackedRideId) || null : null),
+    [trackedRideId, liveRides]
+  );
+
+  const trackedCaptain = useMemo(() => {
+    if (!trackedRide) return null;
+    const capId = trackedRide.assignedDriverId || trackedRide.assignedOffer?.driverId;
+    if (!capId) return null;
+    return drivers.find((d) => d.id === capId) || null;
+  }, [trackedRide, drivers]);
+
+  const trackedPickupPin = useMemo(() => {
+    if (!trackedRide) return null;
+    const hasExactPickup =
+      typeof trackedRide.pickupLat === 'number' &&
+      Number.isFinite(trackedRide.pickupLat) &&
+      typeof trackedRide.pickupLng === 'number' &&
+      Number.isFinite(trackedRide.pickupLng);
+    let lat: number;
+    let lng: number;
+    if (hasExactPickup) {
+      lat = trackedRide.pickupLat!;
+      lng = trackedRide.pickupLng!;
+    } else {
+      const districtHit = searchLocalKfsPlaces(trackedRide.pickupDistrict || '', 1)[0];
+      if (districtHit && districtHit.centerId === trackedRide.pickupCenterId) {
+        lat = districtHit.lat;
+        lng = districtHit.lng;
+      } else {
+        const fallback = resolveRequestPickupCoordinates(trackedRide);
+        lat = fallback.lat;
+        lng = fallback.lng;
+      }
+    }
+    const centerName = getCenterById(trackedRide.pickupCenterId).name;
+    return {
+      lat,
+      lng,
+      label: trackedRide.pickupDistrict
+        ? `${centerName} · ${trackedRide.pickupDistrict}`
+        : centerName,
+    };
+  }, [trackedRide]);
+
+  const trackedDropoffPin = useMemo(() => {
+    if (!trackedRide) return null;
+    const hasExactDropoff =
+      typeof trackedRide.dropoffLat === 'number' &&
+      Number.isFinite(trackedRide.dropoffLat) &&
+      typeof trackedRide.dropoffLng === 'number' &&
+      Number.isFinite(trackedRide.dropoffLng);
+    let lat: number;
+    let lng: number;
+    if (hasExactDropoff) {
+      lat = trackedRide.dropoffLat!;
+      lng = trackedRide.dropoffLng!;
+    } else {
+      const zoneNode = findZoneNodeById(trackedRide.dropoffZoneId);
+      if (zoneNode) {
+        lat = zoneNode.lat;
+        lng = zoneNode.lng;
+      } else {
+        const districtHit = searchLocalKfsPlaces(trackedRide.dropoffDistrict || '', 1)[0];
+        if (districtHit && districtHit.centerId === trackedRide.dropoffCenterId) {
+          lat = districtHit.lat;
+          lng = districtHit.lng;
+        } else {
+          const dropCenter = getCenterById(trackedRide.dropoffCenterId);
+          lat = dropCenter.lat;
+          lng = dropCenter.lng;
+        }
+      }
+    }
+    const centerName = getCenterById(trackedRide.dropoffCenterId).name;
+    return {
+      lat,
+      lng,
+      label: trackedRide.dropoffDistrict
+        ? `${centerName} · ${trackedRide.dropoffDistrict}`
+        : centerName,
+    };
+  }, [trackedRide]);
+
+  const trackedRouteKey = useMemo(() => {
+    if (!trackedPickupPin || !trackedDropoffPin) return null;
+    return `${trackedPickupPin.lat.toFixed(4)},${trackedPickupPin.lng.toFixed(
+      4
+    )}->${trackedDropoffPin.lat.toFixed(4)},${trackedDropoffPin.lng.toFixed(4)}`;
+  }, [trackedPickupPin, trackedDropoffPin]);
+
+  useEffect(() => {
+    if (!trackedPickupPin || !trackedDropoffPin || !trackedRouteKey) {
+      setTrackedOsrmRoute(null);
+      return;
+    }
+    if (trackedOsrmRoute?.key === trackedRouteKey) return;
+    let cancelled = false;
+    void fetchOsrmRoute(
+      { lat: trackedPickupPin.lat, lng: trackedPickupPin.lng },
+      { lat: trackedDropoffPin.lat, lng: trackedDropoffPin.lng }
+    ).then((res) => {
+      if (cancelled) return;
+      setTrackedOsrmRoute({
+        key: trackedRouteKey,
+        geometry: res.geometry,
+        source: res.source,
+        distanceKm: res.distanceKm,
+        estimatedMinutes: res.estimatedMinutes,
+      });
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [trackedPickupPin, trackedDropoffPin, trackedRouteKey, trackedOsrmRoute?.key]);
 
   const handleSavePricingOnly = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -725,8 +880,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     onSaveSettings(next);
     setLogoStatusMsg(
       res.storageMode === 'supabase_storage'
-        ? `تم رفع شعار Twsilh (${res.fileName}) إلى Supabase Storage ومزامنته لحظياً.`
-        : `تم تحديث شعار Twsilh من الملف (${res.fileName}) وحفظه محلياً.`
+        ? `تم رفع شعار TAWSELA (${res.fileName}) إلى Supabase Storage ومزامنته لحظياً.`
+        : `تم تحديث شعار TAWSELA من الملف (${res.fileName}) وحفظه محلياً.`
     );
     setTimeout(() => setLogoStatusMsg(null), 4500);
   };
@@ -740,7 +895,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     onSaveSettings({ ...settings, brandLogoUrl: cleaned });
     setLogoStatusMsg(
-      cleaned ? 'تم تحديث شعار Twsilh بالرابط الجديد بنجاح.' : 'تمت استعادة الشعار الافتراضي لـ Twsilh.'
+      cleaned ? 'تم تحديث شعار TAWSELA بالرابط الجديد بنجاح.' : 'تمت استعادة الشعار الافتراضي لـ TAWSELA.'
     );
     setTimeout(() => setLogoStatusMsg(null), 4000);
   };
@@ -848,8 +1003,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         name: acc.fullName,
         phone: acc.phone,
         vehicleType: 'toktok',
-        carModel: 'بانتظار استكمال بيانات المركبة',
-        plateNumber: '—',
+        carModel: '',
+        plateNumber: '',
         centerName: acc.centerName || 'كفر الشيخ',
         createdAt: acc.createdAt || 'مسجل حديثاً',
       });
@@ -905,7 +1060,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const visibleAdminTabs = useMemo(() => {
     const tabs: {
-      id: 'orders' | 'drivers' | 'riders' | 'wallets' | 'settings';
+      id: 'orders' | 'drivers' | 'riders' | 'wallets' | 'support' | 'settings';
       label: string;
       badge?: number;
       pendingHighlight?: number;
@@ -931,6 +1086,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         badge: kpis.lowWalletDriversCount,
         Icon: Wallet,
       },
+      {
+        id: 'support',
+        label: 'محادثات الدعم',
+        badge: supportThreads.length,
+        pendingHighlight: kpis.unreadSupportCount,
+        Icon: Headphones,
+      },
     ];
     if (canEditSettings) {
       tabs.push({ id: 'settings', label: 'الإعدادات', Icon: Settings });
@@ -943,6 +1105,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     kpis.ridersCount,
     kpis.pendingRegsCount,
     kpis.lowWalletDriversCount,
+    supportThreads.length,
+    kpis.unreadSupportCount,
     canEditSettings,
   ]);
 
@@ -963,7 +1127,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           <div className="min-w-0 flex-1">
             <div className="flex items-center gap-2 flex-wrap">
               <h1 className="text-lg sm:text-2xl font-black text-[#0B1220] leading-snug break-words">
-                إدارة <span dir="ltr">Twsilh</span>
+                إدارة <span dir="ltr">TAWSELA</span>
               </h1>
               {staffProfile && (
                 <span className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-[#0B1220] text-[#B5F329] text-[11px] font-bold">
@@ -1187,7 +1351,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               <span>{label}</span>
               {typeof pendingHighlight === 'number' && pendingHighlight > 0 && (
                 <span className="px-2 py-0.5 rounded-lg text-[10px] font-mono-num font-black bg-amber-400 text-[#0B1220]">
-                  {pendingHighlight} بانتظار الموافقة
+                  {pendingHighlight} {id === 'support' ? 'غير مقروء' : 'بانتظار الموافقة'}
                 </span>
               )}
               {typeof badge === 'number' && badge > 0 && (
@@ -1205,6 +1369,24 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
           );
         })}
       </nav>
+
+      {kpis.unreadSupportCount > 0 && adminTab !== 'support' && onSendAdminSupportReply && (
+        <button
+          type="button"
+          onClick={() => setAdminTab('support')}
+          className="w-full px-4 py-3 rounded-2xl bg-[#0B1220] text-white border-2 border-[#B5F329] shadow-sm flex items-center justify-between gap-3 text-xs font-black cursor-pointer"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <Headphones className="w-4 h-4 text-[#B5F329] shrink-0 animate-bounce" />
+            <span className="truncate">
+              توجد {kpis.unreadSupportCount} رسالة دعم غير مقروءة من الركاب والكباتن
+            </span>
+          </span>
+          <span className="px-3 py-1 rounded-xl bg-[#B5F329] text-[#0B1220] text-[11px] shrink-0">
+            فتح محادثات الدعم
+          </span>
+        </button>
+      )}
 
       {/* TAB 1: CURRENT ORDERS (الطلبات الحالية + السجل المكتمل + التنبيهات) */}
       {adminTab === 'orders' && (
@@ -1314,27 +1496,37 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                         </div>
                       </div>
 
-                      {onAdminCancelRide && (
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
                         <button
                           type="button"
-                          disabled={cancellingRideId === ride.id}
-                          onClick={async () => {
-                            setCancellingRideId(ride.id);
-                            setLiveRideActionMsg(null);
-                            try {
-                              const res = await onAdminCancelRide(ride.id);
-                              if (!res.ok && res.error) {
-                                setLiveRideActionMsg(`تعذر إلغاء الطلب #${ride.id}: ${res.error}`);
-                              }
-                            } finally {
-                              setCancellingRideId(null);
-                            }
-                          }}
-                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer shrink-0 disabled:opacity-50"
+                          onClick={() => setTrackedRideId(ride.id)}
+                          className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#0B1220] hover:bg-slate-800 text-[#B5F329] text-xs font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
                         >
-                          {cancellingRideId === ride.id ? 'جاري الإلغاء...' : 'إلغاء إداري'}
+                          <MapPin className="w-3.5 h-3.5 shrink-0" />
+                          <span>متابعة على الخريطة</span>
                         </button>
-                      )}
+                        {onAdminCancelRide && (
+                          <button
+                            type="button"
+                            disabled={cancellingRideId === ride.id}
+                            onClick={async () => {
+                              setCancellingRideId(ride.id);
+                              setLiveRideActionMsg(null);
+                              try {
+                                const res = await onAdminCancelRide(ride.id);
+                                if (!res.ok && res.error) {
+                                  setLiveRideActionMsg(`تعذر إلغاء الطلب #${ride.id}: ${res.error}`);
+                                }
+                              } finally {
+                                setCancellingRideId(null);
+                              }
+                            }}
+                            className="min-h-[38px] px-3.5 py-1.5 rounded-xl bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700 text-xs font-bold cursor-pointer shrink-0 disabled:opacity-50"
+                          >
+                            {cancellingRideId === ride.id ? 'جاري الإلغاء...' : 'إلغاء إداري'}
+                          </button>
+                        )}
+                      </div>
                     </div>
                   );
                 })}
@@ -1551,6 +1743,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     {pendingCaptains.map((item) => {
                       const vOpt = getVehicleOption(item.vehicleType);
                       const isBusy = captainActionBusyId === item.id;
+                      const avatarSrc = sanitizeAvatarUrl(item.driver?.avatarUrl);
+                      const idFrontSrc = sanitizeAvatarUrl(item.driver?.idFrontUrl);
+                      const idBackSrc = sanitizeAvatarUrl(item.driver?.idBackUrl);
+                      const licenseSrc = sanitizeAvatarUrl(
+                        item.driver?.licenseDocUrl || item.driver?.licenseImageDataUrl
+                      );
+                      const vehicleSummary = [
+                        vOpt.shortName,
+                        item.carModel && item.carModel !== '—' ? item.carModel : '',
+                      ]
+                        .filter(Boolean)
+                        .join(' · ');
                       return (
                         <div
                           key={item.key}
@@ -1563,6 +1767,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 name={item.name}
                                 size="md"
                                 verified={false}
+                                onClick={
+                                  avatarSrc
+                                    ? () =>
+                                        setZoomAvatarTarget({
+                                          name: item.name,
+                                          avatarUrl: avatarSrc,
+                                          label: 'الصورة الشخصية للكابتن',
+                                          subtitle: item.phone,
+                                        })
+                                    : undefined
+                                }
                               />
                               <div className="min-w-0 space-y-0.5">
                                 <div className="text-sm font-black text-[#0B1220] truncate">
@@ -1573,10 +1788,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 </div>
                                 <div className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5 flex-wrap pt-0.5">
                                   <VehicleIcon type={item.vehicleType} className="w-4 h-4" />
-                                  <span>{vOpt.shortName}</span>
-                                  <span>·</span>
-                                  <span>{item.carModel}</span>
-                                  {item.plateNumber !== '—' && (
+                                  <span>{vehicleSummary || vOpt.shortName}</span>
+                                  {item.plateNumber && item.plateNumber !== '—' && (
                                     <span className="text-slate-500">({item.plateNumber})</span>
                                   )}
                                 </div>
@@ -1594,6 +1807,114 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             </span>
                           </div>
 
+                          {/* Required Verification Photos Strip (Avatar + ID Front + ID Back) */}
+                          <div className="grid grid-cols-3 gap-2 pt-1">
+                            <button
+                              type="button"
+                              disabled={!avatarSrc}
+                              onClick={() =>
+                                avatarSrc &&
+                                setZoomAvatarTarget({
+                                  name: item.name,
+                                  avatarUrl: avatarSrc,
+                                  label: 'الصورة الشخصية للكابتن',
+                                  subtitle: item.phone,
+                                })
+                              }
+                              className={`p-1.5 rounded-xl border text-right transition-colors ${
+                                avatarSrc
+                                  ? 'border-slate-200 bg-[#F8FAFC] hover:border-[#B5F329] cursor-pointer'
+                                  : 'border-dashed border-slate-200 bg-slate-50 opacity-70 cursor-default'
+                              }`}
+                            >
+                              {avatarSrc ? (
+                                <img
+                                  src={avatarSrc}
+                                  alt={`الصورة الشخصية — ${item.name}`}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-14 object-cover rounded-lg border border-slate-200 bg-white"
+                                />
+                              ) : (
+                                <div className="w-full h-14 rounded-lg bg-slate-100 flex items-center justify-center text-[10px] text-slate-400 font-bold">
+                                  غير مرفقة
+                                </div>
+                              )}
+                              <div className="text-[10px] font-extrabold text-[#0B1220] mt-1 truncate text-center">
+                                الصورة الشخصية
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={!idFrontSrc}
+                              onClick={() =>
+                                idFrontSrc &&
+                                setZoomAvatarTarget({
+                                  name: item.name,
+                                  avatarUrl: idFrontSrc,
+                                  label: 'صورة وجه البطاقة الشخصية',
+                                  subtitle: item.phone,
+                                })
+                              }
+                              className={`p-1.5 rounded-xl border text-right transition-colors ${
+                                idFrontSrc
+                                  ? 'border-slate-200 bg-[#F8FAFC] hover:border-[#B5F329] cursor-pointer'
+                                  : 'border-dashed border-slate-200 bg-slate-50 opacity-70 cursor-default'
+                              }`}
+                            >
+                              {idFrontSrc ? (
+                                <img
+                                  src={idFrontSrc}
+                                  alt={`وجه البطاقة — ${item.name}`}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-14 object-cover rounded-lg border border-slate-200 bg-white"
+                                />
+                              ) : (
+                                <div className="w-full h-14 rounded-lg bg-slate-100 flex items-center justify-center text-[10px] text-slate-400 font-bold">
+                                  غير مرفقة
+                                </div>
+                              )}
+                              <div className="text-[10px] font-extrabold text-[#0B1220] mt-1 truncate text-center">
+                                وجه البطاقة
+                              </div>
+                            </button>
+
+                            <button
+                              type="button"
+                              disabled={!idBackSrc}
+                              onClick={() =>
+                                idBackSrc &&
+                                setZoomAvatarTarget({
+                                  name: item.name,
+                                  avatarUrl: idBackSrc,
+                                  label: 'صورة ظهر البطاقة الشخصية',
+                                  subtitle: item.phone,
+                                })
+                              }
+                              className={`p-1.5 rounded-xl border text-right transition-colors ${
+                                idBackSrc
+                                  ? 'border-slate-200 bg-[#F8FAFC] hover:border-[#B5F329] cursor-pointer'
+                                  : 'border-dashed border-slate-200 bg-slate-50 opacity-70 cursor-default'
+                              }`}
+                            >
+                              {idBackSrc ? (
+                                <img
+                                  src={idBackSrc}
+                                  alt={`ظهر البطاقة — ${item.name}`}
+                                  referrerPolicy="no-referrer"
+                                  className="w-full h-14 object-cover rounded-lg border border-slate-200 bg-white"
+                                />
+                              ) : (
+                                <div className="w-full h-14 rounded-lg bg-slate-100 flex items-center justify-center text-[10px] text-slate-400 font-bold">
+                                  غير مرفقة
+                                </div>
+                              )}
+                              <div className="text-[10px] font-extrabold text-[#0B1220] mt-1 truncate text-center">
+                                ظهر البطاقة
+                              </div>
+                            </button>
+                          </div>
+
                           <div className="flex items-center gap-2 pt-1 flex-wrap">
                             {item.driver && canReviewDrivers && (
                               <button
@@ -1602,7 +1923,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-[#0B1220] flex items-center gap-1 cursor-pointer"
                               >
                                 <Eye className="w-3.5 h-3.5" />
-                                <span>عرض المستندات</span>
+                                <span>
+                                  {licenseSrc ? 'عرض كل المستندات' : 'عرض المستندات'}
+                                </span>
                               </button>
                             )}
                             <button
@@ -1881,10 +2204,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             <div className="font-bold text-[#0B1220] flex items-center gap-1.5">
                               <VehicleIcon type={driver.vehicleType} className="w-4 h-4 text-slate-600" />
                               <span>{vehicleOpt.shortName}</span>
-                              <span className="text-slate-400 font-normal">· {driver.carModel}</span>
+                              {driver.carModel && (
+                                <span className="text-slate-400 font-normal">· {driver.carModel}</span>
+                              )}
                             </div>
                             <div className="text-[11px] text-slate-500 mt-0.5">
-                              {driver.plateNumber} · <span className="font-mono-num">{driver.completedTrips} مشوار</span>
+                              {driver.plateNumber ? `${driver.plateNumber} · ` : ''}
+                              <span className="font-mono-num">{driver.completedTrips} مشوار</span>
                             </div>
                           </td>
                           <td className="py-3 px-3">
@@ -2949,9 +3275,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         <AdminSupportInbox
           threads={supportThreads}
           messagesByThreadId={supportMessagesByThreadId}
-          adminName={staffProfile?.name || 'إدارة Twsilh'}
+          adminName={staffProfile?.name || 'إدارة TAWSELA'}
           onSendReply={onSendAdminSupportReply}
-          onMarkThreadRead={(threadId) => onMarkSupportThreadReadByAdmin?.(threadId)}
+          onMarkThreadRead={handleMarkSupportThreadRead}
           onResolveThread={(threadId) => onResolveSupportThread?.(threadId)}
           onReopenThread={(threadId) => onReopenSupportThread?.(threadId)}
         />
@@ -3127,9 +3453,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <AdminSupportInbox
               threads={supportThreads}
               messagesByThreadId={supportMessagesByThreadId}
-              adminName={staffProfile?.name || 'إدارة Twsilh'}
+              adminName={staffProfile?.name || 'إدارة TAWSELA'}
               onSendReply={onSendAdminSupportReply}
-              onMarkThreadRead={(threadId) => onMarkSupportThreadReadByAdmin?.(threadId)}
+              onMarkThreadRead={handleMarkSupportThreadRead}
               onResolveThread={(threadId) => onResolveSupportThread?.(threadId)}
               onReopenThread={(threadId) => onReopenSupportThread?.(threadId)}
             />
@@ -3202,6 +3528,27 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </table>
             </div>
           </section>
+        </div>
+      )}
+
+      {/* TAB 4B: SUPPORT CHATS INBOX (محادثات الدعم مع الركاب والكباتن) */}
+      {adminTab === 'support' && (
+        <div className="space-y-5">
+          {onSendAdminSupportReply ? (
+            <AdminSupportInbox
+              threads={supportThreads}
+              messagesByThreadId={supportMessagesByThreadId}
+              adminName={staffProfile?.name || 'إدارة TAWSELA'}
+              onSendReply={onSendAdminSupportReply}
+              onMarkThreadRead={handleMarkSupportThreadRead}
+              onResolveThread={(threadId) => onResolveSupportThread?.(threadId)}
+              onReopenThread={(threadId) => onReopenSupportThread?.(threadId)}
+            />
+          ) : (
+            <div className="bg-white rounded-2xl border border-slate-200 p-8 text-center text-xs text-slate-500">
+              صلاحية الرد على محادثات الدعم غير مفعلة لهذا الحساب.
+            </div>
+          )}
         </div>
       )}
 
@@ -3942,7 +4289,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="flex items-center gap-2 min-w-0">
               <ImagePlus className="w-5 h-5 text-slate-800 shrink-0" />
               <h2 className="text-sm sm:text-base font-extrabold text-slate-900">
-                تخصيص شعار التطبيق (Twsilh)
+                تخصيص شعار التطبيق (TAWSELA)
               </h2>
             </div>
             {settings.brandLogoUrl && canEditSettings && (
@@ -4669,8 +5016,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <div className="bg-slate-50 rounded-xl p-3 text-xs space-y-1 border border-slate-200">
               <div className="font-bold text-slate-900">
-                المركبة: {getVehicleOption(reviewDriver.vehicleType).name} · {reviewDriver.carModel} (
-                {reviewDriver.plateNumber})
+                المركبة:{' '}
+                {[
+                  getVehicleOption(reviewDriver.vehicleType).name,
+                  reviewDriver.carModel,
+                  reviewDriver.plateNumber ? `(${reviewDriver.plateNumber})` : '',
+                ]
+                  .filter(Boolean)
+                  .join(' · ')}
               </div>
               <div className="text-slate-600">
                 المركز: {reviewDriver.centerName} · موبايل:{' '}
@@ -4679,24 +5032,81 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </div>
 
             {(() => {
+              const avatarSrc = sanitizeAvatarUrl(reviewDriver.avatarUrl);
+              const idFrontSrc = sanitizeAvatarUrl(reviewDriver.idFrontUrl);
+              const idBackSrc = sanitizeAvatarUrl(reviewDriver.idBackUrl);
               const docImageSrc = sanitizeAvatarUrl(
                 reviewDriver.licenseDocUrl || reviewDriver.licenseImageDataUrl
               );
-              return docImageSrc ? (
-                <div className="space-y-1.5">
-                  <div className="text-xs font-bold text-slate-700">
-                    الملف المرفق: {reviewDriver.licenseFileName || 'صورة الرخصة / البطاقة'}
+              const hasAnyImage = Boolean(avatarSrc || idFrontSrc || idBackSrc || docImageSrc);
+              if (!hasAnyImage) {
+                return (
+                  <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
+                    لا توجد صور مرفقة لهذا الكابتن حتى الآن.
                   </div>
-                  <img
-                    src={docImageSrc}
-                    alt={`مستند كابتن ${reviewDriver.name}`}
-                    referrerPolicy="no-referrer"
-                    className="w-full max-h-72 object-contain rounded-xl border border-slate-200 bg-slate-950"
-                  />
-                </div>
-              ) : (
-                <div className="p-6 rounded-xl bg-slate-50 border border-dashed border-slate-300 text-center text-xs text-slate-500">
-                  لم يقم هذا الكابتن برفع صورة رخصة إضافية (حساب مُعتمد مبدئياً).
+                );
+              }
+              return (
+                <div className="space-y-3">
+                  {avatarSrc && (
+                    <div className="space-y-1">
+                      <div className="text-xs font-extrabold text-slate-800">
+                        الصورة الشخصية للكابتن
+                      </div>
+                      <img
+                        src={avatarSrc}
+                        alt={`الصورة الشخصية — ${reviewDriver.name}`}
+                        referrerPolicy="no-referrer"
+                        className="w-full max-h-56 object-contain rounded-xl border border-slate-200 bg-slate-950"
+                      />
+                    </div>
+                  )}
+
+                  {(idFrontSrc || idBackSrc) && (
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      {idFrontSrc && (
+                        <div className="space-y-1">
+                          <div className="text-xs font-extrabold text-slate-800">
+                            وجه البطاقة الشخصية
+                          </div>
+                          <img
+                            src={idFrontSrc}
+                            alt={`وجه البطاقة — ${reviewDriver.name}`}
+                            referrerPolicy="no-referrer"
+                            className="w-full max-h-52 object-contain rounded-xl border border-slate-200 bg-slate-950"
+                          />
+                        </div>
+                      )}
+                      {idBackSrc && (
+                        <div className="space-y-1">
+                          <div className="text-xs font-extrabold text-slate-800">
+                            ظهر البطاقة الشخصية
+                          </div>
+                          <img
+                            src={idBackSrc}
+                            alt={`ظهر البطاقة — ${reviewDriver.name}`}
+                            referrerPolicy="no-referrer"
+                            className="w-full max-h-52 object-contain rounded-xl border border-slate-200 bg-slate-950"
+                          />
+                        </div>
+                      )}
+                    </div>
+                  )}
+
+                  {docImageSrc && (
+                    <div className="space-y-1">
+                      <div className="text-xs font-bold text-slate-700">
+                        رخصة القيادة / مستند إضافي:{' '}
+                        {reviewDriver.licenseFileName || 'صورة الرخصة'}
+                      </div>
+                      <img
+                        src={docImageSrc}
+                        alt={`مستند كابتن ${reviewDriver.name}`}
+                        referrerPolicy="no-referrer"
+                        className="w-full max-h-56 object-contain rounded-xl border border-slate-200 bg-slate-950"
+                      />
+                    </div>
+                  )}
                 </div>
               );
             })()}
@@ -4851,7 +5261,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="flex items-start justify-between gap-3 border-b border-slate-100 pb-3">
               <div className="min-w-0">
                 <div className="text-[11px] font-black text-[#4D7805]">
-                  مراجعة الصورة الشخصية للكابتن
+                  {zoomAvatarTarget.label || 'مراجعة الصورة الشخصية للكابتن'}
                 </div>
                 <h3 className="text-base font-black text-[#0B1220] truncate">
                   {zoomAvatarTarget.name}
@@ -4873,7 +5283,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             <div className="rounded-2xl bg-[#0B1220] p-2 border-2 border-[#B5F329] overflow-hidden flex items-center justify-center">
               <img
                 src={zoomAvatarTarget.avatarUrl}
-                alt={`الصورة الشخصية المكبرة للكابتن ${zoomAvatarTarget.name}`}
+                alt={`معاينة مستند ${zoomAvatarTarget.name}`}
                 className="w-full max-h-96 object-contain rounded-xl"
               />
             </div>
@@ -4899,7 +5309,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                     const req = zoomAvatarTarget.approvalRequest!;
                     setZoomAvatarTarget(null);
                     setRejectTarget(req);
-                    setRejectReason('الصورة الشخصية غير واضحة أو لا تطابق شروط Twsilh');
+                    setRejectReason('الصورة الشخصية غير واضحة أو لا تطابق شروط TAWSELA');
                   }}
                   className="h-11 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
                 >
@@ -5314,7 +5724,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
                 <div className="space-y-1">
                   <div className="text-sm font-black text-white">
-                    {staffProfile?.name || 'إدارة Twsilh'}
+                    {staffProfile?.name || 'إدارة TAWSELA'}
                   </div>
                   <div dir="ltr" className="text-[11px] font-mono-num text-slate-400 text-right">
                     {staffProfile?.codeOrEmail || '—'}
@@ -5405,6 +5815,200 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             )}
           </div>
           <div className="flex-1" />
+        </div>
+      )}
+
+      {/* Admin Live Trip Map Tracking Modal */}
+      {trackedRideId && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0B1220]/75 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4"
+          dir="rtl"
+        >
+          <div className="w-full max-w-4xl bg-white rounded-3xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[92vh]">
+            {/* Modal Header */}
+            <div className="px-4 py-3 bg-[#0B1220] text-white flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <span className="w-8 h-8 rounded-xl bg-[#B5F329] text-[#0B1220] flex items-center justify-center shrink-0">
+                  <Navigation className="w-4 h-4" />
+                </span>
+                <div className="min-w-0">
+                  <div className="text-sm font-black truncate">
+                    متابعة الرحلة على الخريطة #{trackedRideId}
+                  </div>
+                  <div className="text-[11px] text-slate-300 truncate">
+                    تحديث تلقائي مستمر لموقع الكابتن وحالة المسار من Supabase
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTrackedRideId(null)}
+                className="w-9 h-9 rounded-xl bg-white/10 hover:bg-white/20 text-white flex items-center justify-center cursor-pointer shrink-0"
+                aria-label="إغلاق نافذة المتابعة"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {trackedRide ? (
+              (() => {
+                const statusLabels: Record<TripStatus, { label: string; cls: string }> = {
+                  bidding: { label: 'قيد التفاوض', cls: 'bg-[#B5F329] text-[#0B1220]' },
+                  driver_assigned: { label: 'تم تعيين كابتن', cls: 'bg-sky-100 text-sky-900' },
+                  arrived: { label: 'الكابتن وصل', cls: 'bg-indigo-100 text-indigo-900' },
+                  in_progress: { label: 'الرحلة جارية', cls: 'bg-[#0B1220] text-[#B5F329]' },
+                  arrived_pickup: { label: 'وصل للاستلام', cls: 'bg-sky-100 text-sky-900' },
+                  picked_up: { label: 'استلم الطرد', cls: 'bg-indigo-100 text-indigo-900' },
+                  in_transit: { label: 'في الطريق', cls: 'bg-[#0B1220] text-[#B5F329]' },
+                  arrived_dropoff: { label: 'وصل للمستلم', cls: 'bg-teal-100 text-teal-900' },
+                  failed_delivery: { label: 'تعذر التسليم', cls: 'bg-rose-100 text-rose-900' },
+                  completed: { label: 'مكتملة', cls: 'bg-emerald-100 text-emerald-800' },
+                  delivered: { label: 'تم التسليم', cls: 'bg-emerald-100 text-emerald-800' },
+                  returned: { label: 'مرتجع', cls: 'bg-rose-100 text-rose-800' },
+                  cancelled: { label: 'ملغاة', cls: 'bg-slate-200 text-slate-700' },
+                };
+                const stBadge = statusLabels[trackedRide.status] || {
+                  label: trackedRide.status,
+                  cls: 'bg-slate-100 text-slate-800',
+                };
+                const capName =
+                  trackedCaptain?.name ||
+                  trackedRide.assignedOffer?.driverName ||
+                  'بانتظار قبول كابتن';
+                const vehOption = getVehicleOption(trackedRide.vehicleType);
+                const fareValue = trackedRide.finalFare ?? trackedRide.offeredFare;
+                const capLat =
+                  trackedCaptain?.currentLat ?? trackedRide.assignedCaptainLat;
+                const capLng =
+                  trackedCaptain?.currentLng ?? trackedRide.assignedCaptainLng;
+                const liveCapLoc =
+                  typeof capLat === 'number' &&
+                  Number.isFinite(capLat) &&
+                  typeof capLng === 'number' &&
+                  Number.isFinite(capLng)
+                    ? {
+                        lat: capLat,
+                        lng: capLng,
+                        centerId: trackedCaptain?.currentCenterId,
+                        zoneId: trackedCaptain?.current_zone_id,
+                        label: trackedCaptain?.currentZoneName || capName,
+                      }
+                    : null;
+
+                return (
+                  <div className="flex flex-col flex-1 min-h-0 overflow-y-auto">
+                    {/* Compact 5-Field Trip Info Bar */}
+                    <div className="px-4 py-3 bg-[#F8FAFC] border-b border-slate-200 space-y-2 shrink-0">
+                      <div className="grid grid-cols-2 sm:grid-cols-5 gap-2 text-xs">
+                        <div className="p-2 rounded-xl bg-white border border-slate-200 min-w-0">
+                          <div className="text-[10px] font-bold text-slate-500">اسم الراكب</div>
+                          <div className="font-black text-[#0B1220] truncate">
+                            {trackedRide.passengerName}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-xl bg-white border border-slate-200 min-w-0">
+                          <div className="text-[10px] font-bold text-slate-500">اسم الكابتن</div>
+                          <div className="font-black text-[#0B1220] truncate">{capName}</div>
+                        </div>
+                        <div className="p-2 rounded-xl bg-white border border-slate-200 min-w-0">
+                          <div className="text-[10px] font-bold text-slate-500">نوع المركبة</div>
+                          <div className="font-black text-[#0B1220] truncate">
+                            {vehOption.shortName}
+                          </div>
+                        </div>
+                        <div className="p-2 rounded-xl bg-white border border-slate-200 min-w-0">
+                          <div className="text-[10px] font-bold text-slate-500">
+                            حالة الرحلة الحالية
+                          </div>
+                          <span
+                            className={`inline-block mt-0.5 px-2 py-0.5 rounded-lg text-[10px] font-black ${stBadge.cls}`}
+                          >
+                            {stBadge.label}
+                          </span>
+                        </div>
+                        <div className="p-2 rounded-xl bg-[#0B1220] text-white min-w-0 col-span-2 sm:col-span-1">
+                          <div className="text-[10px] font-bold text-slate-300">السعر</div>
+                          <div className="font-black font-mono-num text-[#B5F329]">
+                            {fareValue} ج.م
+                          </div>
+                        </div>
+                      </div>
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-600">
+                        <div className="flex items-center gap-1.5 min-w-0">
+                          <Route className="w-3.5 h-3.5 text-[#5D8A0A] shrink-0" />
+                          <span className="truncate">
+                            من <strong className="text-[#0B1220]">{trackedRide.pickupDistrict}</strong> →{' '}
+                            إلى <strong className="text-[#0B1220]">{trackedRide.dropoffDistrict}</strong>
+                          </span>
+                        </div>
+                        <div className="flex items-center gap-2 font-mono-num shrink-0">
+                          <span>{trackedOsrmRoute?.distanceKm ?? trackedRide.distanceKm} كم</span>
+                          {trackedCaptain?.locationUpdatedAt && (
+                            <span className="text-emerald-700 font-bold">
+                              آخر إحداثيات:{' '}
+                              {new Date(trackedCaptain.locationUpdatedAt).toLocaleTimeString('ar-EG', {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                              })}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    {/* Live Map Container */}
+                    <div className="p-3 flex-1 min-h-[380px] sm:min-h-[460px] flex flex-col">
+                      <TwsilaLiveMap
+                        mode="admin"
+                        activeTripPickup={trackedPickupPin}
+                        activeTripDropoff={trackedDropoffPin}
+                        routeGeometry={trackedOsrmRoute?.geometry || null}
+                        routeSource={trackedOsrmRoute?.source || null}
+                        captainLocation={liveCapLoc}
+                        trackedCaptainInfo={
+                          trackedCaptain || trackedRide.assignedOffer
+                            ? {
+                                name: capName,
+                                vehicleType:
+                                  trackedCaptain?.vehicleType || trackedRide.vehicleType,
+                                plateNumber:
+                                  trackedCaptain?.plateNumber ||
+                                  trackedRide.assignedOffer?.plateNumber,
+                                updatedAt: trackedCaptain?.locationUpdatedAt,
+                              }
+                            : null
+                        }
+                        onManualRefresh={onRefreshData}
+                        distanceKm={trackedOsrmRoute?.distanceKm ?? trackedRide.distanceKm}
+                        estimatedMinutes={
+                          trackedOsrmRoute?.estimatedMinutes ?? trackedRide.estimatedMinutes
+                        }
+                        estimatedFare={fareValue}
+                        allowPinDrag={false}
+                      />
+                    </div>
+                  </div>
+                );
+              })()
+            ) : (
+              <div className="p-8 text-center space-y-3">
+                <div className="text-sm font-black text-[#0B1220]">
+                  انتهت هذه الرحلة أو تم إلغاؤها من قائمة الرحلات الجارية
+                </div>
+                <p className="text-xs text-slate-500">
+                  يمكنك مراجعة سجل المشاوير المكتملة أدناه أو متابعة رحلة أخرى نشطة.
+                </p>
+                <button
+                  type="button"
+                  onClick={() => setTrackedRideId(null)}
+                  className="px-4 py-2 rounded-xl bg-[#0B1220] text-[#B5F329] text-xs font-black cursor-pointer"
+                >
+                  إغلاق نافذة المتابعة
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       )}
     </div>

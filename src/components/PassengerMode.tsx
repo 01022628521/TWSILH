@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowLeft,
@@ -50,6 +50,7 @@ import {
   searchFreeLiveKfsPlaces,
   searchLocalKfsPlaces,
 } from '../data/kfsPlaces';
+import { normalizePhoneInput } from '../lib/authSecurity';
 import {
   GPS_UNAVAILABLE_MESSAGE,
   captureAccurateGpsPosition,
@@ -243,6 +244,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const [showSupportChat, setShowSupportChat] = useState(false);
   const [isSubmittingRide, setIsSubmittingRide] = useState(false);
   const [isReorderingExpired, setIsReorderingExpired] = useState(false);
+  const [confirmCancelAssignedTrip, setConfirmCancelAssignedTrip] = useState(false);
   const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
   // Booking & Vehicle State
@@ -342,22 +344,42 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     activeRequest?.chatMessages.length ?? 0
   );
 
-  const riderSupportUserId = passengerProfile?.phone || 'guest-rider';
-  const riderSupportUserName = passengerProfile?.name || 'راكب توصيلة';
-  const riderSupportUserPhone = passengerProfile?.phone || '';
+  const riderNormPhone = normalizePhoneInput(passengerProfile?.phone || '');
+  const riderSupportUserId = riderNormPhone || 'guest-rider';
+  const riderSupportUserName = passengerProfile?.name || 'راكب TAWSELA';
+  const riderSupportUserPhone = riderNormPhone || passengerProfile?.phone || '';
 
   const riderSupportThreads = useMemo(
     () =>
-      supportThreads.filter(
-        (t) => t.userRole === 'rider' && t.userId === riderSupportUserId
-      ),
-    [supportThreads, riderSupportUserId]
+      supportThreads.filter((t) => {
+        if (t.userRole !== 'rider') return false;
+        if (!riderNormPhone) return t.userId === 'guest-rider';
+        return (
+          t.userId === riderSupportUserId ||
+          normalizePhoneInput(t.userId) === riderNormPhone ||
+          normalizePhoneInput(t.userPhone) === riderNormPhone
+        );
+      }),
+    [supportThreads, riderSupportUserId, riderNormPhone]
   );
 
   const unreadSupportCount = useMemo(
     () =>
       riderSupportThreads.reduce((sum, t) => sum + (t.unreadForUser || 0), 0),
     [riderSupportThreads]
+  );
+
+  const handleMarkActiveTripChatRead = useCallback(() => {
+    if (activeRequest?.id) {
+      onMarkChatRead?.(activeRequest.id);
+    }
+  }, [activeRequest?.id, onMarkChatRead]);
+
+  const handleMarkSupportRead = useCallback(
+    (threadId: string) => {
+      onMarkSupportThreadRead?.(threadId);
+    },
+    [onMarkSupportThreadRead]
   );
 
   const totalCompletedSpend = useMemo(
@@ -1035,6 +1057,29 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       ].includes(activeRequest.status)
   );
 
+  const assignedCaptainInfo = useMemo(() => {
+    if (!activeRequest) return null;
+    if (activeRequest.assignedOffer) return activeRequest.assignedOffer;
+    if (!activeRequest.assignedDriverId) return null;
+    const drv = drivers.find((d) => d.id === activeRequest.assignedDriverId);
+    return {
+      id: `ASSIGNED-${activeRequest.id}`,
+      requestId: activeRequest.id,
+      driverId: activeRequest.assignedDriverId,
+      driverName: drv?.name || 'الكابتن',
+      vehicleType: activeRequest.vehicleType,
+      carModel: drv?.carModel || 'مركبة معتمدة',
+      plateNumber: drv?.plateNumber || '—',
+      carColor: drv?.carColor || '—',
+      rating: drv?.rating ?? 5,
+      etaMinutes: 5,
+      proposedFare: activeRequest.finalFare ?? activeRequest.offeredFare,
+      avatarUrl: drv?.avatarUrl,
+      source: 'live_driver' as const,
+      status: 'accepted' as const,
+    };
+  }, [activeRequest, drivers]);
+
   const currentStepIdx = activeRequest
     ? activeTimelineSteps.findIndex((s) => s.status === activeRequest.status)
     : -1;
@@ -1290,6 +1335,28 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
             </div>
 
             <div className="flex items-center gap-1.5 pointer-events-auto">
+              {onSendSupportMessage && (
+                <button
+                  type="button"
+                  onClick={() => setShowSupportChat(true)}
+                  aria-label="تواصل مع الإدارة"
+                  title="الدعم الفني وإدارة TAWSELA"
+                  className={`relative h-11 px-3 rounded-2xl border shadow-[0_6px_20px_rgba(15,23,42,0.16)] text-xs font-black flex items-center gap-1.5 cursor-pointer transition-colors ${
+                    unreadSupportCount > 0
+                      ? 'bg-[#0F172A] text-[#B5F329] border-[#B5F329]'
+                      : 'bg-white/95 hover:bg-white text-[#0F172A] border-slate-200'
+                  }`}
+                >
+                  <Headphones className="w-4 h-4 shrink-0" />
+                  <span className="hidden sm:inline">الإدارة</span>
+                  {unreadSupportCount > 0 && (
+                    <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#B5F329] text-[#0F172A] border border-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center animate-pulse">
+                      {unreadSupportCount}
+                    </span>
+                  )}
+                </button>
+              )}
+
               {isActiveTrip && (
                 <button
                   type="button"
@@ -1330,6 +1397,26 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
               )}
             </div>
           </div>
+
+          {unreadSupportCount > 0 && onSendSupportMessage && !showSupportChat && (
+            <div className="relative z-20 px-3 pt-2 pointer-events-auto max-w-xl mx-auto">
+              <button
+                type="button"
+                onClick={() => setShowSupportChat(true)}
+                className="w-full px-3.5 py-2 rounded-2xl bg-[#0F172A] text-white border border-[#B5F329] shadow-lg flex items-center justify-between gap-2 text-xs font-black cursor-pointer"
+              >
+                <span className="flex items-center gap-2 min-w-0">
+                  <Headphones className="w-4 h-4 text-[#B5F329] shrink-0" />
+                  <span className="truncate">
+                    رد جديد من الإدارة ({unreadSupportCount}) — اضغط لفتح المحادثة
+                  </span>
+                </span>
+                <span className="px-2 py-0.5 rounded-lg bg-[#B5F329] text-[#0F172A] text-[10px] shrink-0">
+                  فتح
+                </span>
+              </button>
+            </div>
+          )}
 
           {/* Map-Pin Confirmation Bar when rider taps "تحديد من/إلى على الخريطة" */}
           {mapPickBanner && !activeRequest ? (
@@ -1426,8 +1513,8 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                           <span>
                             {isBidding
                               ? `جاري البحث عن كباتن (${offers.length} عرض)`
-                              : activeRequest.assignedOffer
-                              ? `كابتن ${activeRequest.assignedOffer.driverName}`
+                              : assignedCaptainInfo
+                              ? `كابتن ${assignedCaptainInfo.driverName}`
                               : 'طلب نشط'}
                           </span>
                         </div>
@@ -1440,20 +1527,57 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       </span>
                     </div>
 
-                    <button
-                      type="button"
-                      onClick={() => setRiderTab('orders')}
-                      className="w-full h-12 rounded-2xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                    >
-                      <ClipboardList className="w-4 h-4" />
-                      <span>
-                        {isBidding
-                          ? offers.length > 0
-                            ? `عرض عروض الكباتن (${offers.length})`
-                            : 'متابعة البحث والعروض في طلباتي'
-                          : 'متابعة الرحلة والتواصل مع الكابتن'}
-                      </span>
-                    </button>
+                    {isActiveTrip && assignedCaptainInfo ? (
+                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                        <button
+                          type="button"
+                          onClick={() => setRiderTab('orders')}
+                          className="h-12 rounded-2xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                        >
+                          <ClipboardList className="w-4 h-4" />
+                          <span>متابعة حالة الرحلة</span>
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setShowChat(true);
+                            handleMarkActiveTripChatRead();
+                          }}
+                          className={`relative h-12 rounded-2xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors border ${
+                            unreadCaptainMessagesCount > 0
+                              ? 'bg-[#0F172A] text-[#B5F329] border-[#B5F329]'
+                              : 'bg-slate-900 hover:bg-slate-800 text-white border-slate-800'
+                          }`}
+                        >
+                          <MessageSquare className="w-4 h-4" />
+                          <span>شات الكابتن</span>
+                          {unreadCaptainMessagesCount > 0 ? (
+                            <span className="px-1.5 py-0.5 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num animate-pulse">
+                              {unreadCaptainMessagesCount} جديد
+                            </span>
+                          ) : totalChatMessagesCount > 0 ? (
+                            <span className="text-[10px] font-mono-num opacity-80">
+                              ({totalChatMessagesCount})
+                            </span>
+                          ) : null}
+                        </button>
+                      </div>
+                    ) : (
+                      <button
+                        type="button"
+                        onClick={() => setRiderTab('orders')}
+                        className="w-full h-12 rounded-2xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <ClipboardList className="w-4 h-4" />
+                        <span>
+                          {isBidding
+                            ? offers.length > 0
+                              ? `عرض عروض الكباتن (${offers.length})`
+                              : 'متابعة البحث والعروض في طلباتي'
+                            : 'متابعة الرحلة والتواصل مع الكابتن'}
+                        </span>
+                      </button>
+                    )}
                   </div>
                 ) : (
                   /* Rider Home Screen Card (inDrive Style): 1 Big Search Button + 3 Quick Service Cards */
@@ -1819,7 +1943,8 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                                   كابتن {offer.driverName}
                                 </div>
                                 <div className="text-xs text-slate-600 mt-0.5 truncate">
-                                  {offer.carModel} · لوحة {offer.plateNumber}
+                                  {offer.carModel || 'مركبة معتمدة'}
+                                  {offer.plateNumber ? ` · لوحة ${offer.plateNumber}` : ''}
                                 </div>
                                 <div className="flex items-center gap-2 text-xs text-slate-600 mt-1 font-mono-num">
                                   <span className="flex items-center gap-0.5 font-extrabold text-amber-600">
@@ -1874,15 +1999,36 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
             )}
 
             {/* ACTIVE TRIP / DELIVERY TRACKING VIEW */}
-            {isActiveTrip && activeRequest && activeRequest.assignedOffer && (
+            {isActiveTrip && activeRequest && assignedCaptainInfo && (
               <div className="space-y-4">
+                {unreadCaptainMessagesCount > 0 && !showChat && (
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowChat(true);
+                      handleMarkActiveTripChatRead();
+                    }}
+                    className="w-full px-4 py-3 rounded-2xl bg-[#0F172A] text-white border-2 border-[#B5F329] shadow-md flex items-center justify-between gap-2 text-xs font-black cursor-pointer"
+                  >
+                    <span className="flex items-center gap-2 min-w-0">
+                      <MessageSquare className="w-4 h-4 text-[#B5F329] shrink-0 animate-bounce" />
+                      <span className="truncate">
+                        رسالة جديدة من كابتن {assignedCaptainInfo.driverName} ({unreadCaptainMessagesCount})
+                      </span>
+                    </span>
+                    <span className="px-2.5 py-1 rounded-xl bg-[#B5F329] text-[#0F172A] text-[11px] shrink-0">
+                      فتح الشات والرد
+                    </span>
+                  </button>
+                )}
+
                 <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-3">
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-xs font-extrabold text-[#4D7805]">
                       {isDeliveryActive ? 'حالة توصيل الطرد' : 'حالة المشوار الحالي'}
                     </span>
                     <span className="text-sm font-black text-[#0F172A] font-mono-num">
-                      {activeRequest.finalFare ?? activeRequest.assignedOffer.proposedFare} ج.م (
+                      {activeRequest.finalFare ?? assignedCaptainInfo.proposedFare} ج.م (
                       {activeRequest.paymentMethod === 'instapay_vodafone'
                         ? 'إنستاباي / فودافون كاش'
                         : 'كاش'}
@@ -2009,26 +2155,29 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                   <div className="flex items-center gap-3">
                     <CaptainAvatar
                       avatarUrl={
-                        activeRequest.assignedOffer.avatarUrl ||
-                        drivers.find((d) => d.id === activeRequest.assignedOffer?.driverId)
+                        assignedCaptainInfo.avatarUrl ||
+                        drivers.find((d) => d.id === assignedCaptainInfo.driverId)
                           ?.avatarUrl
                       }
-                      name={activeRequest.assignedOffer.driverName}
+                      name={assignedCaptainInfo.driverName}
                       size="lg"
                       verified
                     />
                     <div className="min-w-0 flex-1">
                       <div className="text-sm font-black text-[#0F172A] truncate">
-                        كابتن {activeRequest.assignedOffer.driverName}
+                        كابتن {assignedCaptainInfo.driverName}
                       </div>
                       <div className="text-xs text-slate-500 truncate">
-                        {activeRequest.assignedOffer.carModel} ·{' '}
-                        {activeRequest.assignedOffer.carColor}
+                        {[assignedCaptainInfo.carModel, assignedCaptainInfo.carColor]
+                          .filter((v) => v && v !== '—')
+                          .join(' · ') || 'مركبة معتمدة'}
                       </div>
                       <div className="text-xs font-bold text-slate-700 mt-0.5">
-                        لوحة: {activeRequest.assignedOffer.plateNumber} ·{' '}
+                        {assignedCaptainInfo.plateNumber && assignedCaptainInfo.plateNumber !== '—'
+                          ? `لوحة: ${assignedCaptainInfo.plateNumber} · `
+                          : ''}
                         <span className="text-amber-600 font-mono-num">
-                          ★ {activeRequest.assignedOffer.rating}
+                          ★ {assignedCaptainInfo.rating}
                         </span>
                       </div>
                     </div>
@@ -2079,7 +2228,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       type="button"
                       onClick={() => {
                         setShowChat(true);
-                        onMarkChatRead?.(activeRequest.id);
+                        handleMarkActiveTripChatRead();
                       }}
                       className="relative min-h-[44px] rounded-xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
                     >
@@ -2113,16 +2262,20 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                     const currentStatusLabel =
                       activeTimelineSteps[currentStepIdx]?.label || 'الرحلة نشطة';
                     const fareDisplay =
-                      activeRequest.finalFare ?? activeRequest.assignedOffer.proposedFare;
+                      activeRequest.finalFare ?? assignedCaptainInfo.proposedFare;
                     const basePath = import.meta.env.BASE_URL || '/';
                     const tripLink =
                       typeof window !== 'undefined'
                         ? `${window.location.origin}${basePath}?trip=${encodeURIComponent(activeRequest.id)}`
                         : `https://01022628521.github.io/TWSILH/?trip=${encodeURIComponent(activeRequest.id)}`;
                     const waText = [
-                      `🚗 متابعة رحلتي على Twsilh (${activeRequest.id})`,
-                      `👤 الكابتن: ${activeRequest.assignedOffer.driverName}`,
-                      `🚘 المركبة: ${activeRequest.assignedOffer.carModel} · لوحة: ${activeRequest.assignedOffer.plateNumber}`,
+                      `🚗 متابعة رحلتي على TAWSELA (${activeRequest.id})`,
+                      `👤 الكابتن: ${assignedCaptainInfo.driverName}`,
+                      `🚘 المركبة: ${assignedCaptainInfo.carModel || 'مركبة معتمدة'}${
+                        assignedCaptainInfo.plateNumber && assignedCaptainInfo.plateNumber !== '—'
+                          ? ` · لوحة: ${assignedCaptainInfo.plateNumber}`
+                          : ''
+                      }`,
                       `📍 من: ${activeRequest.pickupDistrict}`,
                       `🏁 إلى: ${activeRequest.dropoffDistrict}`,
                       `📌 الحالة الآن: ${currentStatusLabel}`,
@@ -2166,25 +2319,51 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
 
                   {showCallToast && (
                     <div className="p-2.5 rounded-xl bg-[#B5F329]/25 border border-[#B5F329] text-xs font-bold text-[#0F172A] text-center">
-                      جاري الاتصال الهاتفي بكابتن {activeRequest.assignedOffer.driverName}...
+                      جاري الاتصال الهاتفي بكابتن {assignedCaptainInfo.driverName}...
+                    </div>
+                  )}
+
+                  {(activeRequest.status === 'driver_assigned' ||
+                    activeRequest.status === 'arrived' ||
+                    activeRequest.status === 'arrived_pickup') && (
+                    <div className="pt-2 border-t border-slate-100">
+                      {!confirmCancelAssignedTrip ? (
+                        <button
+                          type="button"
+                          onClick={() => setConfirmCancelAssignedTrip(true)}
+                          className="w-full min-h-[40px] px-3 rounded-xl border border-rose-200 bg-rose-50/70 hover:bg-rose-100 text-rose-700 text-xs font-bold cursor-pointer transition-colors"
+                        >
+                          إلغاء الطلب
+                        </button>
+                      ) : (
+                        <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 space-y-2">
+                          <div className="text-xs font-black text-rose-900 text-center">
+                            هل تريد بالتأكيد إلغاء هذا الطلب قبل بدء الرحلة؟
+                          </div>
+                          <div className="grid grid-cols-2 gap-2">
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setConfirmCancelAssignedTrip(false);
+                                onCancelRequest();
+                              }}
+                              className="min-h-[38px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black cursor-pointer transition-colors"
+                            >
+                              تأكيد الإلغاء
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => setConfirmCancelAssignedTrip(false)}
+                              className="min-h-[38px] rounded-xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0F172A] text-xs font-bold cursor-pointer transition-colors"
+                            >
+                              تراجع
+                            </button>
+                          </div>
+                        </div>
+                      )}
                     </div>
                   )}
                 </div>
-
-                <TripChatDrawer
-                  isOpen={showChat}
-                  onClose={() => setShowChat(false)}
-                  orderId={activeRequest.id}
-                  viewerRole="rider"
-                  counterpartName={activeRequest.assignedOffer.driverName}
-                  hidePhoneNumber={activeRequest.hidePhoneNumber ?? true}
-                  orderMessages={orderMessages}
-                  legacyChatMessages={activeRequest.chatMessages}
-                  onSendMessage={(text, quickTag) =>
-                    onSendChat(text, 'passenger', quickTag)
-                  }
-                  onMarkRead={() => onMarkChatRead?.(activeRequest.id)}
-                />
 
                 {isCompletedOrDelivered && activeRequest.status !== 'returned' && (
                   <div className="bg-white rounded-2xl border-2 border-[#B5F329] p-4 space-y-4">
@@ -2196,7 +2375,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       <p className="text-xs text-slate-600">
                         المبلغ النهائي:{' '}
                         <strong className="text-[#0F172A] font-mono-num">
-                          {activeRequest.finalFare ?? activeRequest.assignedOffer.proposedFare} ج.م
+                          {activeRequest.finalFare ?? assignedCaptainInfo.proposedFare} ج.م
                         </strong>
                       </p>
                     </div>
@@ -3173,7 +3352,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                   </div>
                   <div className="min-w-0">
                     <div className="text-sm font-black truncate">
-                      {passengerProfile?.name || 'راكب توصيلة'}
+                      {passengerProfile?.name || 'راكب TAWSELA'}
                     </div>
                     <div className="text-xs font-mono-num text-slate-300 truncate" dir="ltr">
                       {passengerProfile?.phone || 'حساب راكب كفر الشيخ'}
@@ -3389,7 +3568,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       )}
 
       {/* Rider Complaint Modal */}
-      {showComplaintModal && activeRequest && activeRequest.assignedOffer && onSubmitComplaint && (
+      {showComplaintModal && activeRequest && assignedCaptainInfo && onSubmitComplaint && (
         <div className="fixed inset-0 z-50 bg-slate-950/60 backdrop-blur-xs flex items-center justify-center p-4">
           <div className="bg-white rounded-2xl max-w-sm w-full p-5 space-y-4 border border-slate-200 shadow-2xl">
             <div className="flex items-center justify-between">
@@ -3408,7 +3587,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
 
             <div className="p-2.5 rounded-xl bg-slate-50 border border-slate-200 text-xs">
               الكابتن:{' '}
-              <strong className="text-[#0F172A]">{activeRequest.assignedOffer.driverName}</strong>
+              <strong className="text-[#0F172A]">{assignedCaptainInfo.driverName}</strong>
             </div>
 
             <div className="space-y-1.5">
@@ -3445,7 +3624,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                 rows={3}
                 value={complaintDetails}
                 onChange={(e) => setComplaintDetails(e.target.value)}
-                placeholder="اكتب ما حدث ليتم مراجعته فوراً من إدارة Twsilh..."
+                placeholder="اكتب ما حدث ليتم مراجعته فوراً من إدارة TAWSELA..."
                 className="w-full p-2.5 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#0F172A]"
               />
             </div>
@@ -3457,8 +3636,8 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                   onSubmitComplaint({
                     orderId: activeRequest.id,
                     captainId:
-                      activeRequest.assignedDriverId || activeRequest.assignedOffer!.driverId,
-                    captainName: activeRequest.assignedOffer!.driverName,
+                      activeRequest.assignedDriverId || assignedCaptainInfo.driverId,
+                    captainName: assignedCaptainInfo.driverName,
                     category: complaintCategory,
                     details: complaintDetails,
                   });
@@ -3482,6 +3661,23 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
         </div>
       )}
 
+      {isActiveTrip && activeRequest && assignedCaptainInfo && (
+        <TripChatDrawer
+          isOpen={showChat}
+          onClose={() => setShowChat(false)}
+          orderId={activeRequest.id}
+          viewerRole="rider"
+          counterpartName={assignedCaptainInfo.driverName}
+          hidePhoneNumber={activeRequest.hidePhoneNumber ?? true}
+          orderMessages={orderMessages}
+          legacyChatMessages={activeRequest.chatMessages}
+          onSendMessage={(text, quickTag) =>
+            onSendChat(text, 'passenger', quickTag)
+          }
+          onMarkRead={handleMarkActiveTripChatRead}
+        />
+      )}
+
       {onSendSupportMessage && (
         <SupportChatModal
           isOpen={showSupportChat}
@@ -3494,7 +3690,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
           threads={riderSupportThreads}
           messagesByThreadId={supportMessagesByThreadId}
           onSendMessage={onSendSupportMessage}
-          onMarkThreadRead={(threadId) => onMarkSupportThreadRead?.(threadId)}
+          onMarkThreadRead={handleMarkSupportRead}
           onUpdateThreadTopic={onUpdateSupportThreadTopic}
         />
       )}

@@ -62,40 +62,56 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
   const [draft, setDraft] = useState('');
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const onMarkReadRef = useRef(onMarkRead);
+  onMarkReadRef.current = onMarkRead;
 
   const quickReplies =
     viewerRole === 'rider' ? RIDER_QUICK_REPLIES : CAPTAIN_QUICK_REPLIES;
 
-  // Merge Realtime order_messages with fallback legacy chatMessages seamlessly without duplicates
+  // Strictly bind messages to this orderId/rideId and merge any legacy fallback messages cleanly
   const normalizedMessages = useMemo<OrderMessage[]>(() => {
-    if (orderMessages.length > 0) {
-      return [...orderMessages].sort(
-        (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
-      );
+    const map = new Map<string, OrderMessage>();
+    for (const m of orderMessages) {
+      if ((m.orderId && m.orderId !== orderId) && m.rideId !== orderId) continue;
+      map.set(m.id, m);
     }
-    return legacyChatMessages.map((m) => ({
-      id: m.id,
-      orderId,
-      senderId: m.senderId || m.sender,
-      senderRole:
-        m.senderRole ?? (m.sender === 'passenger' ? 'rider' : 'captain'),
-      senderName: m.senderName,
-      messageText: m.text,
-      quickTag: m.quickTag,
-      createdAt: m.timestamp,
-      isRead: Boolean(m.isRead),
-    }));
+    for (const m of legacyChatMessages) {
+      if (map.has(m.id)) continue;
+      map.set(m.id, {
+        id: m.id,
+        orderId,
+        rideId: orderId,
+        senderId: m.senderId || m.sender,
+        senderRole:
+          m.senderRole ?? (m.sender === 'passenger' ? 'rider' : 'captain'),
+        senderName: m.senderName,
+        messageText: m.text,
+        quickTag: m.quickTag,
+        createdAt: m.timestamp,
+        isRead: Boolean(m.isRead),
+      });
+    }
+    return Array.from(map.values()).sort(
+      (a, b) => new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime()
+    );
   }, [orderMessages, legacyChatMessages, orderId]);
+
+  const hasUnreadFromCounterpart = useMemo(
+    () => normalizedMessages.some((m) => m.senderRole !== viewerRole && !m.isRead),
+    [normalizedMessages, viewerRole]
+  );
 
   useEffect(() => {
     if (!isOpen) return;
-    onMarkRead?.();
+    if (hasUnreadFromCounterpart) {
+      onMarkReadRef.current?.();
+    }
     const timer = setTimeout(() => {
       listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
       inputRef.current?.focus();
     }, 60);
     return () => clearTimeout(timer);
-  }, [isOpen, normalizedMessages.length, onMarkRead]);
+  }, [isOpen, orderId, normalizedMessages.length, hasUnreadFromCounterpart]);
 
   if (!isOpen) return null;
 
@@ -174,14 +190,14 @@ export const TripChatDrawer: React.FC<TripChatDrawerProps> = ({
               <EyeOff className="w-3.5 h-3.5 text-[#4D7805] shrink-0" />
               <span>
                 {viewerRole === 'rider'
-                  ? 'رقم هاتفك مخفي عن الكابتن — التواصل يتم عبر الشات الآمن داخل Twsilh.'
+                  ? 'رقم هاتفك مخفي عن الكابتن — التواصل يتم عبر الشات الآمن داخل TAWSELA.'
                   : 'الراكب أخفى رقم هاتفه لحماية الخصوصية — تواصل معه مباشرة عبر هذا الشات.'}
               </span>
             </>
           ) : (
             <>
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
-              <span>محادثة مباشرة وموثقة للطلب داخل تطبيق Twsilh.</span>
+              <span>محادثة مباشرة وموثقة للطلب داخل تطبيق TAWSELA.</span>
             </>
           )}
         </div>

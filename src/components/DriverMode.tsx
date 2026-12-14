@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   Banknote,
@@ -51,6 +51,7 @@ import {
   isWithinKafrElSheikh,
   reverseGeocodeKfs,
 } from '../data/kfsPlaces';
+import { normalizePhoneInput } from '../lib/authSecurity';
 import {
   GPS_UNAVAILABLE_MESSAGE,
   captureAccurateGpsPosition,
@@ -211,12 +212,17 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const [showSupportChat, setShowSupportChat] = useState(false);
   const [showDriverMenu, setShowDriverMenu] = useState(false);
 
+  const normDriverPhone = normalizePhoneInput(currentDriver.phone || '');
   const captainSupportThreads = useMemo(
     () =>
       supportThreads.filter(
-        (t) => t.userRole === 'captain' && t.userId === currentDriver.id
+        (t) =>
+          t.userRole === 'captain' &&
+          (t.userId === currentDriver.id ||
+            (Boolean(normDriverPhone) &&
+              normalizePhoneInput(t.userPhone) === normDriverPhone))
       ),
-    [supportThreads, currentDriver.id]
+    [supportThreads, currentDriver.id, normDriverPhone]
   );
 
   const unreadSupportCount = useMemo(
@@ -228,6 +234,19 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const unreadRiderMessagesCount = useMemo(
     () => orderMessages.filter((m) => m.senderRole === 'rider' && !m.isRead).length,
     [orderMessages]
+  );
+
+  const handleMarkActiveTripChatRead = useCallback(() => {
+    if (activeDriverTrip?.id) {
+      onMarkChatRead?.(activeDriverTrip.id);
+    }
+  }, [activeDriverTrip?.id, onMarkChatRead]);
+
+  const handleMarkSupportRead = useCallback(
+    (threadId: string) => {
+      onMarkSupportThreadRead?.(threadId);
+    },
+    [onMarkSupportThreadRead]
   );
 
   // Captain Active Location, Live GPS & Proximity Radius State
@@ -307,9 +326,17 @@ export const DriverMode: React.FC<DriverModeProps> = ({
     lng: 0,
   });
 
-  // Continuously update Captain's live (lat, lng) in Supabase while is_online = true
+  const hasActiveDriverTrip = Boolean(
+    activeDriverTrip &&
+      activeDriverTrip.status !== 'completed' &&
+      activeDriverTrip.status !== 'delivered' &&
+      activeDriverTrip.status !== 'returned' &&
+      activeDriverTrip.status !== 'cancelled'
+  );
+
+  // Continuously update Captain's live (lat, lng) in Supabase while is_online = true OR active trip in progress
   useEffect(() => {
-    if (!currentDriver.isOnline) return;
+    if (!currentDriver.isOnline && !hasActiveDriverTrip) return;
     if (typeof navigator === 'undefined' || !navigator.geolocation) return;
 
     const watchId = navigator.geolocation.watchPosition(
@@ -363,7 +390,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
       navigator.geolocation.clearWatch(watchId);
       captainGpsAbortRef.current?.abort();
     };
-  }, [currentDriver.isOnline, currentDriver.id]);
+  }, [currentDriver.isOnline, currentDriver.id, hasActiveDriverTrip]);
 
   // Delivery OTP & Return states
   const [otpInput, setOtpInput] = useState('');
@@ -729,7 +756,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
       : captainPickupFallbackEst?.estimatedMinutes ?? null;
 
   const whatsappMessage = [
-    `مرحباً إدارة Twsilh (أحمد عبدالحميد)، أرغب في تأكيد شحن محفظتي:`,
+    `مرحباً إدارة TAWSELA (أحمد عبدالحميد)، أرغب في تأكيد شحن محفظتي:`,
     `• اسم الكابتن: ${currentDriver.name}`,
     `• كود الكابتن: ${currentDriver.id}`,
     `• نوع المركبة: ${currentVehicleOpt.name}`,
@@ -775,7 +802,9 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   كابتن {currentDriver.name}
                 </div>
                 <div className="text-[11px] text-slate-600 font-semibold truncate">
-                  {currentVehicleOpt.shortName} · {currentDriver.plateNumber}
+                  {[currentVehicleOpt.shortName, currentDriver.plateNumber]
+                    .filter(Boolean)
+                    .join(' · ')}
                 </div>
               </div>
             </div>
@@ -785,12 +814,16 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               onClick={() => setShowSupportChat(true)}
               title="دعم الإدارة"
               aria-label="تواصل مع الإدارة"
-              className="relative min-h-[40px] px-3 py-1.5 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0F172A] text-xs font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+              className={`relative min-h-[40px] px-3 py-1.5 rounded-2xl border text-xs font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
+                unreadSupportCount > 0
+                  ? 'bg-[#0F172A] text-[#B5F329] border-[#B5F329]'
+                  : 'bg-[#F8FAFC] hover:bg-slate-100 border-slate-200 text-[#0F172A]'
+              }`}
             >
-              <Headphones className="w-4 h-4 text-[#0F172A] shrink-0" />
-              <span className="hidden sm:inline">الدعم</span>
+              <Headphones className="w-4 h-4 shrink-0" />
+              <span>الإدارة</span>
               {unreadSupportCount > 0 && (
-                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center">
+                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center animate-pulse">
                   {unreadSupportCount}
                 </span>
               )}
@@ -1804,6 +1837,27 @@ export const DriverMode: React.FC<DriverModeProps> = ({
 
                 return (
                   <div className="pt-2.5 border-t border-slate-100 space-y-2.5">
+                    {unreadRiderMessagesCount > 0 && !showChat && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setShowChat(true);
+                          handleMarkActiveTripChatRead();
+                        }}
+                        className="w-full px-3.5 py-2.5 rounded-2xl bg-[#0F172A] text-white border-2 border-[#B5F329] flex items-center justify-between gap-2 text-xs font-black cursor-pointer"
+                      >
+                        <span className="flex items-center gap-2 min-w-0">
+                          <MessageSquare className="w-4 h-4 text-[#B5F329] shrink-0 animate-bounce" />
+                          <span className="truncate">
+                            رسالة جديدة من الراكب ({unreadRiderMessagesCount})
+                          </span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded-lg bg-[#B5F329] text-[#0F172A] text-[10px] shrink-0">
+                          فتح والرد
+                        </span>
+                      </button>
+                    )}
+
                     {isRiderPhoneHidden ? (
                       <div className="space-y-2">
                         <div className="px-3 py-2 rounded-xl bg-[#F8FAFC] border border-slate-200 flex items-center gap-2 text-xs font-bold text-slate-700">
@@ -1814,14 +1868,14 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                           type="button"
                           onClick={() => {
                             setShowChat(true);
-                            onMarkChatRead?.(activeDriverTrip.id);
+                            handleMarkActiveTripChatRead();
                           }}
                           className="w-full min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
                         >
                           <MessageSquare className="w-4 h-4" />
                           <span>مراسلة الراكب (شات)</span>
                           {unreadRiderMessagesCount > 0 ? (
-                            <span className="px-1.5 py-0.2 rounded-full bg-white text-[#0F172A] border border-[#0F172A]/20 text-[10px] font-mono-num">
+                            <span className="px-1.5 py-0.2 rounded-full bg-white text-[#0F172A] border border-[#0F172A]/20 text-[10px] font-mono-num animate-pulse">
                               {unreadRiderMessagesCount}
                             </span>
                           ) : totalMsgs > 0 ? (
@@ -1853,14 +1907,14 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                           type="button"
                           onClick={() => {
                             setShowChat(true);
-                            onMarkChatRead?.(activeDriverTrip.id);
+                            handleMarkActiveTripChatRead();
                           }}
                           className="min-h-[46px] rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
                         >
                           <MessageSquare className="w-4 h-4" />
                           <span>شات</span>
                           {unreadRiderMessagesCount > 0 ? (
-                            <span className="px-1.5 py-0.2 rounded-full bg-white text-[#0F172A] border border-[#0F172A]/20 text-[10px] font-mono-num">
+                            <span className="px-1.5 py-0.2 rounded-full bg-white text-[#0F172A] border border-[#0F172A]/20 text-[10px] font-mono-num animate-pulse">
                               {unreadRiderMessagesCount}
                             </span>
                           ) : totalMsgs > 0 ? (
@@ -1884,7 +1938,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                       onSendMessage={(text, quickTag) =>
                         onSendChat(activeDriverTrip.id, text, 'driver', quickTag)
                       }
-                      onMarkRead={() => onMarkChatRead?.(activeDriverTrip.id)}
+                      onMarkRead={handleMarkActiveTripChatRead}
                     />
 
                     <button
@@ -2349,7 +2403,9 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200">
                   <div className="text-[11px] text-slate-500 font-semibold">الفئة والموديل</div>
                   <div className="text-xs font-black text-[#0F172A] mt-0.5 truncate">
-                    {currentVehicleOpt.shortName} · {currentDriver.carModel}
+                    {[currentVehicleOpt.shortName, currentDriver.carModel]
+                      .filter(Boolean)
+                      .join(' · ')}
                   </div>
                 </div>
                 <div className="p-3 rounded-2xl bg-[#F8FAFC] border border-slate-200">
@@ -2751,7 +2807,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
           threads={captainSupportThreads}
           messagesByThreadId={supportMessagesByThreadId}
           onSendMessage={onSendSupportMessage}
-          onMarkThreadRead={(threadId) => onMarkSupportThreadRead?.(threadId)}
+          onMarkThreadRead={handleMarkSupportRead}
           onUpdateThreadTopic={onUpdateSupportThreadTopic}
         />
       )}
@@ -2770,7 +2826,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               <div className="bg-white text-[#0F172A] p-5 space-y-3 border-b border-slate-200">
                 <div className="flex items-center justify-between">
                   <span className="px-2.5 py-1 rounded-xl bg-[#B5F329] text-[#0F172A] text-xs font-black">
-                    حساب الكابتن — Twsilh
+                    حساب الكابتن — TAWSELA
                   </span>
                   <button
                     type="button"
@@ -2797,7 +2853,9 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                       {currentDriver.phone}
                     </div>
                     <div className="text-[11px] text-emerald-700 font-bold">
-                      {currentVehicleOpt.shortName} · {currentDriver.plateNumber}
+                      {[currentVehicleOpt.shortName, currentDriver.plateNumber]
+                        .filter(Boolean)
+                        .join(' · ')}
                     </div>
                   </div>
                 </div>

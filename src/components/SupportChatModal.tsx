@@ -11,6 +11,7 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
+import { normalizePhoneInput } from '../lib/authSecurity';
 import {
   compressSupportAttachmentFile,
   sanitizeSupportAttachmentUrl,
@@ -96,15 +97,30 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
   const topics = userRole === 'rider' ? RIDER_TOPICS : CAPTAIN_TOPICS;
   const quickChips = userRole === 'rider' ? RIDER_QUICK_CHIPS : CAPTAIN_QUICK_CHIPS;
 
+  const normPhone = normalizePhoneInput(userPhone || '');
+  const normUserId = normalizePhoneInput(userId || '');
   const userThreads = useMemo(
     () =>
       threads
-        .filter((t) => t.userRole === userRole && t.userId === userId)
+        .filter((t) => {
+          if (t.userRole !== userRole) return false;
+          if (t.userId === userId) return true;
+          if (normPhone && normalizePhoneInput(t.userPhone) === normPhone) return true;
+          if (
+            userRole === 'rider' &&
+            normUserId &&
+            (normalizePhoneInput(t.userId) === normUserId ||
+              normalizePhoneInput(t.userPhone) === normUserId)
+          ) {
+            return true;
+          }
+          return false;
+        })
         .sort(
           (a, b) =>
             new Date(b.lastMessageAt).getTime() - new Date(a.lastMessageAt).getTime()
         ),
-    [threads, userRole, userId]
+    [threads, userRole, userId, normPhone, normUserId]
   );
 
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
@@ -119,6 +135,8 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
 
   const listEndRef = useRef<HTMLDivElement | null>(null);
   const inputRef = useRef<HTMLInputElement | null>(null);
+  const onMarkThreadReadRef = useRef(onMarkThreadRead);
+  onMarkThreadReadRef.current = onMarkThreadRead;
 
   const activeThread = useMemo(() => {
     if (composeNewThread) return null;
@@ -148,17 +166,27 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
     );
   }, [activeThread, messagesByThreadId]);
 
+  const hasUnreadAdminMessages = useMemo(
+    () =>
+      Boolean(
+        activeThread &&
+          ((activeThread.unreadForUser || 0) > 0 ||
+            activeMessages.some((m) => m.senderRole === 'admin' && !m.isRead))
+      ),
+    [activeThread, activeMessages]
+  );
+
   useEffect(() => {
     if (!isOpen) return;
-    if (activeThread && activeThread.unreadForUser > 0) {
-      onMarkThreadRead(activeThread.id);
+    if (activeThread && hasUnreadAdminMessages) {
+      onMarkThreadReadRef.current?.(activeThread.id);
     }
     const timer = setTimeout(() => {
       listEndRef.current?.scrollIntoView({ behavior: 'smooth' });
       inputRef.current?.focus();
     }, 80);
     return () => clearTimeout(timer);
-  }, [isOpen, activeThread?.id, activeThread?.unreadForUser, activeMessages.length, onMarkThreadRead]);
+  }, [isOpen, activeThread?.id, hasUnreadAdminMessages, activeMessages.length]);
 
   if (!isOpen) return null;
 
@@ -240,7 +268,7 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
       }`}
       role="dialog"
       aria-modal="true"
-      aria-label="تواصل مع إدارة Twsilh"
+      aria-label="تواصل مع إدارة TAWSELA"
     >
       <div className="bg-white w-full sm:max-w-lg rounded-t-[28px] sm:rounded-[28px] border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
         {/* Header */}
@@ -256,7 +284,7 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
               <Headphones className="w-5 h-5" />
             </div>
             <div className="min-w-0">
-              <h3 className="text-sm font-black truncate">تواصل مع إدارة Twsilh</h3>
+              <h3 className="text-sm font-black truncate">تواصل مع إدارة TAWSELA</h3>
               <p
                 className={`text-[11px] truncate ${
                   isCaptainLight ? 'text-slate-500' : 'text-slate-300'
@@ -469,7 +497,7 @@ export const SupportChatModal: React.FC<SupportChatModalProps> = ({
                   <div className="flex items-center gap-1 text-[10px] text-slate-500 mt-1 px-1 font-mono-num">
                     <span>
                       {msg.senderRole === 'admin'
-                        ? 'إدارة Twsilh'
+                        ? 'إدارة TAWSELA'
                         : msg.senderName || userName}
                     </span>
                     <span aria-hidden="true">·</span>

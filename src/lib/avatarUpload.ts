@@ -186,7 +186,7 @@ export async function compressCaptainAvatarFile(
 async function uploadToTwsilhAssetsBucket(
   blob: Blob,
   dataUrlFallback: string,
-  folder: 'captains' | 'licenses' | 'logos',
+  folder: 'captains' | 'licenses' | 'id_cards' | 'logos',
   hint: string,
   contentType = 'image/jpeg',
   ext = 'jpg'
@@ -253,9 +253,10 @@ export async function uploadCaptainAvatarToStorage(
   return { avatarUrl: res.publicUrl, storageMode: res.storageMode };
 }
 
-export async function uploadDriverLicenseToStorage(
+export async function uploadCaptainDocumentToStorage(
   file: File,
-  phoneHint = 'license'
+  phoneHint = 'doc',
+  docType: 'id_front' | 'id_back' | 'license' = 'license'
 ): Promise<
   | {
       ok: true;
@@ -269,11 +270,12 @@ export async function uploadDriverLicenseToStorage(
   if (!compressed.ok) {
     return { ok: false, error: compressed.error };
   }
+  const folder = docType === 'license' ? 'licenses' : 'id_cards';
   const uploaded = await uploadToTwsilhAssetsBucket(
     compressed.blob,
     compressed.dataUrl,
-    'licenses',
-    phoneHint,
+    folder,
+    `${phoneHint}_${docType}`,
     'image/jpeg',
     'jpg'
   );
@@ -283,6 +285,21 @@ export async function uploadDriverLicenseToStorage(
     fileName: compressed.fileName,
     storageMode: uploaded.storageMode,
   };
+}
+
+export async function uploadDriverLicenseToStorage(
+  file: File,
+  phoneHint = 'license'
+): Promise<
+  | {
+      ok: true;
+      publicUrl: string;
+      fileName: string;
+      storageMode: 'supabase_storage' | 'data_url_fallback';
+    }
+  | { ok: false; error: string }
+> {
+  return uploadCaptainDocumentToStorage(file, phoneHint, 'license');
 }
 
 export async function uploadBrandLogoToStorage(

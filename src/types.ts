@@ -98,6 +98,10 @@ export interface RegistrationApprovalRequest {
     plateNumber?: string;
     carColor?: string;
     avatarUrl?: string;
+    idFrontUrl?: string;
+    idBackUrl?: string;
+    idFrontFileName?: string;
+    idBackFileName?: string;
     licenseFileName?: string;
     licenseImageDataUrl?: string;
     requestedPermission?: StaffPermission;
@@ -233,8 +237,13 @@ export interface Driver {
   currentZoneName?: string;
   currentLat?: number;
   currentLng?: number;
+  locationUpdatedAt?: string;
   searchRadiusKm?: number;
   avatarUrl?: string;
+  idFrontUrl?: string;
+  idBackUrl?: string;
+  idFrontFileName?: string;
+  idBackFileName?: string;
   licenseDocUrl?: string;
   licenseImageDataUrl?: string;
   licenseFileName?: string;
@@ -312,9 +321,12 @@ export interface ChatMessage {
 export interface OrderMessage {
   id: string;
   orderId: string;
+  rideId?: string;
   senderId: string;
   senderRole: 'rider' | 'captain';
   senderName: string;
+  receiverId?: string;
+  receiverRole?: 'rider' | 'captain';
   messageText: string;
   quickTag?: string;
   createdAt: string;

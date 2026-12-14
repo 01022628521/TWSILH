@@ -132,7 +132,7 @@ export async function sendToGoogleSheets(
   }
 
   const body = JSON.stringify({
-    app: 'Twsila',
+    app: 'TAWSELA',
     management: 'إدارة أحمد عبدالحميد',
     region: 'كفر الشيخ',
     eventType,

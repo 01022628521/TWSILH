@@ -82,6 +82,16 @@ export function isMissingTableSupabaseError(err: unknown): boolean {
   );
 }
 
+const missingOptionalTables = new Set<string>();
+
+function markTableMissingIfApplicable(table: string, err: unknown): boolean {
+  if (isMissingTableSupabaseError(err)) {
+    missingOptionalTables.add(table);
+    return true;
+  }
+  return false;
+}
+
 export function isDeterministicFatalSupabaseError(err: unknown): boolean {
   if (!err) return false;
   const rec = err as { code?: string; message?: string; status?: number };
@@ -1084,13 +1094,13 @@ export function mapRowToRide(row: RowRecord): {
     assignedDriverId: pickStr(row, ['assigned_driver_id', 'assignedDriverId'], '') || undefined,
     assignedOffer:
       assignedOffer ||
-      (pickStr(row, ['assigned_driver_id', 'assignedDriverId'], '') &&
-      pickStr(row, ['assigned_driver_name', 'assignedDriverName'], '')
+      (pickStr(row, ['assigned_driver_id', 'assignedDriverId'], '')
         ? {
             id: `OFF-${pickStr(row, ['id'], '0')}`,
             requestId: pickStr(row, ['id'], ''),
             driverId: pickStr(row, ['assigned_driver_id', 'assignedDriverId'], ''),
-            driverName: pickStr(row, ['assigned_driver_name', 'assignedDriverName'], 'كابتن'),
+            driverName:
+              pickStr(row, ['assigned_driver_name', 'assignedDriverName'], '') || 'كابتن',
             carModel: '',
             plateNumber: '',
             carColor: '',
@@ -1504,6 +1514,450 @@ export function isVehiclePricingRowId(id: unknown): boolean {
   return typeof id === 'string' && id in PRICING_ROW_ID_TO_KEY;
 }
 
+export const ORDER_CHAT_RIDER_PREFIX = 'ochat_r:';
+export const ORDER_CHAT_CAPTAIN_PREFIX = 'ochat_c:';
+export const SUPPORT_THREAD_PREFIX = 'sup_t:';
+export const SUPPORT_MSG_USER_PREFIX = 'sup_mu:';
+export const SUPPORT_MSG_ADMIN_PREFIX = 'sup_ma:';
+export const CAPTAIN_DOCS_PREFIX = 'cap_docs:';
+export const CAPTAIN_LOCATION_PREFIX = 'cap_loc:';
+export const RIDE_GEO_PREFIX = 'ride_geo:';
+
+export function isCaptainDocsRowId(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith(CAPTAIN_DOCS_PREFIX);
+}
+
+export function isCaptainLocationRowId(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith(CAPTAIN_LOCATION_PREFIX);
+}
+
+export function isRideGeoRowId(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith(RIDE_GEO_PREFIX);
+}
+
+export function isPlatformChatRowId(id: unknown): boolean {
+  if (typeof id !== 'string') return false;
+  return (
+    id.startsWith(ORDER_CHAT_RIDER_PREFIX) ||
+    id.startsWith(ORDER_CHAT_CAPTAIN_PREFIX) ||
+    id.startsWith(SUPPORT_THREAD_PREFIX) ||
+    id.startsWith(SUPPORT_MSG_USER_PREFIX) ||
+    id.startsWith(SUPPORT_MSG_ADMIN_PREFIX)
+  );
+}
+
+interface OrderChatSidePayload {
+  v: 1;
+  kind: 'order_chat_side';
+  orderId: string;
+  side: 'rider' | 'captain';
+  messages: OrderMessage[];
+  readIds: string[];
+  updatedAt: string;
+}
+
+interface SupportThreadPayload {
+  v: 1;
+  kind: 'support_thread';
+  thread: SupportThread;
+}
+
+interface SupportSidePayload {
+  v: 1;
+  kind: 'support_side';
+  threadId: string;
+  side: 'user' | 'admin';
+  messages: SupportMessage[];
+  readIds: string[];
+  updatedAt: string;
+}
+
+export interface CaptainDocsPayload {
+  v: 1;
+  kind: 'captain_docs';
+  driverId?: string;
+  phone: string;
+  centerName?: string;
+  carColor?: string;
+  avatarUrl?: string;
+  idFrontUrl?: string;
+  idBackUrl?: string;
+  idFrontFileName?: string;
+  idBackFileName?: string;
+  licenseDocUrl?: string;
+  licenseFileName?: string;
+  updatedAt: string;
+}
+
+function safeParseCollectionJson<T>(row: RowRecord): T | null {
+  const raw = pickStr(row, ['collection_phone', 'collectionPhone'], '');
+  if (!raw || (!raw.startsWith('{') && !raw.startsWith('['))) return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
+}
+
+export function parseCaptainDocsFromSettingsRows(
+  rows: RowRecord[]
+): Map<string, CaptainDocsPayload> {
+  const map = new Map<string, CaptainDocsPayload>();
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (!isCaptainDocsRowId(id)) continue;
+    const parsed = safeParseCollectionJson<CaptainDocsPayload>(row);
+    if (!parsed || parsed.kind !== 'captain_docs') continue;
+    const phoneKey = normalizePhoneInput(parsed.phone || id.slice(CAPTAIN_DOCS_PREFIX.length));
+    if (phoneKey) map.set(`p:${phoneKey}`, parsed);
+    if (parsed.driverId) map.set(`id:${parsed.driverId}`, parsed);
+  }
+  return map;
+}
+
+export function mergeCaptainDocsIntoDriver(
+  driver: Driver,
+  docsMap: Map<string, CaptainDocsPayload>
+): Driver {
+  const normPhone = normalizePhoneInput(driver.phone);
+  const docs =
+    (normPhone ? docsMap.get(`p:${normPhone}`) : undefined) ||
+    docsMap.get(`id:${driver.id}`);
+  if (!docs) return driver;
+  return {
+    ...driver,
+    centerName: docs.centerName || driver.centerName,
+    carColor: docs.carColor !== undefined ? docs.carColor : driver.carColor,
+    avatarUrl: sanitizeAvatarUrl(docs.avatarUrl) || driver.avatarUrl,
+    idFrontUrl: sanitizeAvatarUrl(docs.idFrontUrl) || driver.idFrontUrl,
+    idBackUrl: sanitizeAvatarUrl(docs.idBackUrl) || driver.idBackUrl,
+    idFrontFileName: docs.idFrontFileName || driver.idFrontFileName,
+    idBackFileName: docs.idBackFileName || driver.idBackFileName,
+    licenseDocUrl:
+      sanitizeAvatarUrl(docs.licenseDocUrl) || driver.licenseDocUrl,
+    licenseImageDataUrl:
+      sanitizeAvatarUrl(docs.licenseDocUrl) || driver.licenseImageDataUrl,
+    licenseFileName: docs.licenseFileName || driver.licenseFileName,
+  };
+}
+
+export interface CaptainLocationPayload {
+  v: 1;
+  kind: 'captain_loc';
+  driverId?: string;
+  phone: string;
+  lat: number;
+  lng: number;
+  centerId?: string;
+  centerName?: string;
+  zoneId?: string;
+  zoneName?: string;
+  updatedAt: string;
+}
+
+export interface RideGeoPayload {
+  v: 1;
+  kind: 'ride_geo';
+  rideId: string;
+  pickupLat?: number;
+  pickupLng?: number;
+  pickupZoneId?: string;
+  dropoffLat?: number;
+  dropoffLng?: number;
+  dropoffZoneId?: string;
+  updatedAt: string;
+}
+
+export function parseCaptainLocationsFromSettingsRows(
+  rows: RowRecord[]
+): Map<string, CaptainLocationPayload> {
+  const map = new Map<string, CaptainLocationPayload>();
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (!isCaptainLocationRowId(id)) continue;
+    const parsed = safeParseCollectionJson<CaptainLocationPayload>(row);
+    if (
+      !parsed ||
+      parsed.kind !== 'captain_loc' ||
+      typeof parsed.lat !== 'number' ||
+      typeof parsed.lng !== 'number' ||
+      !Number.isFinite(parsed.lat) ||
+      !Number.isFinite(parsed.lng)
+    ) {
+      continue;
+    }
+    const phoneKey = normalizePhoneInput(
+      parsed.phone || id.slice(CAPTAIN_LOCATION_PREFIX.length)
+    );
+    if (phoneKey) map.set(`p:${phoneKey}`, parsed);
+    if (parsed.driverId) map.set(`id:${parsed.driverId}`, parsed);
+  }
+  return map;
+}
+
+export function mergeCaptainLocationIntoDriver(
+  driver: Driver,
+  locMap: Map<string, CaptainLocationPayload>
+): Driver {
+  const normPhone = normalizePhoneInput(driver.phone);
+  const loc =
+    (normPhone ? locMap.get(`p:${normPhone}`) : undefined) ||
+    locMap.get(`id:${driver.id}`);
+  if (!loc) return driver;
+  const existingMs = driver.locationUpdatedAt ? Date.parse(driver.locationUpdatedAt) : 0;
+  const incomingMs = loc.updatedAt ? Date.parse(loc.updatedAt) : 0;
+  if (
+    driver.currentLat != null &&
+    driver.currentLng != null &&
+    Number.isFinite(existingMs) &&
+    Number.isFinite(incomingMs) &&
+    existingMs > incomingMs
+  ) {
+    return driver;
+  }
+  return {
+    ...driver,
+    currentLat: loc.lat,
+    currentLng: loc.lng,
+    currentCenterId: loc.centerId || driver.currentCenterId,
+    centerName: loc.centerName || driver.centerName,
+    current_zone_id: loc.zoneId || driver.current_zone_id,
+    currentZoneName: loc.zoneName || driver.currentZoneName,
+    locationUpdatedAt: loc.updatedAt || driver.locationUpdatedAt,
+  };
+}
+
+export function parseRideGeoFromSettingsRows(
+  rows: RowRecord[]
+): Map<string, RideGeoPayload> {
+  const map = new Map<string, RideGeoPayload>();
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (!isRideGeoRowId(id)) continue;
+    const parsed = safeParseCollectionJson<RideGeoPayload>(row);
+    if (!parsed || parsed.kind !== 'ride_geo') continue;
+    const rideId = parsed.rideId || id.slice(RIDE_GEO_PREFIX.length);
+    if (rideId) map.set(rideId, parsed);
+  }
+  return map;
+}
+
+export function mergeRideGeoIntoRide(
+  ride: RideRequest,
+  geoMap: Map<string, RideGeoPayload>
+): RideRequest {
+  const geo = geoMap.get(ride.id);
+  if (!geo) return ride;
+  return {
+    ...ride,
+    pickupLat: ride.pickupLat ?? geo.pickupLat,
+    pickupLng: ride.pickupLng ?? geo.pickupLng,
+    pickupZoneId: ride.pickupZoneId || geo.pickupZoneId,
+    dropoffLat: ride.dropoffLat ?? geo.dropoffLat,
+    dropoffLng: ride.dropoffLng ?? geo.dropoffLng,
+    dropoffZoneId: ride.dropoffZoneId || geo.dropoffZoneId,
+  };
+}
+
+export function parseOrderChatRowsFromSettings(rows: RowRecord[]): OrderMessage[] {
+  const byOrder: Record<
+    string,
+    { rider?: OrderChatSidePayload; captain?: OrderChatSidePayload }
+  > = {};
+
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (
+      !id.startsWith(ORDER_CHAT_RIDER_PREFIX) &&
+      !id.startsWith(ORDER_CHAT_CAPTAIN_PREFIX)
+    ) {
+      continue;
+    }
+    const parsed = safeParseCollectionJson<OrderChatSidePayload>(row);
+    if (!parsed || parsed.kind !== 'order_chat_side') continue;
+    const orderId =
+      parsed.orderId ||
+      id.slice(
+        id.startsWith(ORDER_CHAT_RIDER_PREFIX)
+          ? ORDER_CHAT_RIDER_PREFIX.length
+          : ORDER_CHAT_CAPTAIN_PREFIX.length
+      );
+    if (!orderId) continue;
+    if (!byOrder[orderId]) byOrder[orderId] = {};
+    if (id.startsWith(ORDER_CHAT_RIDER_PREFIX) || parsed.side === 'rider') {
+      byOrder[orderId].rider = parsed;
+    } else {
+      byOrder[orderId].captain = parsed;
+    }
+  }
+
+  const allMessages: OrderMessage[] = [];
+  for (const [orderId, sides] of Object.entries(byOrder)) {
+    const riderReadIds = new Set(sides.rider?.readIds || []);
+    const captainReadIds = new Set(sides.captain?.readIds || []);
+    const seenIds = new Set<string>();
+
+    const riderMsgs = Array.isArray(sides.rider?.messages) ? sides.rider!.messages : [];
+    for (const m of riderMsgs) {
+      if (!m || !m.id || seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
+      allMessages.push({
+        ...m,
+        orderId: m.orderId || orderId,
+        rideId: m.rideId || m.orderId || orderId,
+        senderRole: 'rider',
+        isRead: Boolean(m.isRead || captainReadIds.has(m.id)),
+      });
+    }
+
+    const captainMsgs = Array.isArray(sides.captain?.messages) ? sides.captain!.messages : [];
+    for (const m of captainMsgs) {
+      if (!m || !m.id || seenIds.has(m.id)) continue;
+      seenIds.add(m.id);
+      allMessages.push({
+        ...m,
+        orderId: m.orderId || orderId,
+        rideId: m.rideId || m.orderId || orderId,
+        senderRole: 'captain',
+        isRead: Boolean(m.isRead || riderReadIds.has(m.id)),
+      });
+    }
+  }
+
+  return allMessages.sort(
+    (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+  );
+}
+
+export function parseSupportFromSettingsRows(rows: RowRecord[]): {
+  supportThreads: SupportThread[];
+  supportMessages: SupportMessage[];
+} {
+  const threadsMap: Record<string, SupportThread> = {};
+  const userSides: Record<string, SupportSidePayload> = {};
+  const adminSides: Record<string, SupportSidePayload> = {};
+
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (id.startsWith(SUPPORT_THREAD_PREFIX)) {
+      const parsed = safeParseCollectionJson<SupportThreadPayload>(row);
+      if (parsed?.kind === 'support_thread' && parsed.thread?.id) {
+        threadsMap[parsed.thread.id] = parsed.thread;
+      }
+    } else if (id.startsWith(SUPPORT_MSG_USER_PREFIX)) {
+      const parsed = safeParseCollectionJson<SupportSidePayload>(row);
+      if (parsed?.kind === 'support_side') {
+        const tid = parsed.threadId || id.slice(SUPPORT_MSG_USER_PREFIX.length);
+        if (tid) userSides[tid] = parsed;
+      }
+    } else if (id.startsWith(SUPPORT_MSG_ADMIN_PREFIX)) {
+      const parsed = safeParseCollectionJson<SupportSidePayload>(row);
+      if (parsed?.kind === 'support_side') {
+        const tid = parsed.threadId || id.slice(SUPPORT_MSG_ADMIN_PREFIX.length);
+        if (tid) adminSides[tid] = parsed;
+      }
+    }
+  }
+
+  const allThreadIds = Array.from(
+    new Set([
+      ...Object.keys(threadsMap),
+      ...Object.keys(userSides),
+      ...Object.keys(adminSides),
+    ])
+  );
+
+  const supportThreads: SupportThread[] = [];
+  const supportMessages: SupportMessage[] = [];
+
+  for (const threadId of allThreadIds) {
+    const uSide = userSides[threadId];
+    const aSide = adminSides[threadId];
+    const userReadIds = new Set(uSide?.readIds || []);
+    const adminReadIds = new Set(aSide?.readIds || []);
+
+    const threadMsgsMap = new Map<string, SupportMessage>();
+    for (const m of uSide?.messages || []) {
+      if (!m || !m.id) continue;
+      threadMsgsMap.set(m.id, {
+        ...m,
+        threadId: m.threadId || threadId,
+        isRead: Boolean(m.isRead || adminReadIds.has(m.id)),
+      });
+    }
+    for (const m of aSide?.messages || []) {
+      if (!m || !m.id) continue;
+      threadMsgsMap.set(m.id, {
+        ...m,
+        threadId: m.threadId || threadId,
+        isRead: Boolean(m.isRead || userReadIds.has(m.id)),
+      });
+    }
+
+    const sortedMsgs = Array.from(threadMsgsMap.values()).sort(
+      (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+    );
+    supportMessages.push(...sortedMsgs);
+
+    const existingThread = threadsMap[threadId];
+    const firstUserMsg = sortedMsgs.find((m) => m.senderRole !== 'admin');
+    const lastMsg = sortedMsgs[sortedMsgs.length - 1];
+
+    const unreadFromUserMsgs = sortedMsgs.filter(
+      (m) => m.senderRole !== 'admin' && !m.isRead
+    ).length;
+    const unreadFromAdminMsgs = sortedMsgs.filter(
+      (m) => m.senderRole === 'admin' && !m.isRead
+    ).length;
+
+    const baseThread: SupportThread = existingThread
+      ? { ...existingThread }
+      : {
+          id: threadId,
+          userId: firstUserMsg?.senderId || threadId,
+          userRole:
+            firstUserMsg?.senderRole === 'captain' ? 'captain' : 'rider',
+          userName:
+            firstUserMsg?.senderName ||
+            (firstUserMsg?.senderRole === 'captain' ? 'كابتن' : 'راكب'),
+          userPhone: '',
+          subjectCategory: 'استفسار عام',
+          status: 'open',
+          unreadForAdmin: unreadFromUserMsgs,
+          unreadForUser: unreadFromAdminMsgs,
+          lastMessagePreview: lastMsg?.messageText || '',
+          lastMessageAt: lastMsg?.createdAt || new Date().toISOString(),
+          createdAt: sortedMsgs[0]?.createdAt || new Date().toISOString(),
+        };
+
+    if (sortedMsgs.length > 0) {
+      baseThread.unreadForAdmin =
+        baseThread.status === 'resolved' ? 0 : unreadFromUserMsgs;
+      baseThread.unreadForUser = unreadFromAdminMsgs;
+      if (lastMsg) {
+        const lastMsgMs = Date.parse(lastMsg.createdAt || '');
+        const threadLastMs = Date.parse(baseThread.lastMessageAt || '');
+        if (!Number.isFinite(threadLastMs) || lastMsgMs >= threadLastMs) {
+          baseThread.lastMessagePreview =
+            lastMsg.messageText ||
+            (lastMsg.attachmentUrl ? '📷 صورة مرفقة' : baseThread.lastMessagePreview);
+          baseThread.lastMessageAt = lastMsg.createdAt;
+        }
+      }
+    }
+
+    supportThreads.push(baseThread);
+  }
+
+  supportThreads.sort(
+    (a, b) =>
+      Date.parse(b.lastMessageAt || b.createdAt || '') -
+      Date.parse(a.lastMessageAt || a.createdAt || '')
+  );
+
+  return { supportThreads, supportMessages };
+}
+
 export function parseVehiclePricingRow(
   row: RowRecord
 ): { key: PricingVehicleKey; rule: VehiclePricingRule } | null {
@@ -1544,7 +1998,14 @@ export function mergePlatformSettingsRows(rows: RowRecord[]): {
   }
   const mainRow =
     rows.find((r) => String(r.id || '') === 'default') ||
-    rows.find((r) => !isVehiclePricingRowId(r.id)) ||
+    rows.find(
+      (r) =>
+        !isVehiclePricingRowId(r.id) &&
+        !isPlatformChatRowId(r.id) &&
+        !isCaptainDocsRowId(r.id) &&
+        !isCaptainLocationRowId(r.id) &&
+        !isRideGeoRowId(r.id)
+    ) ||
     null;
 
   const baseSettings: PlatformSettings = mainRow
@@ -1578,7 +2039,13 @@ export function mapSettingsToRow(
   _includeExtended = true
 ): RowRecord {
   const resolvedId =
-    !id || id === 'platform_config' || isVehiclePricingRowId(id)
+    !id ||
+    id === 'platform_config' ||
+    isVehiclePricingRowId(id) ||
+    isPlatformChatRowId(id) ||
+    isCaptainDocsRowId(id) ||
+    isCaptainLocationRowId(id) ||
+    isRideGeoRowId(id)
       ? 'default'
       : String(id);
   const dbModel = settings.revenueModel === 'subscription' ? 'subscription' : 'commission';
@@ -1794,7 +2261,7 @@ export function mapRowToSupportMessage(row: RowRecord): SupportMessage {
     senderName:
       pickStr(row, ['sender_name', 'senderName'], '') ||
       (senderRole === 'admin'
-        ? 'إدارة توصيلة'
+        ? 'إدارة TAWSELA'
         : senderRole === 'captain'
         ? 'الكابتن'
         : 'الراكب'),
@@ -1858,7 +2325,7 @@ export function mapRowToUserAccount(row: RowRecord): RegisteredAccount {
     id: pickStr(row, ['id'], `ACC-${Date.now()}`),
     role,
     status,
-    fullName: pickStr(row, ['name', 'full_name', 'fullName'], 'مستخدم توصيلة'),
+    fullName: pickStr(row, ['name', 'full_name', 'fullName'], 'مستخدم TAWSELA'),
     phone: normalizePhoneInput(pickStr(row, ['phone'], '')),
     centerName: pickStr(row, ['center_name', 'centerName', 'area'], '') || undefined,
     permission,
@@ -2435,6 +2902,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
   }
 
   try {
+    const emptyOptRes = { data: [] as RowRecord[], error: null as unknown };
     const [
       driversRes,
       ridesRes,
@@ -2458,12 +2926,28 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       supabase.from('accounts').select('*').order('created_at', { ascending: false }),
       supabase.from('riders').select('*').order('created_at', { ascending: false }),
       supabase.from('staff').select('*').order('created_at', { ascending: false }),
-      supabase.from('order_messages').select('*').order('created_at', { ascending: true }),
-      supabase.from('captain_penalty_logs').select('*').order('created_at', { ascending: false }),
-      supabase.from('rider_complaints').select('*').order('created_at', { ascending: false }),
-      supabase.from('support_threads').select('*').order('last_message_at', { ascending: false }),
-      supabase.from('support_messages').select('*').order('created_at', { ascending: true }),
+      missingOptionalTables.has('order_messages')
+        ? Promise.resolve(emptyOptRes)
+        : supabase.from('order_messages').select('*').order('created_at', { ascending: true }),
+      missingOptionalTables.has('captain_penalty_logs')
+        ? Promise.resolve(emptyOptRes)
+        : supabase.from('captain_penalty_logs').select('*').order('created_at', { ascending: false }),
+      missingOptionalTables.has('rider_complaints')
+        ? Promise.resolve(emptyOptRes)
+        : supabase.from('rider_complaints').select('*').order('created_at', { ascending: false }),
+      missingOptionalTables.has('support_threads')
+        ? Promise.resolve(emptyOptRes)
+        : supabase.from('support_threads').select('*').order('last_message_at', { ascending: false }),
+      missingOptionalTables.has('support_messages')
+        ? Promise.resolve(emptyOptRes)
+        : supabase.from('support_messages').select('*').order('created_at', { ascending: true }),
     ]);
+
+    if (orderMsgsRes.error) markTableMissingIfApplicable('order_messages', orderMsgsRes.error);
+    if (penaltyRes.error) markTableMissingIfApplicable('captain_penalty_logs', penaltyRes.error);
+    if (complaintsRes.error) markTableMissingIfApplicable('rider_complaints', complaintsRes.error);
+    if (supportThreadsRes.error) markTableMissingIfApplicable('support_threads', supportThreadsRes.error);
+    if (supportMessagesRes.error) markTableMissingIfApplicable('support_messages', supportMessagesRes.error);
 
     const coreErrors = [
       driversRes.error,
@@ -2518,9 +3002,17 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     const userAccountRows = (accountsRes.data || []) as RowRecord[];
     const userAccounts = userAccountRows.map(mapRowToUserAccount);
 
+    const settingsRows = (settingsRes.data || []) as RowRecord[];
+    const captainDocsMap = parseCaptainDocsFromSettingsRows(settingsRows);
+    const captainLocationsMap = parseCaptainLocationsFromSettingsRows(settingsRows);
+    const rideGeoMap = parseRideGeoFromSettingsRows(settingsRows);
+
     const driverRows = (driversRes.data || []) as RowRecord[];
     if (driverRows[0] && 'walletBalance' in driverRows[0]) hints.driversCamel = true;
-    const drivers = driverRows.map(mapRowToDriver);
+    const drivers = driverRows
+      .map(mapRowToDriver)
+      .map((drv) => mergeCaptainDocsIntoDriver(drv, captainDocsMap))
+      .map((drv) => mergeCaptainLocationIntoDriver(drv, captainLocationsMap));
 
     const rideRows = (ridesRes.data || []) as RowRecord[];
     if (rideRows[0] && 'offeredFare' in rideRows[0]) hints.ridesCamel = true;
@@ -2530,7 +3022,9 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     const allRides: RideRequest[] = [];
 
     for (const r of rideRows) {
-      const { ride, completedTrip } = mapRowToRide(r);
+      const mapped = mapRowToRide(r);
+      const ride = mergeRideGeoIntoRide(mapped.ride, rideGeoMap);
+      const completedTrip = mapped.completedTrip;
       allRides.push(ride);
       if (
         ride.status === 'completed' ||
@@ -2551,7 +3045,16 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       !orderMsgsRes.error && orderMsgsRes.data ? orderMsgsRes.data : []
     ) as RowRecord[];
     if (msgRows[0] && 'messageText' in msgRows[0]) hints.orderMessagesCamel = true;
-    const orderMessages = msgRows.map(mapRowToOrderMessage);
+    const tableOrderMessages = msgRows.map(mapRowToOrderMessage);
+    const settingsOrderMessages = parseOrderChatRowsFromSettings(settingsRows);
+    const orderMsgMap = new Map<string, OrderMessage>();
+    for (const m of [...tableOrderMessages, ...settingsOrderMessages]) {
+      const prev = orderMsgMap.get(m.id);
+      orderMsgMap.set(m.id, prev ? { ...prev, ...m, isRead: Boolean(prev.isRead || m.isRead) } : m);
+    }
+    const orderMessages = Array.from(orderMsgMap.values()).sort(
+      (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+    );
 
     const txRows = (txRes.data || []) as RowRecord[];
     if (txRows[0] && 'balanceAfter' in txRows[0]) hints.txCamel = true;
@@ -2570,14 +3073,33 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     const supportThreadRows = (
       !supportThreadsRes.error && supportThreadsRes.data ? supportThreadsRes.data : []
     ) as RowRecord[];
-    const supportThreads = supportThreadRows.map(mapRowToSupportThread);
+    const tableSupportThreads = supportThreadRows.map(mapRowToSupportThread);
 
     const supportMessageRows = (
       !supportMessagesRes.error && supportMessagesRes.data ? supportMessagesRes.data : []
     ) as RowRecord[];
-    const supportMessages = supportMessageRows.map(mapRowToSupportMessage);
+    const tableSupportMessages = supportMessageRows.map(mapRowToSupportMessage);
 
-    const settingsRows = (settingsRes.data || []) as RowRecord[];
+    const parsedSupport = parseSupportFromSettingsRows(settingsRows);
+    const supportThreadMap = new Map<string, SupportThread>();
+    for (const t of [...tableSupportThreads, ...parsedSupport.supportThreads]) {
+      supportThreadMap.set(t.id, t);
+    }
+    const supportThreads = Array.from(supportThreadMap.values()).sort(
+      (a, b) =>
+        Date.parse(b.lastMessageAt || b.createdAt || '') -
+        Date.parse(a.lastMessageAt || a.createdAt || '')
+    );
+
+    const supportMsgMap = new Map<string, SupportMessage>();
+    for (const m of [...tableSupportMessages, ...parsedSupport.supportMessages]) {
+      const prev = supportMsgMap.get(m.id);
+      supportMsgMap.set(m.id, prev ? { ...prev, ...m, isRead: Boolean(prev.isRead || m.isRead) } : m);
+    }
+    const supportMessages = Array.from(supportMsgMap.values()).sort(
+      (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+    );
+
     const { settings, mainRow } = mergePlatformSettingsRows(settingsRows);
     if (mainRow) {
       if ('commissionRate' in mainRow) hints.settingsCamel = true;
@@ -2653,9 +3175,13 @@ export async function fetchDriverRidesAndOffersFromSupabase(): Promise<{
   }
 
   try {
-    const [ridesRes, offersRes] = await Promise.all([
+    const [ridesRes, offersRes, settingsGeoRes] = await Promise.all([
       supabase.from('rides').select('*').order('created_at', { ascending: false }),
       supabase.from('ride_offers').select('*').order('created_at', { ascending: false }),
+      supabase
+        .from('platform_settings')
+        .select('id,collection_phone')
+        .like('id', `${RIDE_GEO_PREFIX}%`),
     ]);
 
     const firstErr = ridesRes.error || offersRes.error;
@@ -2671,10 +3197,16 @@ export async function fetchDriverRidesAndOffersFromSupabase(): Promise<{
       };
     }
 
+    const rideGeoMap = parseRideGeoFromSettingsRows(
+      (!settingsGeoRes.error && settingsGeoRes.data ? settingsGeoRes.data : []) as RowRecord[]
+    );
+
     const openRequests: RideRequest[] = [];
     const completedTrips: CompletedTrip[] = [];
     for (const row of (ridesRes.data || []) as RowRecord[]) {
-      const { ride, completedTrip } = mapRowToRide(row);
+      const mapped = mapRowToRide(row);
+      const ride = mergeRideGeoIntoRide(mapped.ride, rideGeoMap);
+      const completedTrip = mapped.completedTrip;
       if (
         ride.status === 'completed' ||
         ride.status === 'delivered' ||
@@ -2787,15 +3319,138 @@ export async function syncUpsertDriver(
       notifySupabaseSyncFailure('حفظ بيانات الكابتن', result.error);
       return { ok: false, error: formatSupabaseErrorReason(result.error) };
     }
+
+    const savedDriver = result.data ? mapRowToDriver(result.data as RowRecord) : driver;
+    const mergedDriver: Driver = {
+      ...savedDriver,
+      centerName: driver.centerName || savedDriver.centerName,
+      carColor: driver.carColor !== undefined ? driver.carColor : savedDriver.carColor,
+      avatarUrl: driver.avatarUrl || savedDriver.avatarUrl,
+      idFrontUrl: driver.idFrontUrl || savedDriver.idFrontUrl,
+      idBackUrl: driver.idBackUrl || savedDriver.idBackUrl,
+      idFrontFileName: driver.idFrontFileName || savedDriver.idFrontFileName,
+      idBackFileName: driver.idBackFileName || savedDriver.idBackFileName,
+      licenseDocUrl: driver.licenseDocUrl || savedDriver.licenseDocUrl,
+      licenseImageDataUrl:
+        driver.licenseImageDataUrl || driver.licenseDocUrl || savedDriver.licenseImageDataUrl,
+      licenseFileName: driver.licenseFileName || savedDriver.licenseFileName,
+    };
+
+    if (
+      mergedDriver.avatarUrl ||
+      mergedDriver.idFrontUrl ||
+      mergedDriver.idBackUrl ||
+      mergedDriver.licenseDocUrl
+    ) {
+      await syncUpsertCaptainDocs(mergedDriver);
+    }
+
     notifySupabaseSyncSuccess('حفظ بيانات الكابتن');
     return {
       ok: true,
-      driver: result.data ? mapRowToDriver(result.data as RowRecord) : driver,
+      driver: mergedDriver,
     };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ بيانات الكابتن', err);
     return { ok: false, error: formatSupabaseErrorReason(err) };
   }
+}
+
+export async function syncUpsertCaptainDocs(driver: Driver): Promise<boolean> {
+  if (!supabase) return false;
+  const normPhone = normalizePhoneInput(driver.phone);
+  const key = normPhone || driver.id;
+  if (!key) return false;
+  const payload: CaptainDocsPayload = {
+    v: 1,
+    kind: 'captain_docs',
+    driverId: driver.id,
+    phone: normPhone,
+    centerName: driver.centerName || undefined,
+    carColor: driver.carColor || undefined,
+    avatarUrl: sanitizeAvatarUrl(driver.avatarUrl) || undefined,
+    idFrontUrl: sanitizeAvatarUrl(driver.idFrontUrl) || undefined,
+    idBackUrl: sanitizeAvatarUrl(driver.idBackUrl) || undefined,
+    idFrontFileName: driver.idFrontFileName || undefined,
+    idBackFileName: driver.idBackFileName || undefined,
+    licenseDocUrl:
+      sanitizeAvatarUrl(driver.licenseDocUrl || driver.licenseImageDataUrl) ||
+      undefined,
+    licenseFileName: driver.licenseFileName || undefined,
+    updatedAt: new Date().toISOString(),
+  };
+  return upsertPlatformSettingsJsonRow(
+    `${CAPTAIN_DOCS_PREFIX}${key}`,
+    payload,
+    'حفظ مستندات وصور الكابتن'
+  );
+}
+
+export async function syncUpsertDriverLocation(driver: Driver): Promise<boolean> {
+  if (!supabase) return false;
+  if (
+    typeof driver.currentLat !== 'number' ||
+    !Number.isFinite(driver.currentLat) ||
+    typeof driver.currentLng !== 'number' ||
+    !Number.isFinite(driver.currentLng)
+  ) {
+    return false;
+  }
+  const normPhone = normalizePhoneInput(driver.phone);
+  const key = normPhone || driver.id;
+  if (!key) return false;
+  const payload: CaptainLocationPayload = {
+    v: 1,
+    kind: 'captain_loc',
+    driverId: driver.id,
+    phone: normPhone,
+    lat: driver.currentLat,
+    lng: driver.currentLng,
+    centerId: driver.currentCenterId || undefined,
+    centerName: driver.centerName || undefined,
+    zoneId: driver.current_zone_id || undefined,
+    zoneName: driver.currentZoneName || undefined,
+    updatedAt: driver.locationUpdatedAt || new Date().toISOString(),
+  };
+  return upsertPlatformSettingsJsonRow(
+    `${CAPTAIN_LOCATION_PREFIX}${key}`,
+    payload,
+    'تحديث موقع الكابتن المباشر'
+  );
+}
+
+export async function syncUpsertRideGeo(ride: RideRequest): Promise<boolean> {
+  if (!supabase || !ride.id) return false;
+  const hasPickup =
+    typeof ride.pickupLat === 'number' &&
+    Number.isFinite(ride.pickupLat) &&
+    typeof ride.pickupLng === 'number' &&
+    Number.isFinite(ride.pickupLng);
+  const hasDropoff =
+    typeof ride.dropoffLat === 'number' &&
+    Number.isFinite(ride.dropoffLat) &&
+    typeof ride.dropoffLng === 'number' &&
+    Number.isFinite(ride.dropoffLng);
+  if (!hasPickup && !hasDropoff && !ride.pickupZoneId && !ride.dropoffZoneId) {
+    return false;
+  }
+  const payload: RideGeoPayload = {
+    v: 1,
+    kind: 'ride_geo',
+    rideId: ride.id,
+    pickupLat: hasPickup ? ride.pickupLat : undefined,
+    pickupLng: hasPickup ? ride.pickupLng : undefined,
+    pickupZoneId: ride.pickupZoneId || undefined,
+    dropoffLat: hasDropoff ? ride.dropoffLat : undefined,
+    dropoffLng: hasDropoff ? ride.dropoffLng : undefined,
+    dropoffZoneId: ride.dropoffZoneId || undefined,
+    updatedAt: new Date().toISOString(),
+  };
+  return upsertPlatformSettingsJsonRow(
+    `${RIDE_GEO_PREFIX}${ride.id}`,
+    payload,
+    'حفظ إحداثيات الرحلة'
+  );
 }
 
 export async function syncUpsertRide(
@@ -2847,13 +3502,113 @@ export async function syncUpsertRide(
       notifySupabaseSyncFailure('حفظ بيانات الرحلة', result.error);
       return { ok: false, error: formatSupabaseErrorReason(result.error) };
     }
+    void syncUpsertRideGeo(ride);
     notifySupabaseSyncSuccess('حفظ بيانات الرحلة');
     return {
       ok: true,
-      ride: result.data ? mapRowToRide(result.data as RowRecord).ride : ride,
+      ride: result.data
+        ? {
+            ...mapRowToRide(result.data as RowRecord).ride,
+            pickupLat: ride.pickupLat,
+            pickupLng: ride.pickupLng,
+            pickupZoneId: ride.pickupZoneId,
+            dropoffLat: ride.dropoffLat,
+            dropoffLng: ride.dropoffLng,
+            dropoffZoneId: ride.dropoffZoneId,
+          }
+        : ride,
     };
   } catch (err) {
     notifySupabaseSyncFailure('حفظ بيانات الرحلة', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
+  }
+}
+
+export async function syncCheckRideStillPending(rideId: string): Promise<{
+  ok: boolean;
+  stillPending: boolean;
+  error?: string;
+}> {
+  if (!supabase || !rideId) {
+    return { ok: false, stillPending: true, error: 'Supabase غير مهيأ' };
+  }
+  try {
+    const { data, error } = await supabase
+      .from('rides')
+      .select('id,status,assigned_driver_id')
+      .eq('id', rideId)
+      .maybeSingle();
+    if (error) {
+      return { ok: false, stillPending: false, error: formatSupabaseErrorReason(error) };
+    }
+    if (!data) {
+      return { ok: true, stillPending: false };
+    }
+    const statusRaw = String((data as RowRecord).status || '');
+    const assignedId = (data as RowRecord).assigned_driver_id;
+    const isPending =
+      (statusRaw === 'pending' || statusRaw === 'bidding') && !assignedId;
+    return { ok: true, stillPending: isPending };
+  } catch (err) {
+    return { ok: false, stillPending: false, error: formatSupabaseErrorReason(err) };
+  }
+}
+
+export async function syncClaimRideAtomically(
+  ride: RideRequest,
+  camel = false
+): Promise<{
+  ok: boolean;
+  alreadyClaimed?: boolean;
+  error?: string;
+  ride?: RideRequest;
+}> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
+  try {
+    const row = mapRideToRow(ride, undefined, camel, true);
+    const { data, error } = await supabase
+      .from('rides')
+      .update({
+        final_price: row.final_price,
+        commission_amount: row.commission_amount,
+        notes: row.notes,
+        status: row.status,
+        assigned_driver_id: row.assigned_driver_id,
+        assigned_driver_name: row.assigned_driver_name,
+      })
+      .eq('id', ride.id)
+      .in('status', ['pending', 'bidding'])
+      .is('assigned_driver_id', null)
+      .select('*');
+
+    if (error) {
+      notifySupabaseSyncFailure('تثبيت قبول الطلب', error);
+      return { ok: false, error: formatSupabaseErrorReason(error) };
+    }
+    const rows = (data || []) as RowRecord[];
+    if (rows.length === 0) {
+      return {
+        ok: false,
+        alreadyClaimed: true,
+        error: 'تم قبول هذا الطلب بالفعل بواسطة كابتن آخر أو تم إلغاؤه.',
+      };
+    }
+    void syncUpsertRideGeo(ride);
+    notifySupabaseSyncSuccess('تثبيت قبول الطلب');
+    return {
+      ok: true,
+      ride: {
+        ...mapRowToRide(rows[0]).ride,
+        pickupLat: ride.pickupLat,
+        pickupLng: ride.pickupLng,
+        pickupZoneId: ride.pickupZoneId,
+        dropoffLat: ride.dropoffLat,
+        dropoffLng: ride.dropoffLng,
+        dropoffZoneId: ride.dropoffZoneId,
+      },
+    };
+  } catch (err) {
+    notifySupabaseSyncFailure('تثبيت قبول الطلب', err);
     return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
@@ -3086,114 +3841,506 @@ export async function syncUpsertRiderComplaint(complaint: RiderComplaint): Promi
   }
 }
 
+const settingsRowWriteQueue = new Map<string, Promise<void>>();
+const orderChatSideCache = new Map<string, OrderChatSidePayload>();
+const supportSideCache = new Map<string, SupportSidePayload>();
+
+function enqueuePlatformSettingsWrite(
+  rowId: string,
+  task: () => Promise<void>
+): Promise<void> {
+  const prev = settingsRowWriteQueue.get(rowId) || Promise.resolve();
+  const next = prev.then(task, task).finally(() => {
+    if (settingsRowWriteQueue.get(rowId) === next) {
+      settingsRowWriteQueue.delete(rowId);
+    }
+  });
+  settingsRowWriteQueue.set(rowId, next);
+  return next;
+}
+
+async function upsertPlatformSettingsJsonRow(
+  rowId: string,
+  payload: unknown,
+  operationLabel: string
+): Promise<boolean> {
+  if (!supabase) return false;
+  const nowIso = new Date().toISOString();
+  const { error } = await supabase.from('platform_settings').upsert(
+    {
+      id: rowId,
+      revenue_model: 'commission',
+      commission_percent: 0,
+      welcome_bonus: 0,
+      min_wallet_limit: 0,
+      collection_phone: JSON.stringify(payload),
+      updated_at: nowIso,
+    },
+    { onConflict: 'id' }
+  );
+  if (error) {
+    notifySupabaseSyncFailure(operationLabel, error);
+    return false;
+  }
+  notifySupabaseSyncSuccess(operationLabel);
+  return true;
+}
+
+async function readExistingOrderChatSide(
+  rowId: string,
+  orderId: string,
+  side: 'rider' | 'captain'
+): Promise<OrderChatSidePayload> {
+  const cached = orderChatSideCache.get(rowId);
+  let remote: OrderChatSidePayload | null = null;
+  if (supabase) {
+    const { data, error } = await supabase
+      .from('platform_settings')
+      .select('id,collection_phone')
+      .eq('id', rowId)
+      .maybeSingle();
+    if (!error && data) {
+      const parsed = safeParseCollectionJson<OrderChatSidePayload>(data as RowRecord);
+      if (parsed?.kind === 'order_chat_side') {
+        remote = parsed;
+      }
+    }
+  }
+  const msgMap = new Map<string, OrderMessage>();
+  for (const m of [...(remote?.messages || []), ...(cached?.messages || [])]) {
+    if (m && m.id) msgMap.set(m.id, m);
+  }
+  const readSet = new Set<string>([
+    ...(remote?.readIds || []),
+    ...(cached?.readIds || []),
+  ]);
+  return {
+    v: 1,
+    kind: 'order_chat_side',
+    orderId,
+    side,
+    messages: Array.from(msgMap.values()).sort(
+      (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+    ),
+    readIds: Array.from(readSet),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+async function readExistingSupportSide(
+  rowId: string,
+  threadId: string,
+  side: 'user' | 'admin'
+): Promise<SupportSidePayload> {
+  const cached = supportSideCache.get(rowId);
+  let remote: SupportSidePayload | null = null;
+  if (supabase) {
+    const { data, error } = await supabase
+      .from('platform_settings')
+      .select('id,collection_phone')
+      .eq('id', rowId)
+      .maybeSingle();
+    if (!error && data) {
+      const parsed = safeParseCollectionJson<SupportSidePayload>(data as RowRecord);
+      if (parsed?.kind === 'support_side') {
+        remote = parsed;
+      }
+    }
+  }
+  const msgMap = new Map<string, SupportMessage>();
+  for (const m of [...(remote?.messages || []), ...(cached?.messages || [])]) {
+    if (m && m.id) msgMap.set(m.id, m);
+  }
+  const readSet = new Set<string>([
+    ...(remote?.readIds || []),
+    ...(cached?.readIds || []),
+  ]);
+  return {
+    v: 1,
+    kind: 'support_side',
+    threadId,
+    side,
+    messages: Array.from(msgMap.values()).sort(
+      (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+    ),
+    readIds: Array.from(readSet),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+export async function fetchChatAndSupportStateFromSupabase(): Promise<{
+  ok: boolean;
+  orderMessages: OrderMessage[];
+  supportThreads: SupportThread[];
+  supportMessages: SupportMessage[];
+}> {
+  if (!supabase) {
+    return {
+      ok: false,
+      orderMessages: [],
+      supportThreads: [],
+      supportMessages: [],
+    };
+  }
+  try {
+    const { data, error } = await supabase.from('platform_settings').select('*');
+    if (error) {
+      return {
+        ok: false,
+        orderMessages: [],
+        supportThreads: [],
+        supportMessages: [],
+      };
+    }
+    const rows = (data || []) as RowRecord[];
+    const orderMessages = parseOrderChatRowsFromSettings(rows);
+    const { supportThreads, supportMessages } = parseSupportFromSettingsRows(rows);
+    return {
+      ok: true,
+      orderMessages,
+      supportThreads,
+      supportMessages,
+    };
+  } catch {
+    return {
+      ok: false,
+      orderMessages: [],
+      supportThreads: [],
+      supportMessages: [],
+    };
+  }
+}
+
+export async function fetchPassengerActiveRideAndOffersFromSupabase(
+  passengerPhone?: string,
+  activeRideId?: string
+): Promise<{
+  ok: boolean;
+  activeRide: RideRequest | null;
+  offers: DriverOffer[];
+}> {
+  if (!supabase || (!passengerPhone && !activeRideId)) {
+    return { ok: false, activeRide: null, offers: [] };
+  }
+  try {
+    const cleanPhone = normalizePhoneInput(passengerPhone || '');
+    let rideRow: RowRecord | null = null;
+    if (activeRideId) {
+      const { data, error } = await supabase
+        .from('rides')
+        .select('*')
+        .eq('id', activeRideId)
+        .maybeSingle();
+      if (!error && data) rideRow = data as RowRecord;
+    } else if (cleanPhone) {
+      const { data, error } = await supabase
+        .from('rides')
+        .select('*')
+        .eq('passenger_phone', cleanPhone)
+        .order('created_at', { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (!error && data) rideRow = data as RowRecord;
+    }
+
+    if (!rideRow) {
+      return { ok: true, activeRide: null, offers: [] };
+    }
+    const mappedRide = mapRowToRide(rideRow).ride;
+    const [offersRes, geoRes] = await Promise.all([
+      supabase
+        .from('ride_offers')
+        .select('*')
+        .eq('ride_id', mappedRide.id)
+        .order('created_at', { ascending: false }),
+      supabase
+        .from('platform_settings')
+        .select('id,collection_phone')
+        .eq('id', `${RIDE_GEO_PREFIX}${mappedRide.id}`)
+        .maybeSingle(),
+    ]);
+
+    const rideGeoMap =
+      !geoRes.error && geoRes.data
+        ? parseRideGeoFromSettingsRows([geoRes.data as RowRecord])
+        : new Map<string, RideGeoPayload>();
+    const ride = mergeRideGeoIntoRide(mappedRide, rideGeoMap);
+
+    const offers =
+      !offersRes.error && Array.isArray(offersRes.data)
+        ? (offersRes.data as RowRecord[])
+            .map(mapRowToOffer)
+            .filter((o) => o.source !== 'simulated' && !o.driverId.startsWith('sim-'))
+        : [];
+
+    return { ok: true, activeRide: ride, offers };
+  } catch {
+    return { ok: false, activeRide: null, offers: [] };
+  }
+}
+
 export async function syncInsertOrderMessage(
   msg: OrderMessage,
   camel = false
 ): Promise<void> {
-  if (!supabase) return;
-  try {
-    const { error } = await supabase
-      .from('order_messages')
-      .upsert(mapOrderMessageToRow(msg, camel));
-    if (error && !isMissingTableSupabaseError(error)) {
-      notifySupabaseSyncFailure('حفظ رسالة الطلب', error);
+  if (!supabase || !msg.orderId) return;
+  const side: 'rider' | 'captain' = msg.senderRole === 'captain' ? 'captain' : 'rider';
+  const rowId = `${
+    side === 'rider' ? ORDER_CHAT_RIDER_PREFIX : ORDER_CHAT_CAPTAIN_PREFIX
+  }${msg.orderId}`;
+
+  await enqueuePlatformSettingsWrite(rowId, async () => {
+    try {
+      const current = await readExistingOrderChatSide(rowId, msg.orderId, side);
+      const existsIdx = current.messages.findIndex((m) => m.id === msg.id);
+      const nextMsgs =
+        existsIdx === -1
+          ? [...current.messages, msg]
+          : current.messages.map((m, idx) => (idx === existsIdx ? msg : m));
+      const nextPayload: OrderChatSidePayload = {
+        ...current,
+        messages: nextMsgs.sort(
+          (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      orderChatSideCache.set(rowId, nextPayload);
+      await upsertPlatformSettingsJsonRow(rowId, nextPayload, 'حفظ رسالة الطلب');
+    } catch (err) {
+      notifySupabaseSyncFailure('حفظ رسالة الطلب', err);
     }
-  } catch {
-    // non-fatal if optional table is not provisioned yet
+  });
+
+  if (!missingOptionalTables.has('order_messages')) {
+    try {
+      const { error } = await supabase!
+        .from('order_messages')
+        .upsert(mapOrderMessageToRow(msg, camel));
+      if (error && !markTableMissingIfApplicable('order_messages', error)) {
+        // non-fatal since platform_settings already persisted the message
+      }
+    } catch {
+      // ignore optional table error
+    }
   }
 }
 
 export async function syncMarkOrderMessagesRead(
   orderId: string,
   readerRole: 'rider' | 'captain',
-  camel = false
+  camel = false,
+  messageIdsToMark?: string[]
 ): Promise<void> {
   if (!supabase || !orderId) return;
   const senderRoleToMark = readerRole === 'rider' ? 'captain' : 'rider';
-  try {
-    if (camel) {
-      await supabase
-        .from('order_messages')
-        .update({ isRead: true })
-        .eq('orderId', orderId)
-        .eq('senderRole', senderRoleToMark)
-        .eq('isRead', false);
-    } else {
-      await supabase
-        .from('order_messages')
-        .update({ is_read: true })
-        .eq('order_id', orderId)
-        .eq('sender_role', senderRoleToMark)
-        .eq('is_read', false);
+  const readerRowId = `${
+    readerRole === 'rider' ? ORDER_CHAT_RIDER_PREFIX : ORDER_CHAT_CAPTAIN_PREFIX
+  }${orderId}`;
+  const otherRowId = `${
+    senderRoleToMark === 'rider' ? ORDER_CHAT_RIDER_PREFIX : ORDER_CHAT_CAPTAIN_PREFIX
+  }${orderId}`;
+
+  await enqueuePlatformSettingsWrite(readerRowId, async () => {
+    try {
+      let ids = messageIdsToMark && messageIdsToMark.length > 0 ? messageIdsToMark : [];
+      if (ids.length === 0) {
+        const otherSide = await readExistingOrderChatSide(
+          otherRowId,
+          orderId,
+          senderRoleToMark
+        );
+        ids = otherSide.messages.map((m) => m.id);
+      }
+      if (ids.length === 0) return;
+
+      const current = await readExistingOrderChatSide(readerRowId, orderId, readerRole);
+      const mergedReadIds = Array.from(new Set([...current.readIds, ...ids]));
+      if (mergedReadIds.length === current.readIds.length) return;
+
+      const nextPayload: OrderChatSidePayload = {
+        ...current,
+        readIds: mergedReadIds,
+        updatedAt: new Date().toISOString(),
+      };
+      orderChatSideCache.set(readerRowId, nextPayload);
+      await upsertPlatformSettingsJsonRow(
+        readerRowId,
+        nextPayload,
+        'تحديث حالة قراءة رسائل الطلب'
+      );
+    } catch {
+      // non-fatal
     }
-  } catch {
-    // ignore when offline / optional table missing
+  });
+
+  if (!missingOptionalTables.has('order_messages')) {
+    try {
+      if (camel) {
+        await supabase
+          .from('order_messages')
+          .update({ isRead: true })
+          .eq('orderId', orderId)
+          .eq('senderRole', senderRoleToMark)
+          .eq('isRead', false);
+      } else {
+        await supabase
+          .from('order_messages')
+          .update({ is_read: true })
+          .eq('order_id', orderId)
+          .eq('sender_role', senderRoleToMark)
+          .eq('is_read', false);
+      }
+    } catch {
+      // ignore when offline / optional table missing
+    }
   }
 }
 
 export async function syncUpsertSupportThread(thread: SupportThread): Promise<void> {
-  if (!supabase) return;
-  try {
-    const { error } = await supabase
-      .from('support_threads')
-      .upsert(mapSupportThreadToRow(thread));
-    if (error && !isMissingTableSupabaseError(error)) {
-      notifySupabaseSyncFailure('حفظ محادثة الدعم', error);
+  if (!supabase || !thread.id) return;
+  const rowId = `${SUPPORT_THREAD_PREFIX}${thread.id}`;
+
+  await enqueuePlatformSettingsWrite(rowId, async () => {
+    try {
+      const payload: SupportThreadPayload = {
+        v: 1,
+        kind: 'support_thread',
+        thread,
+      };
+      await upsertPlatformSettingsJsonRow(rowId, payload, 'حفظ محادثة الدعم');
+    } catch (err) {
+      notifySupabaseSyncFailure('حفظ محادثة الدعم', err);
     }
-  } catch {
-    // non-fatal if optional table is not provisioned yet
+  });
+
+  if (!missingOptionalTables.has('support_threads')) {
+    try {
+      const { error } = await supabase
+        .from('support_threads')
+        .upsert(mapSupportThreadToRow(thread));
+      if (error) markTableMissingIfApplicable('support_threads', error);
+    } catch {
+      // non-fatal if optional table is not provisioned yet
+    }
   }
 }
 
 export async function syncInsertSupportMessage(msg: SupportMessage): Promise<void> {
-  if (!supabase) return;
-  try {
-    const { error } = await supabase
-      .from('support_messages')
-      .upsert(mapSupportMessageToRow(msg));
-    if (error && !isMissingTableSupabaseError(error)) {
-      notifySupabaseSyncFailure('حفظ رسالة الدعم', error);
+  if (!supabase || !msg.threadId) return;
+  const side: 'user' | 'admin' = msg.senderRole === 'admin' ? 'admin' : 'user';
+  const rowId = `${
+    side === 'admin' ? SUPPORT_MSG_ADMIN_PREFIX : SUPPORT_MSG_USER_PREFIX
+  }${msg.threadId}`;
+
+  await enqueuePlatformSettingsWrite(rowId, async () => {
+    try {
+      const current = await readExistingSupportSide(rowId, msg.threadId, side);
+      const existsIdx = current.messages.findIndex((m) => m.id === msg.id);
+      const nextMsgs =
+        existsIdx === -1
+          ? [...current.messages, msg]
+          : current.messages.map((m, idx) => (idx === existsIdx ? msg : m));
+      const nextPayload: SupportSidePayload = {
+        ...current,
+        messages: nextMsgs.sort(
+          (a, b) => Date.parse(a.createdAt || '') - Date.parse(b.createdAt || '')
+        ),
+        updatedAt: new Date().toISOString(),
+      };
+      supportSideCache.set(rowId, nextPayload);
+      await upsertPlatformSettingsJsonRow(rowId, nextPayload, 'حفظ رسالة الدعم');
+    } catch (err) {
+      notifySupabaseSyncFailure('حفظ رسالة الدعم', err);
     }
-  } catch {
-    // non-fatal if optional table is not provisioned yet
+  });
+
+  if (!missingOptionalTables.has('support_messages')) {
+    try {
+      const { error } = await supabase
+        .from('support_messages')
+        .upsert(mapSupportMessageToRow(msg));
+      if (error) markTableMissingIfApplicable('support_messages', error);
+    } catch {
+      // non-fatal if optional table is not provisioned yet
+    }
   }
 }
 
 export async function syncMarkSupportMessagesRead(
   threadId: string,
-  readerRole: 'user' | 'admin'
+  readerRole: 'user' | 'admin',
+  messageIdsToMark?: string[]
 ): Promise<void> {
   if (!supabase || !threadId) return;
-  try {
-    if (readerRole === 'admin') {
-      await Promise.all([
-        supabase
-          .from('support_messages')
-          .update({ is_read: true })
-          .eq('thread_id', threadId)
-          .in('sender_role', ['rider', 'captain'])
-          .eq('is_read', false),
-        supabase
-          .from('support_threads')
-          .update({ unread_for_admin: 0 })
-          .eq('id', threadId),
-      ]);
-    } else {
-      await Promise.all([
-        supabase
-          .from('support_messages')
-          .update({ is_read: true })
-          .eq('thread_id', threadId)
-          .eq('sender_role', 'admin')
-          .eq('is_read', false),
-        supabase
-          .from('support_threads')
-          .update({ unread_for_user: 0 })
-          .eq('id', threadId),
-      ]);
+  const readerRowId = `${
+    readerRole === 'admin' ? SUPPORT_MSG_ADMIN_PREFIX : SUPPORT_MSG_USER_PREFIX
+  }${threadId}`;
+  const otherRowId = `${
+    readerRole === 'admin' ? SUPPORT_MSG_USER_PREFIX : SUPPORT_MSG_ADMIN_PREFIX
+  }${threadId}`;
+  const otherSide: 'user' | 'admin' = readerRole === 'admin' ? 'user' : 'admin';
+
+  await enqueuePlatformSettingsWrite(readerRowId, async () => {
+    try {
+      let ids = messageIdsToMark && messageIdsToMark.length > 0 ? messageIdsToMark : [];
+      if (ids.length === 0) {
+        const other = await readExistingSupportSide(otherRowId, threadId, otherSide);
+        ids = other.messages.map((m) => m.id);
+      }
+      if (ids.length === 0) return;
+
+      const current = await readExistingSupportSide(readerRowId, threadId, readerRole);
+      const mergedReadIds = Array.from(new Set([...current.readIds, ...ids]));
+      if (mergedReadIds.length === current.readIds.length) return;
+
+      const nextPayload: SupportSidePayload = {
+        ...current,
+        readIds: mergedReadIds,
+        updatedAt: new Date().toISOString(),
+      };
+      supportSideCache.set(readerRowId, nextPayload);
+      await upsertPlatformSettingsJsonRow(
+        readerRowId,
+        nextPayload,
+        'تحديث قراءة رسائل الدعم'
+      );
+    } catch {
+      // non-fatal
     }
-  } catch {
-    // non-fatal when offline / optional table missing
+  });
+
+  if (!missingOptionalTables.has('support_messages')) {
+    try {
+      if (readerRole === 'admin') {
+        await Promise.all([
+          supabase
+            .from('support_messages')
+            .update({ is_read: true })
+            .eq('thread_id', threadId)
+            .in('sender_role', ['rider', 'captain'])
+            .eq('is_read', false),
+          supabase
+            .from('support_threads')
+            .update({ unread_for_admin: 0 })
+            .eq('id', threadId),
+        ]);
+      } else {
+        await Promise.all([
+          supabase
+            .from('support_messages')
+            .update({ is_read: true })
+            .eq('thread_id', threadId)
+            .eq('sender_role', 'admin')
+            .eq('is_read', false),
+          supabase
+            .from('support_threads')
+            .update({ unread_for_user: 0 })
+            .eq('id', threadId),
+        ]);
+      }
+    } catch {
+      // non-fatal when offline / optional table missing
+    }
   }
 }
 

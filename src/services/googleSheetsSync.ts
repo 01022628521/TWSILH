@@ -416,7 +416,7 @@ export async function testGoogleSheetsSync(explicitUrl?: string): Promise<{
       event_id: `test-${Date.now()}`,
       'التاريخ والوقت': formatArabicDateTime(),
       'نوع الحدث': 'اختبار الربط اللحظي',
-      'المستخدم المنفذ': 'لوحة الإدارة — توصيلة',
+      'المستخدم المنفذ': 'لوحة الإدارة — TAWSELA',
       'التفاصيل الكاملة': 'تم فحص اتصال Google Sheets ومزامنة السجل بنجاح.',
       'المبلغ (ج.م إن وجد)': 0,
     }),
