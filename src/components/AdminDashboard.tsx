@@ -7,6 +7,7 @@ import {
   Car,
   Check,
   CheckCircle2,
+  Clock,
   Coins,
   Copy,
   CreditCard,
@@ -18,6 +19,7 @@ import {
   ImagePlus,
   KeyRound,
   LayoutDashboard,
+  Loader2,
   Lock,
   LogOut,
   Menu,
@@ -50,6 +52,8 @@ import {
   getVehicleOption,
   isDriverWalletBlocked,
 } from '../data/kfsLocations';
+import { DEFAULT_VEHICLE_PRICING } from '../data/seedData';
+import { normalizePhoneInput } from '../lib/authSecurity';
 import {
   sanitizeAvatarUrl,
   uploadBrandLogoToStorage,
@@ -82,6 +86,7 @@ import {
   DriverDocStatus,
   PenaltyReasonType,
   PlatformSettings,
+  PricingVehicleKey,
   RegisteredAccount,
   RegistrationApprovalRequest,
   RegistrationAuditEntry,
@@ -97,6 +102,7 @@ import {
   SupportThread,
   TopUpMethod,
   TripStatus,
+  VehiclePricingConfig,
   VehicleType,
   WalletTransaction,
 } from '../types';
@@ -126,7 +132,9 @@ interface AdminDashboardProps {
   onResolveAdminAlert: (alertId: string) => void;
   onTriggerDailyDigest: () => void;
   onSettleDriverCod: (driverId: string) => void;
-  onSaveSettings: (next: PlatformSettings) => void;
+  onSaveSettings: (
+    next: PlatformSettings
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
   onTopUpDriver: (
     driverId: string,
     amount: number,
@@ -134,7 +142,17 @@ interface AdminDashboardProps {
     note: string
   ) => void;
   onToggleDriverStatus: (driverId: string) => void;
-  onReviewDriverDoc: (driverId: string, status: DriverDocStatus) => void;
+  onReviewDriverDoc: (
+    driverId: string,
+    status: DriverDocStatus
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+  onApproveCaptain?: (
+    idOrPhone: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onRejectCaptain?: (
+    idOrPhone: string,
+    reason?: string
+  ) => Promise<{ ok: boolean; error?: string }>;
   onChargeSubscription: (driverId: string) => void;
   onConfirmComplaintPenalty?: (complaintId: string, customPoints?: number) => void;
   onDismissComplaint?: (complaintId: string) => void;
@@ -232,6 +250,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onTopUpDriver,
   onToggleDriverStatus,
   onReviewDriverDoc,
+  onApproveCaptain,
+  onRejectCaptain,
   onChargeSubscription,
   onConfirmComplaintPenalty,
   onDismissComplaint,
@@ -260,8 +280,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onChangePreviewMode,
   onSignOut,
 }) => {
-  const [draftSettings, setDraftSettings] = useState<PlatformSettings>(settings);
+  const [draftSettings, setDraftSettings] = useState<PlatformSettings>(() => ({
+    ...settings,
+    vehiclePricing: settings.vehiclePricing || DEFAULT_VEHICLE_PRICING,
+  }));
   const [settingsSavedMsg, setSettingsSavedMsg] = useState(false);
+  const [pricingSavedMsg, setPricingSavedMsg] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [isSavingPricing, setIsSavingPricing] = useState(false);
+  const [driverStatusFilter, setDriverStatusFilter] = useState<
+    'all' | 'pending_approval' | 'approved' | 'rejected_suspended'
+  >('all');
+  const [captainActionBusyId, setCaptainActionBusyId] = useState<string | null>(null);
+  const [captainActionFeedback, setCaptainActionFeedback] = useState<{
+    ok: boolean;
+    message: string;
+  } | null>(null);
+  const [rejectCaptainModal, setRejectCaptainModal] = useState<{
+    id: string;
+    name: string;
+    phone: string;
+  } | null>(null);
+  const [rejectCaptainReason, setRejectCaptainReason] = useState(
+    'البيانات أو المستندات بحاجة لمراجعة — يرجى التواصل مع الإدارة'
+  );
   const [copiedSql, setCopiedSql] = useState(false);
   const [showAdminMenu, setShowAdminMenu] = useState(false);
 
@@ -346,7 +390,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const effectiveGsheetUrl = resolveGoogleSheetsWebhookUrl(settings.gsheetWebhookUrl);
 
   useEffect(() => {
-    setDraftSettings(settings);
+    setDraftSettings({
+      ...settings,
+      vehiclePricing: settings.vehiclePricing || DEFAULT_VEHICLE_PRICING,
+    });
     setLogoUrlInput(settings.brandLogoUrl || '');
     setGsheetInput(settings.gsheetWebhookUrl || '');
   }, [settings]);
@@ -495,10 +542,67 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     supportThreads,
   ]);
 
-  const handleSaveSettingsSubmit = (e: React.FormEvent) => {
+  const sanitizeVehiclePricingDraft = (
+    input?: Partial<VehiclePricingConfig>
+  ): VehiclePricingConfig => {
+    const keys: PricingVehicleKey[] = ['toktok', 'motorcycle', 'car', 'delivery'];
+    const result: VehiclePricingConfig = { ...DEFAULT_VEHICLE_PRICING };
+    for (const k of keys) {
+      const def = DEFAULT_VEHICLE_PRICING[k];
+      const src = input?.[k];
+      const baseFare = Number(src?.baseFare);
+      const perKm = Number(src?.perKm);
+      result[k] = {
+        baseFare:
+          Number.isFinite(baseFare) && baseFare >= 0
+            ? Math.round(baseFare * 100) / 100
+            : def.baseFare,
+        perKm:
+          Number.isFinite(perKm) && perKm >= 0
+            ? Math.round(perKm * 100) / 100
+            : def.perKm,
+      };
+    }
+    return result;
+  };
+
+  const handleSavePricingOnly = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!canEditSettings) return;
+    setPricingSavedMsg(null);
+    setIsSavingPricing(true);
+    const sanitizedPricing = sanitizeVehiclePricingDraft(draftSettings.vehiclePricing);
+    const nextSettings: PlatformSettings = {
+      ...settings,
+      ...draftSettings,
+      vehiclePricing: sanitizedPricing,
+    };
+    setDraftSettings(nextSettings);
+    try {
+      const res = await onSaveSettings(nextSettings);
+      if (res && res.ok === false) {
+        setPricingSavedMsg({
+          ok: false,
+          message: `تعذر حفظ الأسعار في قاعدة البيانات: ${res.error || 'خطأ غير معروف'}`,
+        });
+      } else {
+        setPricingSavedMsg({
+          ok: true,
+          message:
+            'تم حفظ أسعار المركبات وسعر الكيلو في قاعدة البيانات وتطبيقها فوراً على الطلبات الجديدة.',
+        });
+        setTimeout(() => setPricingSavedMsg(null), 5000);
+      }
+    } finally {
+      setIsSavingPricing(false);
+    }
+  };
+
+  const handleSaveSettingsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const sanitized: PlatformSettings = {
       ...draftSettings,
+      vehiclePricing: sanitizeVehiclePricingDraft(draftSettings.vehiclePricing),
       commissionRate: Math.min(
         100,
         Math.max(0, Number(draftSettings.commissionRate) || 0)
@@ -538,9 +642,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         '01022628521',
     };
     setDraftSettings(sanitized);
-    onSaveSettings(sanitized);
-    setSettingsSavedMsg(true);
-    setTimeout(() => setSettingsSavedMsg(false), 3000);
+    const res = await onSaveSettings(sanitized);
+    if (!res || res.ok !== false) {
+      setSettingsSavedMsg(true);
+      setTimeout(() => setSettingsSavedMsg(false), 3000);
+    }
   };
 
   const handleConfirmTopUp = (e: React.FormEvent) => {
@@ -674,18 +780,107 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     setGsheetStatusMsg(res.message);
   };
 
+  const isPendingDriverRecord = (d: Driver): boolean => {
+    const normPhone = normalizePhoneInput(d.phone);
+    const acc = accounts.find(
+      (a) =>
+        a.driverId === d.id ||
+        (normPhone && normalizePhoneInput(a.phone) === normPhone)
+    );
+    if (d.docStatus === 'rejected' || d.status === 'suspended' || acc?.status === 'rejected' || acc?.status === 'suspended') {
+      return false;
+    }
+    if (acc?.status === 'pending_approval') return true;
+    return d.docStatus === 'pending_review' || d.isVerified === false || Boolean(d.needsAdminReview);
+  };
+
+  const pendingCaptains = useMemo(() => {
+    const list: {
+      key: string;
+      id: string;
+      driverId?: string;
+      name: string;
+      phone: string;
+      vehicleType: VehicleType;
+      carModel: string;
+      plateNumber: string;
+      centerName: string;
+      createdAt: string;
+      driver?: Driver;
+    }[] = [];
+    const seenKeys = new Set<string>();
+
+    for (const d of drivers) {
+      if (!isPendingDriverRecord(d)) continue;
+      const normPhone = normalizePhoneInput(d.phone);
+      const dedupeKey = normPhone || d.id;
+      seenKeys.add(dedupeKey);
+      const acc = accounts.find(
+        (a) =>
+          a.driverId === d.id ||
+          (normPhone && normalizePhoneInput(a.phone) === normPhone)
+      );
+      list.push({
+        key: dedupeKey,
+        id: d.id,
+        driverId: d.id,
+        name: d.name,
+        phone: d.phone,
+        vehicleType: d.vehicleType,
+        carModel: d.carModel,
+        plateNumber: d.plateNumber,
+        centerName: d.centerName,
+        createdAt: d.createdAt || acc?.createdAt || 'مسجل حديثاً',
+        driver: d,
+      });
+    }
+
+    for (const acc of accounts) {
+      if (acc.role !== 'captain' || acc.status !== 'pending_approval') continue;
+      const normPhone = normalizePhoneInput(acc.phone);
+      const dedupeKey = normPhone || acc.driverId || acc.id;
+      if (seenKeys.has(dedupeKey)) continue;
+      seenKeys.add(dedupeKey);
+      list.push({
+        key: dedupeKey,
+        id: acc.id,
+        driverId: acc.driverId,
+        name: acc.fullName,
+        phone: acc.phone,
+        vehicleType: 'toktok',
+        carModel: 'بانتظار استكمال بيانات المركبة',
+        plateNumber: '—',
+        centerName: acc.centerName || 'كفر الشيخ',
+        createdAt: acc.createdAt || 'مسجل حديثاً',
+      });
+    }
+
+    return list;
+  }, [drivers, accounts]);
+
   const filteredDrivers = useMemo(() => {
     const q = driverSearch.trim().toLowerCase();
-    if (!q) return drivers;
-    return drivers.filter(
-      (d) =>
+    return drivers.filter((d) => {
+      const pending = isPendingDriverRecord(d);
+      const isRejectedOrSuspended =
+        d.docStatus === 'rejected' || d.status === 'suspended';
+      if (driverStatusFilter === 'pending_approval' && !pending) return false;
+      if (driverStatusFilter === 'approved' && (pending || isRejectedOrSuspended)) {
+        return false;
+      }
+      if (driverStatusFilter === 'rejected_suspended' && !isRejectedOrSuspended) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         d.name.toLowerCase().includes(q) ||
         d.phone.toLowerCase().includes(q) ||
         d.centerName.toLowerCase().includes(q) ||
         d.plateNumber.toLowerCase().includes(q) ||
         d.carModel.toLowerCase().includes(q)
-    );
-  }, [drivers, driverSearch]);
+      );
+    });
+  }, [drivers, accounts, driverSearch, driverStatusFilter]);
 
   const sortedWalletDrivers = useMemo(() => {
     return [...filteredDrivers].sort((a, b) => {
@@ -713,10 +908,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       id: 'orders' | 'drivers' | 'riders' | 'wallets' | 'settings';
       label: string;
       badge?: number;
+      pendingHighlight?: number;
       Icon: React.ComponentType<{ className?: string }>;
     }[] = [
       { id: 'orders', label: 'الطلبات الحالية', badge: liveRides.length, Icon: Car },
-      { id: 'drivers', label: 'الكباتن', badge: drivers.length, Icon: ShieldCheck },
+      {
+        id: 'drivers',
+        label: 'الكباتن',
+        badge: drivers.length,
+        pendingHighlight: pendingCaptains.length,
+        Icon: ShieldCheck,
+      },
       {
         id: 'riders',
         label: 'الركاب',
@@ -737,6 +939,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   }, [
     liveRides.length,
     drivers.length,
+    pendingCaptains.length,
     kpis.ridersCount,
     kpis.pendingRegsCount,
     kpis.lowWalletDriversCount,
@@ -967,7 +1170,7 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         aria-label="أقسام لوحة الإدارة"
         className="flex items-center gap-2 overflow-x-auto pb-1 no-scrollbar"
       >
-        {visibleAdminTabs.map(({ id, label, badge, Icon }) => {
+        {visibleAdminTabs.map(({ id, label, badge, pendingHighlight, Icon }) => {
           const isActive = adminTab === id;
           return (
             <button
@@ -982,6 +1185,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             >
               <Icon className="w-4 h-4 shrink-0" />
               <span>{label}</span>
+              {typeof pendingHighlight === 'number' && pendingHighlight > 0 && (
+                <span className="px-2 py-0.5 rounded-lg text-[10px] font-mono-num font-black bg-amber-400 text-[#0B1220]">
+                  {pendingHighlight} بانتظار الموافقة
+                </span>
+              )}
               {typeof badge === 'number' && badge > 0 && (
                 <span
                   className={`px-2 py-0.5 rounded-lg text-[10px] font-mono-num font-black ${
@@ -1294,38 +1502,320 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* TAB 2: CAPTAINS (الكباتن: التفعيل، التوثيق، إضافة كابتن، الشكاوى والجزاءات) */}
       {adminTab === 'drivers' && (
         <div className="space-y-5">
+          {/* Pending Captain Registrations Queue */}
+          {(pendingCaptains.length > 0 || driverStatusFilter === 'pending_approval' || captainActionFeedback) && (
+            <section
+              id="admin-pending-captains-section"
+              className="w-full min-w-0 bg-amber-50/70 rounded-2xl border-2 border-amber-300 overflow-hidden"
+            >
+              <div className="p-4 sm:p-5 border-b border-amber-200/80 bg-amber-100/60 flex flex-col sm:flex-row sm:items-center justify-between gap-2.5">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-10 h-10 rounded-2xl bg-[#0B1220] text-[#B5F329] flex items-center justify-center shrink-0">
+                    <Clock className="w-5 h-5" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                      كباتن بانتظار موافقة الإدارة ({pendingCaptains.length})
+                    </h2>
+                    <p className="text-xs text-amber-900">
+                      مراجعة واعتماد حسابات الكباتن الجدد قبل ظهورهم واستقبالهم للطلبات
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              {captainActionFeedback && (
+                <div
+                  className={`mx-4 mt-4 p-3 rounded-xl border text-xs font-bold flex items-center gap-2 ${
+                    captainActionFeedback.ok
+                      ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                      : 'bg-rose-50 border-rose-200 text-rose-900'
+                  }`}
+                >
+                  {captainActionFeedback.ok ? (
+                    <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                  ) : (
+                    <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />
+                  )}
+                  <span>{captainActionFeedback.message}</span>
+                </div>
+              )}
+
+              <div className="p-4 space-y-3">
+                {pendingCaptains.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-white border border-amber-200 text-center text-xs text-slate-600 font-bold">
+                    لا توجد طلبات كباتن بانتظار الموافقة حالياً.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                    {pendingCaptains.map((item) => {
+                      const vOpt = getVehicleOption(item.vehicleType);
+                      const isBusy = captainActionBusyId === item.id;
+                      return (
+                        <div
+                          key={item.key}
+                          className="bg-white rounded-2xl border border-amber-200 p-4 space-y-3 shadow-xs"
+                        >
+                          <div className="flex items-start justify-between gap-3">
+                            <div className="flex items-start gap-2.5 min-w-0">
+                              <CaptainAvatar
+                                avatarUrl={item.driver?.avatarUrl}
+                                name={item.name}
+                                size="md"
+                                verified={false}
+                              />
+                              <div className="min-w-0 space-y-0.5">
+                                <div className="text-sm font-black text-[#0B1220] truncate">
+                                  {item.name}
+                                </div>
+                                <div className="text-xs font-mono-num font-bold text-slate-600">
+                                  {item.phone}
+                                </div>
+                                <div className="text-[11px] font-bold text-slate-700 flex items-center gap-1.5 flex-wrap pt-0.5">
+                                  <VehicleIcon type={item.vehicleType} className="w-4 h-4" />
+                                  <span>{vOpt.shortName}</span>
+                                  <span>·</span>
+                                  <span>{item.carModel}</span>
+                                  {item.plateNumber !== '—' && (
+                                    <span className="text-slate-500">({item.plateNumber})</span>
+                                  )}
+                                </div>
+                                <div className="text-[11px] text-slate-500">
+                                  تاريخ التسجيل:{' '}
+                                  <span className="font-mono-num font-bold text-slate-700">
+                                    {item.createdAt}
+                                  </span>
+                                </div>
+                              </div>
+                            </div>
+
+                            <span className="px-2.5 py-1 rounded-xl bg-amber-100 text-amber-900 text-[10px] font-black shrink-0">
+                              بانتظار الموافقة
+                            </span>
+                          </div>
+
+                          <div className="flex items-center gap-2 pt-1 flex-wrap">
+                            {item.driver && canReviewDrivers && (
+                              <button
+                                type="button"
+                                onClick={() => setReviewDriver(item.driver!)}
+                                className="min-h-[38px] px-3 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-bold text-[#0B1220] flex items-center gap-1 cursor-pointer"
+                              >
+                                <Eye className="w-3.5 h-3.5" />
+                                <span>عرض المستندات</span>
+                              </button>
+                            )}
+                            <button
+                              type="button"
+                              disabled={!canReviewDrivers || isBusy}
+                              onClick={async () => {
+                                setCaptainActionBusyId(item.id);
+                                setCaptainActionFeedback(null);
+                                try {
+                                  const res = onApproveCaptain
+                                    ? await onApproveCaptain(item.driverId || item.id)
+                                    : item.driverId
+                                    ? await onReviewDriverDoc(item.driverId, 'verified')
+                                    : { ok: false, error: 'الإجراء غير متاح' };
+                                  if (res && res.ok === false) {
+                                    setCaptainActionFeedback({
+                                      ok: false,
+                                      message: `فشل تفعيل الكابتن ${item.name} في قاعدة البيانات: ${res.error || 'خطأ'}`,
+                                    });
+                                  } else {
+                                    setCaptainActionFeedback({
+                                      ok: true,
+                                      message: `تمت الموافقة وتفعيل كابتن ${item.name} وحفظ التحديث في Supabase بنجاح.`,
+                                    });
+                                  }
+                                } finally {
+                                  setCaptainActionBusyId(null);
+                                }
+                              }}
+                              className="flex-1 min-h-[38px] px-3 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+                            >
+                              {isBusy ? (
+                                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                              ) : (
+                                <CheckCircle2 className="w-3.5 h-3.5" />
+                              )}
+                              <span>موافقة وتفعيل</span>
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!canReviewDrivers || isBusy}
+                              onClick={() => {
+                                setRejectCaptainReason(
+                                  'لم يتم اعتماد طلب التسجيل — يرجى مراجعة البيانات والمستندات'
+                                );
+                                setRejectCaptainModal({
+                                  id: item.driverId || item.id,
+                                  name: item.name,
+                                  phone: item.phone,
+                                });
+                              }}
+                              className="min-h-[38px] px-3 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black flex items-center justify-center gap-1 cursor-pointer disabled:opacity-60"
+                            >
+                              <XCircle className="w-3.5 h-3.5" />
+                              <span>رفض</span>
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
+
+          {rejectCaptainModal && (
+            <div className="fixed inset-0 z-50 bg-black/50 backdrop-blur-xs flex items-center justify-center p-4">
+              <div className="w-full max-w-md bg-white rounded-2xl border border-slate-200 p-5 space-y-4 shadow-xl">
+                <div className="flex items-center justify-between gap-2 border-b border-slate-100 pb-3">
+                  <div>
+                    <h3 className="text-sm font-black text-[#0B1220]">
+                      تأكيد رفض طلب كابتن {rejectCaptainModal.name}
+                    </h3>
+                    <p className="text-[11px] text-slate-500 font-mono-num">
+                      {rejectCaptainModal.phone}
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setRejectCaptainModal(null)}
+                    className="w-8 h-8 rounded-lg bg-slate-100 text-slate-700 flex items-center justify-center cursor-pointer"
+                  >
+                    <X className="w-4 h-4" />
+                  </button>
+                </div>
+                <div className="space-y-1.5">
+                  <label className="block text-xs font-bold text-slate-700">
+                    سبب الرفض (يظهر للكابتن عند محاولة الدخول)
+                  </label>
+                  <textarea
+                    rows={3}
+                    value={rejectCaptainReason}
+                    onChange={(e) => setRejectCaptainReason(e.target.value)}
+                    className="w-full p-3 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-rose-500"
+                  />
+                </div>
+                <div className="flex items-center gap-2">
+                  <button
+                    type="button"
+                    disabled={captainActionBusyId === rejectCaptainModal.id}
+                    onClick={async () => {
+                      const target = rejectCaptainModal;
+                      setCaptainActionBusyId(target.id);
+                      setCaptainActionFeedback(null);
+                      try {
+                        const res = onRejectCaptain
+                          ? await onRejectCaptain(target.id, rejectCaptainReason)
+                          : await onReviewDriverDoc(target.id, 'rejected');
+                        if (res && res.ok === false) {
+                          setCaptainActionFeedback({
+                            ok: false,
+                            message: `تعذر رفض الكابتن في قاعدة البيانات: ${res.error || 'خطأ'}`,
+                          });
+                        } else {
+                          setCaptainActionFeedback({
+                            ok: true,
+                            message: `تم رفض طلب كابتن ${target.name} وحفظ النتيجة في Supabase.`,
+                          });
+                        }
+                        setRejectCaptainModal(null);
+                      } finally {
+                        setCaptainActionBusyId(null);
+                      }
+                    }}
+                    className="flex-1 min-h-[42px] rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-black cursor-pointer disabled:opacity-60"
+                  >
+                    تأكيد الرفض وحفظ في Supabase
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setRejectCaptainModal(null)}
+                    className="min-h-[42px] px-4 rounded-xl border border-slate-200 bg-slate-50 text-xs font-bold text-slate-700 cursor-pointer"
+                  >
+                    إلغاء
+                  </button>
+                </div>
+              </div>
+            </div>
+          )}
+
           <section
             id="admin-ops-section"
             className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden"
           >
-            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
-              <div className="min-w-0">
-                <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
-                  إدارة الكباتن ({filteredDrivers.length})
-                </h2>
-                <p className="text-xs text-slate-500 mt-0.5">
-                  توثيق الرخص، تفعيل أو إيقاف الكابتن، وشحن الرصيد السريع
-                </p>
-              </div>
-              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
-                <div className="relative w-full sm:w-64">
-                  <input
-                    type="text"
-                    value={driverSearch}
-                    onChange={(e) => setDriverSearch(e.target.value)}
-                    placeholder="بحث بالاسم، الموبايل، اللوحة..."
-                    className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
-                  />
-                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+            <div className="p-4 sm:p-5 border-b border-slate-100 space-y-3">
+              <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                    إدارة الكباتن ({filteredDrivers.length})
+                  </h2>
+                  <p className="text-xs text-slate-500 mt-0.5">
+                    توثيق الرخص، اعتماد الكباتن الجدد، تفعيل أو إيقاف الكابتن، وشحن الرصيد السريع
+                  </p>
                 </div>
-                <button
-                  type="button"
-                  onClick={() => setShowAddDriver(true)}
-                  className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black whitespace-nowrap cursor-pointer shrink-0"
-                >
-                  <UserPlus className="w-4 h-4" />
-                  <span>تسجيل كابتن جديد</span>
-                </button>
+                <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2">
+                  <div className="relative w-full sm:w-64">
+                    <input
+                      type="text"
+                      value={driverSearch}
+                      onChange={(e) => setDriverSearch(e.target.value)}
+                      placeholder="بحث بالاسم، الموبايل، اللوحة..."
+                      className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
+                    />
+                    <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowAddDriver(true)}
+                    className="min-h-[40px] inline-flex items-center justify-center gap-1.5 px-4 py-2 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black whitespace-nowrap cursor-pointer shrink-0"
+                  >
+                    <UserPlus className="w-4 h-4" />
+                    <span>تسجيل كابتن جديد</span>
+                  </button>
+                </div>
+              </div>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                {(
+                  [
+                    { id: 'all', label: `الكل (${drivers.length})` },
+                    {
+                      id: 'pending_approval',
+                      label: `بانتظار الموافقة (${pendingCaptains.length})`,
+                    },
+                    {
+                      id: 'approved',
+                      label: `المعتمدون (${drivers.filter((d) => !isPendingDriverRecord(d) && d.docStatus !== 'rejected' && d.status === 'active').length})`,
+                    },
+                    {
+                      id: 'rejected_suspended',
+                      label: `المرفوضون / الموقوفون (${drivers.filter((d) => d.docStatus === 'rejected' || d.status === 'suspended').length})`,
+                    },
+                  ] as const
+                ).map((pill) => {
+                  const active = driverStatusFilter === pill.id;
+                  return (
+                    <button
+                      key={pill.id}
+                      type="button"
+                      onClick={() => setDriverStatusFilter(pill.id)}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-black border cursor-pointer transition-colors ${
+                        active
+                          ? 'bg-[#0B1220] text-[#B5F329] border-[#0B1220]'
+                          : pill.id === 'pending_approval' && pendingCaptains.length > 0
+                          ? 'bg-amber-50 text-amber-900 border-amber-300 hover:bg-amber-100'
+                          : 'bg-[#F8FAFC] text-slate-700 border-slate-200 hover:bg-slate-100'
+                      }`}
+                    >
+                      {pill.label}
+                    </button>
+                  );
+                })}
               </div>
             </div>
 
@@ -2718,6 +3208,198 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* TAB 5: SETTINGS (الإعدادات) */}
       {adminTab === 'settings' && canEditSettings && (
         <div className="space-y-5">
+          {/* TOP CARD: Vehicle & Per-KM Pricing ("تسعير المركبات وسعر الكيلو") */}
+          <section
+            id="admin-vehicle-pricing-card"
+            className="w-full min-w-0 bg-white rounded-2xl border-2 border-[#0B1220] p-4 sm:p-5 space-y-4 shadow-xs"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 pb-3">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-[#0B1220] text-[#B5F329] flex items-center justify-center shrink-0">
+                  <Coins className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                    تسعير المركبات وسعر الكيلو
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    ضبط سعر البداية وسعر الكيلومتر لكل مركبة وتوصيل الطرود في كفر الشيخ
+                  </p>
+                </div>
+              </div>
+              <span className="px-2.5 py-1 rounded-xl bg-[#B5F329]/25 text-[#0B1220] text-[11px] font-black self-start sm:self-center shrink-0">
+                مرتبط تلقائياً بجدول platform_settings
+              </span>
+            </div>
+
+            <form onSubmit={handleSavePricingOnly} className="space-y-4">
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+                {(
+                  [
+                    {
+                      key: 'toktok',
+                      label: 'توك توك',
+                      subtitle: 'المشاوير القصيرة والداخلية',
+                      iconType: 'toktok' as const,
+                    },
+                    {
+                      key: 'motorcycle',
+                      label: 'موتوسيكل',
+                      subtitle: 'الأسرع في الشوارع المزدحمة',
+                      iconType: 'motorcycle' as const,
+                    },
+                    {
+                      key: 'car',
+                      label: 'سيارة',
+                      subtitle: 'سيارة ملاكي مكيفة ومريحة',
+                      iconType: 'car' as const,
+                    },
+                    {
+                      key: 'delivery',
+                      label: 'توصيل طرد',
+                      subtitle: 'أوردرات الطرود والأمانات',
+                      iconType: 'delivery' as const,
+                    },
+                  ] as const
+                ).map((item) => {
+                  const rule =
+                    draftSettings.vehiclePricing?.[item.key] ??
+                    DEFAULT_VEHICLE_PRICING[item.key];
+                  return (
+                    <div
+                      key={item.key}
+                      className="rounded-2xl border border-slate-200 bg-[#F8FAFC] p-3.5 space-y-3"
+                    >
+                      <div className="flex items-center gap-2">
+                        <div className="w-9 h-9 rounded-xl bg-white border border-slate-200 flex items-center justify-center shrink-0">
+                          {item.iconType === 'delivery' ? (
+                            <Package className="w-5 h-5 text-[#0B1220]" />
+                          ) : (
+                            <VehicleIcon type={item.iconType} className="w-7 h-7" />
+                          )}
+                        </div>
+                        <div className="min-w-0">
+                          <div className="text-xs font-black text-[#0B1220] truncate">
+                            {item.label}
+                          </div>
+                          <div className="text-[10px] text-slate-500 truncate">
+                            {item.subtitle}
+                          </div>
+                        </div>
+                      </div>
+
+                      <div className="space-y-2">
+                        <div>
+                          <label
+                            htmlFor={`pricing-${item.key}-base`}
+                            className="block text-[11px] font-bold text-slate-700 mb-1"
+                          >
+                            سعر البداية (ج.م)
+                          </label>
+                          <input
+                            id={`pricing-${item.key}-base`}
+                            type="number"
+                            min={0}
+                            step={0.5}
+                            value={rule.baseFare}
+                            onChange={(e) => {
+                              const raw = Number(e.target.value);
+                              const nextVal = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+                              setDraftSettings((prev) => {
+                                const currentPricing = sanitizeVehiclePricingDraft(
+                                  prev.vehiclePricing
+                                );
+                                return {
+                                  ...prev,
+                                  vehiclePricing: {
+                                    ...currentPricing,
+                                    [item.key]: {
+                                      ...currentPricing[item.key],
+                                      baseFare: nextVal,
+                                    },
+                                  },
+                                };
+                              });
+                            }}
+                            className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white font-mono-num font-black text-sm text-[#0B1220] focus:outline-none focus:border-[#0B1220]"
+                          />
+                        </div>
+
+                        <div>
+                          <label
+                            htmlFor={`pricing-${item.key}-perkm`}
+                            className="block text-[11px] font-bold text-slate-700 mb-1"
+                          >
+                            سعر الكيلو (ج.م / كم)
+                          </label>
+                          <input
+                            id={`pricing-${item.key}-perkm`}
+                            type="number"
+                            min={0}
+                            step={0.1}
+                            value={rule.perKm}
+                            onChange={(e) => {
+                              const raw = Number(e.target.value);
+                              const nextVal = Number.isFinite(raw) ? Math.max(0, raw) : 0;
+                              setDraftSettings((prev) => {
+                                const currentPricing = sanitizeVehiclePricingDraft(
+                                  prev.vehiclePricing
+                                );
+                                return {
+                                  ...prev,
+                                  vehiclePricing: {
+                                    ...currentPricing,
+                                    [item.key]: {
+                                      ...currentPricing[item.key],
+                                      perKm: nextVal,
+                                    },
+                                  },
+                                };
+                              });
+                            }}
+                            className="w-full h-10 px-3 rounded-xl border border-slate-200 bg-white font-mono-num font-black text-sm text-[#0B1220] focus:outline-none focus:border-[#0B1220]"
+                          />
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3 pt-1">
+                <button
+                  type="submit"
+                  disabled={!canEditSettings || isSavingPricing}
+                  className="sm:w-auto min-h-[44px] px-6 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-sm font-black inline-flex items-center justify-center gap-2 cursor-pointer disabled:opacity-60"
+                >
+                  {isSavingPricing ? (
+                    <Loader2 className="w-4 h-4 animate-spin" />
+                  ) : (
+                    <CheckCircle2 className="w-4 h-4" />
+                  )}
+                  <span>{isSavingPricing ? 'جاري حفظ الأسعار...' : 'حفظ الأسعار'}</span>
+                </button>
+
+                {pricingSavedMsg && (
+                  <div
+                    className={`flex-1 p-2.5 rounded-xl border text-xs font-bold flex items-center gap-2 ${
+                      pricingSavedMsg.ok
+                        ? 'bg-emerald-50 border-emerald-200 text-emerald-900'
+                        : 'bg-rose-50 border-rose-200 text-rose-900'
+                    }`}
+                  >
+                    {pricingSavedMsg.ok ? (
+                      <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
+                    ) : (
+                      <AlertTriangle className="w-4 h-4 text-rose-700 shrink-0" />
+                    )}
+                    <span>{pricingSavedMsg.message}</span>
+                  </div>
+                )}
+              </div>
+            </form>
+          </section>
+
           <div id="admin-settings-section" className="grid grid-cols-1 lg:grid-cols-12 gap-5 items-start">
             <section className="lg:col-span-6 min-w-0 bg-white rounded-2xl border border-slate-200 p-4 sm:p-5 space-y-4">
             <div className="flex items-center gap-2 border-b border-slate-100 pb-3">

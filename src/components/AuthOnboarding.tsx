@@ -88,6 +88,7 @@ interface AuthOnboardingProps {
     password: string;
   }) => Promise<{ ok: boolean; error?: string }>;
   onClearPendingView: () => void;
+  onRefreshApprovalStatus?: () => Promise<void> | void;
   onOpenSupportForBlockedUser?: (user: {
     userId: string;
     userRole: 'rider' | 'captain';
@@ -112,9 +113,11 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   onCaptainRegister,
   onStaffLogin,
   onClearPendingView,
+  onRefreshApprovalStatus,
   onOpenSupportForBlockedUser,
 }) => {
   const [roleTab, setRoleTab] = useState<RoleTab>('rider');
+  const [checkingApproval, setCheckingApproval] = useState(false);
 
   // Rider Login vs New Account state
   const [riderMode, setRiderMode] = useState<AuthSubMode>('login');
@@ -580,15 +583,39 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
               )}
 
               {gateStatus === 'pending_approval' && (
-                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed space-y-1.5">
+                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-200 text-xs text-amber-950 leading-relaxed space-y-2">
                   <div className="font-black flex items-center gap-1.5">
                     <Lock className="w-4 h-4 text-amber-700" />
-                    <span>بانتظار توثيق المستندات (is_verified)</span>
+                    <span>حسابك قيد المراجعة لدى الإدارة</span>
                   </div>
                   <p>
-                    أهلاً بك يا <strong>{gateDisplayName}</strong>. بمجرد مراجعة رخصتك واعتمادها من
-                    فريق إدارة Twsilh، سيتم فتح لوحة الكابتن لك تلقائياً دون إعادة تسجيل.
+                    أهلاً بك يا <strong>{gateDisplayName}</strong>. تم حفظ بياناتك بنجاح وحسابك الآن
+                    بانتظار مراجعة وموافقة إدارة Twsilh، وسيتم تفعيله لاستقبال الطلبات فور الموافقة.
                   </p>
+                  {onRefreshApprovalStatus && (
+                    <button
+                      type="button"
+                      disabled={checkingApproval}
+                      onClick={async () => {
+                        setCheckingApproval(true);
+                        try {
+                          await onRefreshApprovalStatus();
+                        } finally {
+                          setCheckingApproval(false);
+                        }
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-amber-900 hover:bg-amber-800 text-white font-black text-xs cursor-pointer disabled:opacity-60"
+                    >
+                      {checkingApproval ? (
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                      ) : (
+                        <RefreshCw className="w-3.5 h-3.5" />
+                      )}
+                      <span>
+                        {checkingApproval ? 'جاري التحقق...' : 'تحديث حالة الحساب الآن'}
+                      </span>
+                    </button>
+                  )}
                 </div>
               )}
 

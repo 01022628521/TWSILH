@@ -865,3 +865,86 @@ test('Plaintext first-login password verification succeeds and upgrades cleanly 
   );
 });
 
+test('Vehicle pricing customization, platform_settings row merging, and 10-minute ride timeout calculation', async () => {
+  const { calculateTieredInDriveFare } = await import('../src/data/kfsPlaces.ts');
+  const {
+    RIDE_SEARCH_TIMEOUT_MS,
+    isRideSearchExpired,
+    mergePlatformSettingsRows,
+  } = await import('../src/lib/supabaseSync.ts');
+
+  const merged = mergePlatformSettingsRows([
+    { id: 'default', revenue_model: 'percentage', commission_rate: 12 },
+    { id: 'pricing_toktok', collection_phone: '25|5' },
+    { id: 'pricing_motorcycle', collection_phone: '18|3' },
+    { id: 'pricing_car', collection_phone: '40|6' },
+    { id: 'pricing_delivery', collection_phone: '30|4' },
+  ]);
+  assert.ok(merged.settings);
+  assert.equal(merged.settings?.commissionRate, 12);
+  assert.deepEqual(merged.settings?.vehiclePricing?.toktok, { baseFare: 25, perKm: 5 });
+  assert.deepEqual(merged.settings?.vehiclePricing?.motorcycle, { baseFare: 18, perKm: 3 });
+  assert.deepEqual(merged.settings?.vehiclePricing?.car, { baseFare: 40, perKm: 6 });
+  assert.deepEqual(merged.settings?.vehiclePricing?.delivery, { baseFare: 30, perKm: 4 });
+
+  // Base fare at 1.5 km and 10 km tiered fare with custom pricing
+  assert.equal(
+    calculateTieredInDriveFare(1.5, 'toktok', {
+      serviceType: 'ride',
+      vehiclePricing: merged.settings?.vehiclePricing,
+    }),
+    25
+  );
+  assert.equal(
+    calculateTieredInDriveFare(10, 'toktok', {
+      serviceType: 'ride',
+      vehiclePricing: merged.settings?.vehiclePricing,
+    }),
+    70
+  );
+  assert.equal(
+    calculateTieredInDriveFare(10, 'motorcycle', {
+      serviceType: 'delivery',
+      vehiclePricing: merged.settings?.vehiclePricing,
+    }),
+    65
+  );
+
+  // 10-minute timeout anchored to DB created_at
+  const nowMs = 1_750_000_000_000;
+  const freshReq = {
+    id: 'REQ-FRESH',
+    passengerName: 'راكب',
+    passengerRating: 5,
+    tripScope: 'internal' as const,
+    pickupCenterId: 'kfs_city',
+    pickupDistrict: 'المركز',
+    pickupLandmark: 'الميدان',
+    dropoffCenterId: 'kfs_city',
+    dropoffDistrict: 'الجامعة',
+    dropoffLandmark: 'البوابة',
+    vehicleType: 'toktok' as const,
+    distanceKm: 4,
+    estimatedMinutes: 10,
+    fairPrice: 25,
+    offeredFare: 25,
+    notes: '',
+    status: 'bidding' as const,
+    createdAt: 'الآن',
+    createdAtIso: new Date(nowMs - (RIDE_SEARCH_TIMEOUT_MS - 1_000)).toISOString(),
+    chatMessages: [],
+  };
+  assert.equal(isRideSearchExpired(freshReq, nowMs), false);
+
+  const expiredReq = {
+    ...freshReq,
+    id: 'REQ-EXP',
+    createdAtIso: new Date(nowMs - (RIDE_SEARCH_TIMEOUT_MS + 1_000)).toISOString(),
+  };
+  assert.equal(isRideSearchExpired(expiredReq, nowMs), true);
+  assert.equal(
+    isRideSearchExpired({ ...expiredReq, status: 'driver_assigned' as const }, nowMs),
+    false
+  );
+});
+

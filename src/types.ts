@@ -459,6 +459,15 @@ export interface WalletTransaction {
   note?: string;
 }
 
+export type PricingVehicleKey = 'toktok' | 'motorcycle' | 'car' | 'delivery';
+
+export interface VehiclePricingRule {
+  baseFare: number;
+  perKm: number;
+}
+
+export type VehiclePricingConfig = Record<PricingVehicleKey, VehiclePricingRule>;
+
 export interface PlatformSettings {
   revenueModel: RevenueModel;
   commissionRate: number;
@@ -476,6 +485,7 @@ export interface PlatformSettings {
   complaintSuspendCountThreshold?: number;
   vodafoneCashNumber?: string;
   instapayNumber?: string;
+  vehiclePricing?: VehiclePricingConfig;
 }
 
 export interface TripReceipt {

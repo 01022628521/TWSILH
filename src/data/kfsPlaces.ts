@@ -1,5 +1,10 @@
 import { KFS_CENTERS, getCenterById } from './kfsLocations';
-import { VehicleType } from '../types';
+import {
+  PricingVehicleKey,
+  ServiceType,
+  VehiclePricingConfig,
+  VehicleType,
+} from '../types';
 
 export interface KfsPlaceSuggestion {
   id: string;
@@ -2830,11 +2835,27 @@ export async function fetchOsrmRoute(
  */
 export function calculateTieredInDriveFare(
   distanceKm: number,
-  vehicleType: VehicleType
+  vehicleType: VehicleType,
+  options?: {
+    serviceType?: ServiceType;
+    vehiclePricing?: VehiclePricingConfig;
+  }
 ): number {
   const km = Number.isFinite(distanceKm) && distanceKm > 0 ? distanceKm : 2.5;
   const extraKm = Math.max(0, km - 1.5);
-  const roundTo5 = (val: number) => Math.max(15, Math.round(val / 5) * 5);
+  const roundTo5 = (val: number, minFloor = 15) =>
+    Math.max(minFloor, Math.round(val / 5) * 5);
+
+  if (options?.vehiclePricing) {
+    const key: PricingVehicleKey =
+      options.serviceType === 'delivery' ? 'delivery' : vehicleType;
+    const rule = options.vehiclePricing[key];
+    if (rule && Number.isFinite(rule.baseFare) && Number.isFinite(rule.perKm)) {
+      const base = Math.max(5, Number(rule.baseFare) || 0);
+      const perKm = Math.max(0, Number(rule.perKm) || 0);
+      return roundTo5(base + extraKm * perKm, Math.round(base));
+    }
+  }
 
   const moto = Math.max(15, roundTo5(15 + extraKm * 2.4));
   const toktok = Math.max(moto + 5, roundTo5(20 + extraKm * 3.4));

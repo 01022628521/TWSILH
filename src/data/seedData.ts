@@ -3,8 +3,16 @@ import {
   Driver,
   PlatformSettings,
   RideRequest,
+  VehiclePricingConfig,
   WalletTransaction,
 } from '../types';
+
+export const DEFAULT_VEHICLE_PRICING: VehiclePricingConfig = {
+  toktok: { baseFare: 20, perKm: 3.4 },
+  motorcycle: { baseFare: 15, perKm: 2.6 },
+  car: { baseFare: 30, perKm: 4.5 },
+  delivery: { baseFare: 20, perKm: 3.5 },
+};
 
 export const INITIAL_SETTINGS: PlatformSettings = {
   revenueModel: 'percentage',
@@ -27,6 +35,12 @@ export const INITIAL_SETTINGS: PlatformSettings = {
   complaintSuspendCountThreshold: 3,
   vodafoneCashNumber: '01022628521',
   instapayNumber: '01022628521',
+  vehiclePricing: {
+    toktok: { ...DEFAULT_VEHICLE_PRICING.toktok },
+    motorcycle: { ...DEFAULT_VEHICLE_PRICING.motorcycle },
+    car: { ...DEFAULT_VEHICLE_PRICING.car },
+    delivery: { ...DEFAULT_VEHICLE_PRICING.delivery },
+  },
 };
 
 export const INITIAL_DRIVERS: Driver[] = [];

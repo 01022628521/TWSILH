@@ -1,6 +1,6 @@
 import { getCenterById } from '../data/kfsLocations';
 import { resolveCenterIdFromName } from '../data/kfsVectorZones';
-import { INITIAL_SETTINGS } from '../data/seedData';
+import { DEFAULT_VEHICLE_PRICING, INITIAL_SETTINGS } from '../data/seedData';
 import {
   AccountStatus,
   CaptainPenaltyLog,
@@ -16,6 +16,7 @@ import {
   OrderPaymentMethod,
   PenaltyReasonType,
   PlatformSettings,
+  PricingVehicleKey,
   RegisteredAccount,
   RegistrationApprovalRequest,
   RevenueModel,
@@ -37,6 +38,8 @@ import {
   TripScope,
   TripStatus,
   UserAccountRole,
+  VehiclePricingConfig,
+  VehiclePricingRule,
   VehicleType,
   WalletTransaction,
 } from '../types';
@@ -1455,6 +1458,116 @@ export function mapRowToSettings(row: RowRecord): PlatformSettings {
       ['instapay_number', 'instapayNumber', 'collection_phone'],
       collectionPhone
     ),
+    vehiclePricing: normalizeVehiclePricing(),
+  };
+}
+
+export const VEHICLE_PRICING_ROW_IDS: Record<PricingVehicleKey, string> = {
+  toktok: 'pricing_toktok',
+  motorcycle: 'pricing_motorcycle',
+  car: 'pricing_car',
+  delivery: 'pricing_delivery',
+};
+
+const PRICING_ROW_ID_TO_KEY: Record<string, PricingVehicleKey> = {
+  pricing_toktok: 'toktok',
+  pricing_motorcycle: 'motorcycle',
+  pricing_car: 'car',
+  pricing_delivery: 'delivery',
+};
+
+export function normalizeVehiclePricing(
+  pricing?: Partial<VehiclePricingConfig> | null
+): VehiclePricingConfig {
+  const keys: PricingVehicleKey[] = ['toktok', 'motorcycle', 'car', 'delivery'];
+  const out = {} as VehiclePricingConfig;
+  for (const k of keys) {
+    const fallback = DEFAULT_VEHICLE_PRICING[k];
+    const incoming = pricing?.[k];
+    const rawBase = Number(incoming?.baseFare);
+    const rawPerKm = Number(incoming?.perKm);
+    out[k] = {
+      baseFare:
+        Number.isFinite(rawBase) && rawBase >= 0
+          ? Math.round(rawBase * 100) / 100
+          : fallback.baseFare,
+      perKm:
+        Number.isFinite(rawPerKm) && rawPerKm >= 0
+          ? Math.round(rawPerKm * 100) / 100
+          : fallback.perKm,
+    };
+  }
+  return out;
+}
+
+export function isVehiclePricingRowId(id: unknown): boolean {
+  return typeof id === 'string' && id in PRICING_ROW_ID_TO_KEY;
+}
+
+export function parseVehiclePricingRow(
+  row: RowRecord
+): { key: PricingVehicleKey; rule: VehiclePricingRule } | null {
+  const id = pickStr(row, ['id'], '');
+  const key = PRICING_ROW_ID_TO_KEY[id];
+  if (!key) return null;
+
+  const encoded = pickStr(row, ['collection_phone', 'collectionPhone'], '');
+  if (encoded.includes('|')) {
+    const [baseRaw, kmRaw] = encoded.split('|');
+    const baseFare = Number(baseRaw);
+    const perKm = Number(kmRaw);
+    if (
+      Number.isFinite(baseFare) &&
+      baseFare >= 0 &&
+      Number.isFinite(perKm) &&
+      perKm >= 0
+    ) {
+      return {
+        key,
+        rule: {
+          baseFare: Math.round(baseFare * 100) / 100,
+          perKm: Math.round(perKm * 100) / 100,
+        },
+      };
+    }
+  }
+
+  return { key, rule: { ...DEFAULT_VEHICLE_PRICING[key] } };
+}
+
+export function mergePlatformSettingsRows(rows: RowRecord[]): {
+  settings: PlatformSettings | null;
+  mainRow: RowRecord | null;
+} {
+  if (!rows || rows.length === 0) {
+    return { settings: null, mainRow: null };
+  }
+  const mainRow =
+    rows.find((r) => String(r.id || '') === 'default') ||
+    rows.find((r) => !isVehiclePricingRowId(r.id)) ||
+    null;
+
+  const baseSettings: PlatformSettings = mainRow
+    ? mapRowToSettings(mainRow)
+    : { ...INITIAL_SETTINGS, vehiclePricing: normalizeVehiclePricing() };
+
+  const pricingOverrides: Partial<VehiclePricingConfig> = {};
+  for (const row of rows) {
+    const parsed = parseVehiclePricingRow(row);
+    if (parsed) {
+      pricingOverrides[parsed.key] = parsed.rule;
+    }
+  }
+
+  return {
+    settings: {
+      ...baseSettings,
+      vehiclePricing: normalizeVehiclePricing({
+        ...baseSettings.vehiclePricing,
+        ...pricingOverrides,
+      }),
+    },
+    mainRow,
   };
 }
 
@@ -1464,7 +1577,10 @@ export function mapSettingsToRow(
   camelCase = false,
   _includeExtended = true
 ): RowRecord {
-  const resolvedId = !id || id === 'platform_config' ? 'default' : String(id);
+  const resolvedId =
+    !id || id === 'platform_config' || isVehiclePricingRowId(id)
+      ? 'default'
+      : String(id);
   const dbModel = settings.revenueModel === 'subscription' ? 'subscription' : 'commission';
   const collectionPhone = (
     settings.vodafoneCashNumber ||
@@ -2338,7 +2454,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       supabase.from('rides').select('*').order('created_at', { ascending: false }),
       supabase.from('ride_offers').select('*').order('created_at', { ascending: false }),
       supabase.from('wallet_transactions').select('*').order('created_at', { ascending: false }),
-      supabase.from('platform_settings').select('*').limit(1),
+      supabase.from('platform_settings').select('*'),
       supabase.from('accounts').select('*').order('created_at', { ascending: false }),
       supabase.from('riders').select('*').order('created_at', { ascending: false }),
       supabase.from('staff').select('*').order('created_at', { ascending: false }),
@@ -2462,13 +2578,13 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     const supportMessages = supportMessageRows.map(mapRowToSupportMessage);
 
     const settingsRows = (settingsRes.data || []) as RowRecord[];
-    if (settingsRows[0]) {
-      if ('commissionRate' in settingsRows[0]) hints.settingsCamel = true;
-      if (settingsRows[0].id !== undefined && settingsRows[0].id !== null) {
-        hints.settingsRowId = settingsRows[0].id as string | number;
+    const { settings, mainRow } = mergePlatformSettingsRows(settingsRows);
+    if (mainRow) {
+      if ('commissionRate' in mainRow) hints.settingsCamel = true;
+      if (mainRow.id !== undefined && mainRow.id !== null) {
+        hints.settingsRowId = mainRow.id as string | number;
       }
     }
-    const settings = settingsRows[0] ? mapRowToSettings(settingsRows[0]) : null;
 
     notifySupabaseSyncSuccess('قراءة البيانات');
 
@@ -2908,6 +3024,32 @@ export async function syncUpsertSettings(
       notifySupabaseSyncFailure('حفظ إعدادات المنصة', result.error);
       return { ok: false, error: formatSupabaseErrorReason(result.error) };
     }
+
+    if (settings.vehiclePricing) {
+      const normalizedPricing = normalizeVehiclePricing(settings.vehiclePricing);
+      const nowIso = new Date().toISOString();
+      const pricingKeys: PricingVehicleKey[] = ['toktok', 'motorcycle', 'car', 'delivery'];
+      const pricingRows = pricingKeys.map((key) => {
+        const rule = normalizedPricing[key];
+        return {
+          id: VEHICLE_PRICING_ROW_IDS[key],
+          revenue_model: 'commission',
+          commission_percent: 0,
+          welcome_bonus: 0,
+          min_wallet_limit: 0,
+          collection_phone: `${rule.baseFare}|${rule.perKm}`,
+          updated_at: nowIso,
+        };
+      });
+      const pricingRes = await supabase
+        .from('platform_settings')
+        .upsert(pricingRows, { onConflict: 'id' });
+      if (pricingRes.error) {
+        notifySupabaseSyncFailure('حفظ أسعار المركبات', pricingRes.error);
+        return { ok: false, error: formatSupabaseErrorReason(pricingRes.error) };
+      }
+    }
+
     notifySupabaseSyncSuccess('حفظ إعدادات المنصة');
     return { ok: true };
   } catch (err) {

@@ -56,6 +56,7 @@ import {
   isValidCoordinatePair,
   resolveGoogleMapsLocationInput,
 } from '../lib/locationUtils';
+import { RIDE_SEARCH_TIMEOUT_MS, getRideCreatedAtMs } from '../lib/supabaseSync';
 import { SupabaseRealtimeStatus } from '../lib/supabase';
 import {
   CashChangePreference,
@@ -88,6 +89,11 @@ import { VehicleIcon } from './VehicleIcon';
 
 interface PassengerModeProps {
   activeRequest: RideRequest | null;
+  expiredRequest?: RideRequest | null;
+  onReorderExpiredRequest?: (
+    req: RideRequest
+  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+  onDismissExpiredRequest?: () => void;
   offers: DriverOffer[];
   drivers: Driver[];
   completedTrips?: CompletedTrip[];
@@ -193,6 +199,9 @@ const DELIVERY_STEPS: { status: TripStatus; label: string; desc: string }[] = [
 
 export const PassengerMode: React.FC<PassengerModeProps> = ({
   activeRequest,
+  expiredRequest,
+  onReorderExpiredRequest,
+  onDismissExpiredRequest,
   offers,
   drivers,
   completedTrips = [],
@@ -233,6 +242,8 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const [mapPickBanner, setMapPickBanner] = useState<'pickup' | 'dropoff' | null>(null);
   const [showSupportChat, setShowSupportChat] = useState(false);
   const [isSubmittingRide, setIsSubmittingRide] = useState(false);
+  const [isReorderingExpired, setIsReorderingExpired] = useState(false);
+  const [nowTickMs, setNowTickMs] = useState<number>(() => Date.now());
 
   // Booking & Vehicle State
   const [serviceType, setServiceType] = useState<ServiceType>('ride');
@@ -506,22 +517,42 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
 
   const recommendedFare = useMemo(() => {
     if (!routeEstimate) return null;
-    return calculateTieredInDriveFare(routeEstimate.distanceKm, vehicleType);
-  }, [routeEstimate, vehicleType]);
+    return calculateTieredInDriveFare(routeEstimate.distanceKm, vehicleType, {
+      serviceType,
+      vehiclePricing: settings.vehiclePricing,
+    });
+  }, [routeEstimate, vehicleType, serviceType, settings.vehiclePricing]);
 
   const vehiclePricesPreview = useMemo(() => {
     if (!routeEstimate) return null;
     return {
-      motorcycle: calculateTieredInDriveFare(routeEstimate.distanceKm, 'motorcycle'),
-      toktok: calculateTieredInDriveFare(routeEstimate.distanceKm, 'toktok'),
-      car: calculateTieredInDriveFare(routeEstimate.distanceKm, 'car'),
+      motorcycle: calculateTieredInDriveFare(routeEstimate.distanceKm, 'motorcycle', {
+        serviceType: 'ride',
+        vehiclePricing: settings.vehiclePricing,
+      }),
+      toktok: calculateTieredInDriveFare(routeEstimate.distanceKm, 'toktok', {
+        serviceType: 'ride',
+        vehiclePricing: settings.vehiclePricing,
+      }),
+      car: calculateTieredInDriveFare(routeEstimate.distanceKm, 'car', {
+        serviceType: 'ride',
+        vehiclePricing: settings.vehiclePricing,
+      }),
+      delivery: calculateTieredInDriveFare(routeEstimate.distanceKm, vehicleType, {
+        serviceType: 'delivery',
+        vehiclePricing: settings.vehiclePricing,
+      }),
     };
-  }, [routeEstimate]);
+  }, [routeEstimate, vehicleType, settings.vehiclePricing]);
+
+  const fallbackVehicleBase =
+    settings.vehiclePricing?.[serviceType === 'delivery' ? 'delivery' : vehicleType]?.baseFare ??
+    (vehicleType === 'motorcycle' ? 15 : vehicleType === 'toktok' ? 20 : 30);
 
   const effectiveFare =
     customFare !== null
       ? customFare
-      : recommendedFare ?? (vehicleType === 'motorcycle' ? 15 : vehicleType === 'toktok' ? 20 : 30);
+      : recommendedFare ?? fallbackVehicleBase;
 
   const bothLocationsSelected = Boolean(
     effectivePickupPlace && effectiveDropoffPlace && routeEstimate
@@ -960,6 +991,27 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   };
 
   const isBidding = Boolean(activeRequest && activeRequest.status === 'bidding');
+
+  useEffect(() => {
+    if (!isBidding || !activeRequest) return;
+    setNowTickMs(Date.now());
+    const timer = setInterval(() => {
+      setNowTickMs(Date.now());
+    }, 1000);
+    return () => clearInterval(timer);
+  }, [isBidding, activeRequest?.id]);
+
+  const remainingSearchText = useMemo(() => {
+    if (!isBidding || !activeRequest) return null;
+    const createdMs = getRideCreatedAtMs(activeRequest);
+    if (createdMs === null || !Number.isFinite(createdMs)) return null;
+    const remMs = Math.max(0, createdMs + RIDE_SEARCH_TIMEOUT_MS - nowTickMs);
+    const totalSec = Math.ceil(remMs / 1000);
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }, [isBidding, activeRequest, nowTickMs]);
+
   const isDeliveryActive = activeRequest?.serviceType === 'delivery';
   const activeTimelineSteps = isDeliveryActive ? DELIVERY_STEPS : TRIP_STEPS;
   const isCompletedOrDelivered =
@@ -1078,9 +1130,78 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     osrmRoute && mapRouteKey && osrmRoute.key === mapRouteKey ? osrmRoute.source : 'haversine';
 
   const onlineDrivers = useMemo(
-    () => drivers.filter((d) => d.status === 'active' && d.isOnline),
+    () =>
+      drivers.filter(
+        (d) =>
+          d.status === 'active' &&
+          d.isOnline &&
+          (d.isVerified ?? d.docStatus === 'verified') &&
+          d.docStatus !== 'pending_review' &&
+          d.docStatus !== 'rejected'
+      ),
     [drivers]
   );
+
+  const renderExpiredRequestBanner = () => {
+    if (!expiredRequest || activeRequest) return null;
+    return (
+      <div className="rounded-2xl bg-amber-50 border-2 border-amber-300 p-3.5 space-y-2.5 shadow-xs">
+        <div className="flex items-start justify-between gap-2">
+          <div className="flex items-start gap-2 min-w-0">
+            <Clock className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+            <div className="min-w-0">
+              <div className="text-xs font-black text-amber-950">
+                انتهى وقت البحث (10 دقائق) — تم إلغاء الطلب تلقائياً
+              </div>
+              <p className="text-[11px] font-bold text-amber-900 mt-0.5 leading-relaxed">
+                لم يقبل أي كابتن طلبك ({expiredRequest.pickupDistrict} ←{' '}
+                {expiredRequest.dropoffDistrict}) خلال 10 دقائق. يمكنك إعادة الطلب الآن بضغطة واحدة.
+              </p>
+            </div>
+          </div>
+          {onDismissExpiredRequest && (
+            <button
+              type="button"
+              onClick={onDismissExpiredRequest}
+              aria-label="إغلاق التنبيه"
+              className="w-7 h-7 rounded-lg bg-amber-200/70 hover:bg-amber-300/80 text-amber-950 flex items-center justify-center shrink-0 cursor-pointer"
+            >
+              <X className="w-3.5 h-3.5" />
+            </button>
+          )}
+        </div>
+        {onReorderExpiredRequest && (
+          <button
+            type="button"
+            disabled={isReorderingExpired}
+            onClick={async () => {
+              setIsReorderingExpired(true);
+              try {
+                const res = await onReorderExpiredRequest(expiredRequest);
+                if (!res || res.ok !== false) {
+                  setRiderTab('orders');
+                }
+              } finally {
+                setIsReorderingExpired(false);
+              }
+            }}
+            className="w-full h-10 rounded-xl bg-[#0F172A] hover:bg-slate-800 text-[#B5F329] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-60"
+          >
+            {isReorderingExpired ? (
+              <Loader2 className="w-3.5 h-3.5 animate-spin" />
+            ) : (
+              <Repeat className="w-3.5 h-3.5" />
+            )}
+            <span>
+              {isReorderingExpired
+                ? 'جاري إعادة إرسال الطلب...'
+                : `إعادة الطلب الآن (${expiredRequest.offeredFare} ج.م)`}
+            </span>
+          </button>
+        )}
+      </div>
+    );
+  };
 
   const connectionBadge =
     realtimeStatus === 'connected'
@@ -1337,6 +1458,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                 ) : (
                   /* Rider Home Screen Card (inDrive Style): 1 Big Search Button + 3 Quick Service Cards */
                   <>
+                    {renderExpiredRequestBanner()}
                     {/* أ) Primary Search Button: "ما وجهتك وكم التكلفة؟" */}
                     <button
                       type="button"
@@ -1522,6 +1644,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
           </header>
 
           <div className="max-w-2xl mx-auto p-4 space-y-4">
+            {renderExpiredRequestBanner()}
             {/* LIVE BIDDING VIEW */}
             {isBidding && activeRequest && (
               <div className="space-y-4">
@@ -1551,8 +1674,13 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       <span className="relative w-4 h-4 rounded-md bg-[#B5F329]" />
                     </div>
                     <div className="min-w-0">
-                      <div className="text-xs font-black text-[#B5F329] truncate">
-                        جاري مسح الكباتن القريبين في كفر الشيخ...
+                      <div className="text-xs font-black text-[#B5F329] truncate flex items-center gap-2 flex-wrap">
+                        <span>جاري مسح الكباتن القريبين في كفر الشيخ...</span>
+                        {remainingSearchText && (
+                          <span className="px-2 py-0.5 rounded-lg bg-white/10 text-white font-mono-num text-[10px]">
+                            متبقي {remainingSearchText}
+                          </span>
+                        )}
                       </div>
                       <div className="text-[11px] text-slate-300 truncate mt-0.5">
                         {activeRequest.hidePhoneNumber ?? true
@@ -2350,7 +2478,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                   <span className="text-[11px] font-black leading-tight">توصيل طرد</span>
                   {vehiclePricesPreview && (
                     <span className="text-[10px] font-black font-mono-num">
-                      {vehiclePricesPreview[vehicleType]} ج.م
+                      {vehiclePricesPreview.delivery} ج.م
                     </span>
                   )}
                 </button>

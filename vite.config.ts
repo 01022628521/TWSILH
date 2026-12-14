@@ -6,8 +6,7 @@ import {defineConfig} from 'vite';
 import {VitePWA} from 'vite-plugin-pwa';
 
 export default defineConfig(({command}) => {
-  const rawBase =
-    process.env.VITE_BASE_PATH || (command === 'build' ? '/TWSILH/' : '/');
+  const rawBase = process.env.VITE_BASE_PATH || '/';
   const base = rawBase.endsWith('/') ? rawBase : `${rawBase}/`;
 
   return {

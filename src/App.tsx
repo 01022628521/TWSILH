@@ -66,6 +66,9 @@ import {
   fetchDriverRidesAndOffersFromSupabase,
   fetchRiderByPhoneFromSupabase,
   fetchUserAccountByPhoneFromSupabase,
+  getRideCreatedAtMs,
+  isRideSearchExpired,
+  isVehiclePricingRowId,
   mapRowToDriver,
   mapRowToComplaint,
   mapRowToOffer,
@@ -79,8 +82,12 @@ import {
   mapRowToSupportThread,
   mapRowToTx,
   mapRowToUserAccount,
+  mergePlatformSettingsRows,
+  normalizeVehiclePricing,
+  parseVehiclePricingRow,
   seedEmptySupabaseTables,
   subscribeSupabaseSyncEvents,
+  syncCancelExpiredPendingRideInSupabase,
   syncDeleteStaff,
   syncDeleteUserAccount,
   syncInsertOrderMessage,
@@ -181,6 +188,114 @@ const STORAGE_KEY = 'twsilh_kfs_state_v3';
 const LEGACY_STORAGE_KEY = 'tawseela_kfs_state_v2';
 const SUPPORT_THREADS_KEY = 'twsilh_support_threads_v1';
 const SUPPORT_MESSAGES_KEY = 'twsilh_support_messages_v1';
+const EXPIRED_RIDE_STORAGE_KEY = 'twsilh_expired_ride_v1';
+const LAST_RIDER_ORDER_ID_KEY = 'twsilh_last_rider_order_v1';
+
+function isCaptainApproved(driver: Driver, accounts: RegisteredAccount[]): boolean {
+  if (driver.status !== 'active') return false;
+  if (driver.accountStatus === 'suspended_review') return false;
+  if (driver.docStatus === 'pending_review' || driver.docStatus === 'rejected') return false;
+  if (driver.isVerified === false) return false;
+  const normPhone = normalizePhoneInput(driver.phone);
+  const matchedAcc = accounts.find(
+    (a) =>
+      a.driverId === driver.id ||
+      (normPhone && normalizePhoneInput(a.phone) === normPhone)
+  );
+  if (matchedAcc && matchedAcc.role === 'captain' && matchedAcc.status !== 'approved') {
+    return false;
+  }
+  return true;
+}
+
+function applyAccountStatusToDriver(
+  driver: Driver,
+  matchedAcc?: RegisteredAccount,
+  localMatch?: Driver
+): Driver {
+  let base: Driver = localMatch
+    ? {
+        ...driver,
+        centerName: localMatch.centerName || driver.centerName,
+        currentCenterId: localMatch.currentCenterId || driver.currentCenterId,
+        current_zone_id: localMatch.current_zone_id || driver.current_zone_id,
+        currentZoneName: localMatch.currentZoneName || driver.currentZoneName,
+        currentLat: localMatch.currentLat ?? driver.currentLat,
+        currentLng: localMatch.currentLng ?? driver.currentLng,
+        searchRadiusKm: localMatch.searchRadiusKm ?? driver.searchRadiusKm,
+        avatarUrl: localMatch.avatarUrl || driver.avatarUrl,
+        licenseDocUrl: localMatch.licenseDocUrl || driver.licenseDocUrl,
+        licenseImageDataUrl: localMatch.licenseImageDataUrl || driver.licenseImageDataUrl,
+        licenseFileName: localMatch.licenseFileName || driver.licenseFileName,
+        codCashHeld: localMatch.codCashHeld ?? driver.codCashHeld,
+        codCashLimit: localMatch.codCashLimit ?? driver.codCashLimit,
+        penaltyPoints: localMatch.penaltyPoints ?? driver.penaltyPoints,
+        reliabilityScore: localMatch.reliabilityScore ?? driver.reliabilityScore,
+        complaintsCount: localMatch.complaintsCount ?? driver.complaintsCount,
+        needsAdminReview: localMatch.needsAdminReview ?? driver.needsAdminReview,
+        passwordSalt: driver.passwordSalt || localMatch.passwordSalt,
+        passwordHash: driver.passwordHash || localMatch.passwordHash,
+        password: driver.password || localMatch.password,
+        createdAt: driver.createdAt || localMatch.createdAt,
+      }
+    : { ...driver };
+
+  if (matchedAcc?.role === 'captain') {
+    if (matchedAcc.status === 'pending_approval') {
+      base = {
+        ...base,
+        status: 'active',
+        docStatus: 'pending_review',
+        isVerified: false,
+        isOnline: false,
+        needsAdminReview: true,
+        accountStatus: 'active',
+        createdAt: base.createdAt || matchedAcc.createdAt,
+      };
+    } else if (matchedAcc.status === 'rejected') {
+      base = {
+        ...base,
+        status: 'suspended',
+        docStatus: 'rejected',
+        isVerified: false,
+        isOnline: false,
+        accountStatus: 'suspended_review',
+        createdAt: base.createdAt || matchedAcc.createdAt,
+      };
+    } else if (matchedAcc.status === 'suspended') {
+      base = {
+        ...base,
+        status: 'suspended',
+        isOnline: false,
+        accountStatus: 'suspended_review',
+        createdAt: base.createdAt || matchedAcc.createdAt,
+      };
+    } else if (matchedAcc.status === 'approved') {
+      base = {
+        ...base,
+        docStatus: 'verified',
+        isVerified: true,
+        needsAdminReview: false,
+        accountStatus: 'active',
+        createdAt: base.createdAt || matchedAcc.createdAt,
+      };
+    }
+  } else if (
+    localMatch &&
+    driver.status === 'active' &&
+    (localMatch.docStatus === 'pending_review' || localMatch.isVerified === false)
+  ) {
+    base = {
+      ...base,
+      docStatus: 'pending_review',
+      isVerified: false,
+      isOnline: false,
+    };
+  }
+
+  return base;
+}
+
 const LEGACY_DEMO_DRIVER_IDS = new Set(['drv-1', 'drv-2', 'drv-3', 'drv-4', 'drv-5']);
 const LEGACY_DEMO_TRIP_IDS = new Set([
   'TR-2041',
@@ -359,6 +474,29 @@ export default function App() {
   );
   const [blockedAccount, setBlockedAccount] = useState<RegisteredAccount | null>(null);
   const [pendingCaptainId, setPendingCaptainId] = useState<string | null>(null);
+  const [expiredPassengerRequest, setExpiredPassengerRequest] = useState<RideRequest | null>(
+    () => {
+      try {
+        const raw = localStorage.getItem(EXPIRED_RIDE_STORAGE_KEY);
+        if (raw) return JSON.parse(raw) as RideRequest;
+      } catch {
+        // ignore storage errors
+      }
+      return null;
+    }
+  );
+  const persistExpiredPassengerRequest = useCallback((req: RideRequest | null) => {
+    setExpiredPassengerRequest(req);
+    try {
+      if (req) {
+        localStorage.setItem(EXPIRED_RIDE_STORAGE_KEY, JSON.stringify(req));
+      } else {
+        localStorage.removeItem(EXPIRED_RIDE_STORAGE_KEY);
+      }
+    } catch {
+      // ignore storage errors
+    }
+  }, []);
   const [blockedSupportUser, setBlockedSupportUser] = useState<{
     userId: string;
     userRole: 'rider' | 'captain';
@@ -451,13 +589,17 @@ export default function App() {
     radiusKm: number;
     minWalletLimit: number;
     activeRole: AppRole;
+    accounts: RegisteredAccount[];
   }>({
     selectedDriver: null,
     radiusKm: 10,
     minWalletLimit: 0,
     activeRole: 'passenger',
+    accounts: [],
   });
   const alertedRealtimeRideIdsRef = useRef<Set<string>>(new Set());
+  const cancellingExpiredRideIdsRef = useRef<Set<string>>(new Set());
+  const manualCancelledRideIdsRef = useRef<Set<string>>(new Set());
   const consecutiveSyncFailuresRef = useRef<number>(0);
 
   useEffect(() => {
@@ -598,27 +740,52 @@ export default function App() {
       if (state.authSession.role === 'driver') {
         const drvId = state.authSession.driverId || state.selectedDriverId;
         const drv = state.drivers.find((d) => d.id === drvId);
-        if (drv && (drv.status === 'suspended' || drv.accountStatus === 'suspended_review')) {
-          const snapshot: RegisteredAccount = matchedAccount
-            ? { ...matchedAccount, status: 'suspended', updatedAt: getFormattedNow() }
-            : {
-                id: `ACC-${drv.id}`,
-                fullName: drv.name,
-                phone: drv.phone,
-                role: 'captain',
-                status: 'suspended',
-                passwordSalt: '',
-                passwordHash: '',
-                driverId: drv.id,
-                createdAt: getFormattedNow(),
-                updatedAt: getFormattedNow(),
-              };
-          setBlockedAccount(snapshot);
-          setState((prev) => ({
-            ...prev,
-            authSession: DEFAULT_AUTH_SESSION,
-          }));
-          showToast('تم إيقاف حساب الكابتن للمراجعة من الإدارة');
+        if (drv && !isCaptainApproved(drv, state.accounts)) {
+          if (
+            drv.status === 'suspended' ||
+            drv.accountStatus === 'suspended_review' ||
+            drv.docStatus === 'rejected'
+          ) {
+            const rejectedOrSuspendedStatus =
+              drv.docStatus === 'rejected' ? 'rejected' : 'suspended';
+            const snapshot: RegisteredAccount = matchedAccount
+              ? {
+                  ...matchedAccount,
+                  status: rejectedOrSuspendedStatus,
+                  updatedAt: getFormattedNow(),
+                }
+              : {
+                  id: `ACC-${drv.id}`,
+                  fullName: drv.name,
+                  phone: drv.phone,
+                  role: 'captain',
+                  status: rejectedOrSuspendedStatus,
+                  passwordSalt: '',
+                  passwordHash: '',
+                  driverId: drv.id,
+                  createdAt: getFormattedNow(),
+                  updatedAt: getFormattedNow(),
+                };
+            setPendingCaptainId(null);
+            setBlockedAccount(snapshot);
+            setState((prev) => ({
+              ...prev,
+              authSession: DEFAULT_AUTH_SESSION,
+            }));
+            showToast(
+              rejectedOrSuspendedStatus === 'rejected'
+                ? 'تم رفض طلب تفعيل الكابتن من الإدارة'
+                : 'تم إيقاف حساب الكابتن للمراجعة من الإدارة'
+            );
+          } else {
+            setBlockedAccount(null);
+            setPendingCaptainId(drv.id);
+            setState((prev) => ({
+              ...prev,
+              authSession: DEFAULT_AUTH_SESSION,
+            }));
+            showToast('حسابك قيد المراجعة لدى الإدارة — سيتم تفعيله فور الموافقة');
+          }
         }
       }
     }
@@ -1009,15 +1176,35 @@ export default function App() {
       ]);
     }
 
+    const nowMs = Date.now();
     const remoteDrivers = res.drivers.filter((d) => !LEGACY_DEMO_DRIVER_IDS.has(d.id));
-    const remoteOpenRequests = res.openRequests.filter(
+    const rawOpenRequests = res.openRequests.filter(
       (r) => !LEGACY_DEMO_REQUEST_IDS.has(r.id)
     );
-    const remotePassengerActiveRequest =
+    const expiredOpenRequests = rawOpenRequests.filter((r) => isRideSearchExpired(r, nowMs));
+    const remoteOpenRequests = rawOpenRequests.filter((r) => !isRideSearchExpired(r, nowMs));
+
+    const rawRemoteActive =
       res.passengerActiveRequest &&
       !LEGACY_DEMO_REQUEST_IDS.has(res.passengerActiveRequest.id)
         ? res.passengerActiveRequest
         : null;
+    const isRemoteActiveExpired = Boolean(
+      rawRemoteActive && isRideSearchExpired(rawRemoteActive, nowMs)
+    );
+    const remotePassengerActiveRequest = isRemoteActiveExpired ? null : rawRemoteActive;
+
+    const expiredIdsToCancel = Array.from(
+      new Set([
+        ...expiredOpenRequests.map((r) => r.id),
+        ...(isRemoteActiveExpired && rawRemoteActive ? [rawRemoteActive.id] : []),
+      ])
+    ).filter((id) => !cancellingExpiredRideIdsRef.current.has(id));
+    expiredIdsToCancel.forEach((id) => {
+      cancellingExpiredRideIdsRef.current.add(id);
+      void syncCancelExpiredPendingRideInSupabase(id);
+    });
+
     const remoteCompletedTrips = res.completedTrips.filter(
       (t) => !LEGACY_DEMO_TRIP_IDS.has(t.id)
     );
@@ -1028,6 +1215,15 @@ export default function App() {
       (tx) => !LEGACY_DEMO_TX_IDS.has(tx.id)
     );
 
+    const remoteAccByPhone = new Map<string, RegisteredAccount>();
+    for (const remoteAcc of res.userAccounts) {
+      const key = normalizePhoneInput(remoteAcc.phone) || remoteAcc.id;
+      remoteAccByPhone.set(key, remoteAcc);
+    }
+
+    let expiredRideForCurrentRider: RideRequest | null = null;
+    let shouldClearExpiredRideNotice = false;
+
     setState((prev) => {
       const prevDriverById = new Map<string, Driver>();
       for (const pd of prev.drivers) {
@@ -1036,35 +1232,9 @@ export default function App() {
 
       const nextDrivers: Driver[] = remoteDrivers.map((rd) => {
         const localMatch = prevDriverById.get(rd.id);
-        if (!localMatch) return rd;
-        const keepPendingReview =
-          rd.status === 'active' &&
-          (localMatch.docStatus === 'pending_review' || localMatch.isVerified === false);
-        return {
-          ...rd,
-          centerName: localMatch.centerName || rd.centerName,
-          currentCenterId: localMatch.currentCenterId || rd.currentCenterId,
-          current_zone_id: localMatch.current_zone_id || rd.current_zone_id,
-          currentZoneName: localMatch.currentZoneName || rd.currentZoneName,
-          currentLat: localMatch.currentLat ?? rd.currentLat,
-          currentLng: localMatch.currentLng ?? rd.currentLng,
-          searchRadiusKm: localMatch.searchRadiusKm ?? rd.searchRadiusKm,
-          avatarUrl: localMatch.avatarUrl || rd.avatarUrl,
-          licenseDocUrl: localMatch.licenseDocUrl || rd.licenseDocUrl,
-          licenseImageDataUrl: localMatch.licenseImageDataUrl || rd.licenseImageDataUrl,
-          licenseFileName: localMatch.licenseFileName || rd.licenseFileName,
-          codCashHeld: localMatch.codCashHeld ?? rd.codCashHeld,
-          codCashLimit: localMatch.codCashLimit ?? rd.codCashLimit,
-          penaltyPoints: localMatch.penaltyPoints ?? rd.penaltyPoints,
-          reliabilityScore: localMatch.reliabilityScore ?? rd.reliabilityScore,
-          complaintsCount: localMatch.complaintsCount ?? rd.complaintsCount,
-          needsAdminReview: localMatch.needsAdminReview ?? rd.needsAdminReview,
-          docStatus: keepPendingReview ? 'pending_review' : rd.docStatus,
-          isVerified: keepPendingReview ? false : rd.isVerified,
-          passwordSalt: rd.passwordSalt || localMatch.passwordSalt,
-          passwordHash: rd.passwordHash || localMatch.passwordHash,
-          password: rd.password || localMatch.password,
-        };
+        const key = normalizePhoneInput(rd.phone) || rd.id;
+        const matchedAcc = remoteAccByPhone.get(key);
+        return applyAccountStatusToDriver(rd, matchedAcc, localMatch);
       });
 
       const preferredDriverId =
@@ -1105,7 +1275,9 @@ export default function App() {
         const existing = mergedAccountsMap.get(key);
         const derivedStatus: RegisteredAccount['status'] =
           d.status === 'suspended'
-            ? 'suspended'
+            ? d.docStatus === 'rejected'
+              ? 'rejected'
+              : 'suspended'
             : d.docStatus === 'rejected'
             ? 'rejected'
             : d.isVerified === false || d.docStatus === 'pending_review'
@@ -1122,15 +1294,22 @@ export default function App() {
             passwordSalt: d.passwordSalt || '',
             passwordHash: d.passwordHash || '',
             driverId: d.id,
-            createdAt: getFormattedNow(),
+            createdAt: d.createdAt || getFormattedNow(),
             updatedAt: getFormattedNow(),
           });
         } else {
+          // NEVER overwrite a persisted pending_approval/rejected/suspended status from `accounts`
+          const preservedStatus =
+            existing.status === 'pending_approval' ||
+            existing.status === 'rejected' ||
+            existing.status === 'suspended'
+              ? existing.status
+              : derivedStatus;
           mergedAccountsMap.set(key, {
             ...existing,
-            role: 'captain',
+            role: existing.role === 'owner' || existing.role === 'admin' ? existing.role : 'captain',
             driverId: d.id,
-            status: derivedStatus,
+            status: preservedStatus,
             centerName: existing.centerName || d.centerName,
           });
         }
@@ -1158,6 +1337,12 @@ export default function App() {
 
       const currentRiderPhone = normalizePhoneInput(prev.authSession.passenger?.phone || '');
       const prevActiveId = prev.passengerActiveRequest?.id;
+      let storedLastOrderId = '';
+      try {
+        storedLastOrderId = localStorage.getItem(LAST_RIDER_ORDER_ID_KEY) || '';
+      } catch {
+        // ignore storage errors
+      }
       const activePool = [
         ...(remotePassengerActiveRequest ? [remotePassengerActiveRequest] : []),
         ...remoteOpenRequests,
@@ -1189,6 +1374,39 @@ export default function App() {
         }
       }
 
+      if (resolvedPassengerActive) {
+        shouldClearExpiredRideNotice = true;
+      } else {
+        const expiredPool = [
+          ...(isRemoteActiveExpired && rawRemoteActive ? [rawRemoteActive] : []),
+          ...expiredOpenRequests,
+        ];
+        const matchedExpiredOpen = expiredPool.find(
+          (r) =>
+            (prevActiveId && r.id === prevActiveId) ||
+            (storedLastOrderId && r.id === storedLastOrderId) ||
+            (Boolean(currentRiderPhone) &&
+              normalizePhoneInput(r.passengerPhone || '') === currentRiderPhone)
+        );
+        if (matchedExpiredOpen) {
+          expiredRideForCurrentRider = { ...matchedExpiredOpen, status: 'cancelled' };
+        } else {
+          const targetId = prevActiveId || storedLastOrderId;
+          if (targetId && !manualCancelledRideIdsRef.current.has(targetId)) {
+            const remoteCancelled = res.allRides.find(
+              (r) => r.id === targetId && r.status === 'cancelled'
+            );
+            if (
+              remoteCancelled &&
+              !remoteCancelled.assignedDriverId &&
+              isRideSearchExpired({ ...remoteCancelled, status: 'bidding' }, nowMs)
+            ) {
+              expiredRideForCurrentRider = remoteCancelled;
+            }
+          }
+        }
+      }
+
       const nextOpenRequests = resolvedPassengerActive
         ? remoteOpenRequests.filter((r) => r.id !== resolvedPassengerActive!.id)
         : remoteOpenRequests;
@@ -1211,7 +1429,18 @@ export default function App() {
         selectedDriverId: validDriverId,
       };
     });
-  }, []);
+
+    if (shouldClearExpiredRideNotice) {
+      persistExpiredPassengerRequest(null);
+    } else if (expiredRideForCurrentRider) {
+      persistExpiredPassengerRequest(expiredRideForCurrentRider);
+      try {
+        localStorage.removeItem(LAST_RIDER_ORDER_ID_KEY);
+      } catch {
+        // ignore storage errors
+      }
+    }
+  }, [persistExpiredPassengerRequest]);
 
   const refreshDriverRides = useCallback(
     async (isManual = false) => {
@@ -1236,9 +1465,19 @@ export default function App() {
       setRealtimeStatus('connected');
       setSupabaseFallbackReason(null);
 
-      const cleanOpen = res.openRequests.filter(
+      const nowMs = Date.now();
+      const nonDemoOpen = res.openRequests.filter(
         (r) => !LEGACY_DEMO_REQUEST_IDS.has(r.id)
       );
+      nonDemoOpen
+        .filter((r) => isRideSearchExpired(r, nowMs))
+        .forEach((r) => {
+          if (!cancellingExpiredRideIdsRef.current.has(r.id)) {
+            cancellingExpiredRideIdsRef.current.add(r.id);
+            void syncCancelExpiredPendingRideInSupabase(r.id);
+          }
+        });
+      const cleanOpen = nonDemoOpen.filter((r) => !isRideSearchExpired(r, nowMs));
       const cleanTrips = res.completedTrips.filter(
         (t) => !LEGACY_DEMO_TRIP_IDS.has(t.id)
       );
@@ -1315,10 +1554,20 @@ export default function App() {
             return;
           }
           const incoming = mapRowToDriver(payload.new as RowRecord);
-          setState((prev) => ({
-            ...prev,
-            drivers: upsertById(prev.drivers, incoming, true),
-          }));
+          setState((prev) => {
+            const normPhone = normalizePhoneInput(incoming.phone);
+            const matchedAcc = prev.accounts.find(
+              (a) =>
+                a.driverId === incoming.id ||
+                (normPhone && normalizePhoneInput(a.phone) === normPhone)
+            );
+            const localMatch = prev.drivers.find((d) => d.id === incoming.id);
+            const merged = applyAccountStatusToDriver(incoming, matchedAcc, localMatch);
+            return {
+              ...prev,
+              drivers: upsertById(prev.drivers, merged, true),
+            };
+          });
         }
       )
       .on(
@@ -1339,7 +1588,14 @@ export default function App() {
             return;
           }
           const { ride, completedTrip } = mapRowToRide(payload.new as RowRecord);
+          const isExpiredNow = isRideSearchExpired(ride, Date.now());
+          if (isExpiredNow && !cancellingExpiredRideIdsRef.current.has(ride.id)) {
+            cancellingExpiredRideIdsRef.current.add(ride.id);
+            void syncCancelExpiredPendingRideInSupabase(ride.id);
+          }
+
           if (
+            !isExpiredNow &&
             ride.status === 'bidding' &&
             (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') &&
             !alertedRealtimeRideIdsRef.current.has(ride.id)
@@ -1348,7 +1604,7 @@ export default function App() {
             const drv = ctx.selectedDriver;
             if (
               drv &&
-              drv.status === 'active' &&
+              isCaptainApproved(drv, ctx.accounts) &&
               drv.isOnline &&
               !isDriverWalletBlocked(drv.walletBalance, ctx.minWalletLimit) &&
               drv.vehicleType === ride.vehicleType
@@ -1394,6 +1650,8 @@ export default function App() {
               }
             }
           }
+
+          let expiredRiderMatch: RideRequest | null = null;
           setState((prev) => {
             const currentRiderPhone = normalizePhoneInput(
               prev.authSession.passenger?.phone || ''
@@ -1420,7 +1678,16 @@ export default function App() {
                   : prev.completedTrips,
               };
             }
-            if (ride.status === 'cancelled') {
+            if (ride.status === 'cancelled' || isExpiredNow) {
+              if (
+                matchesCurrentRider &&
+                !manualCancelledRideIdsRef.current.has(ride.id) &&
+                !ride.assignedDriverId &&
+                (isExpiredNow ||
+                  isRideSearchExpired({ ...ride, status: 'bidding' }, Date.now()))
+              ) {
+                expiredRiderMatch = { ...ride, status: 'cancelled' };
+              }
               return {
                 ...prev,
                 openRequests: prev.openRequests.filter((r) => r.id !== ride.id),
@@ -1442,6 +1709,14 @@ export default function App() {
               openRequests: upsertById(prev.openRequests, ride, true),
             };
           });
+          if (expiredRiderMatch) {
+            persistExpiredPassengerRequest(expiredRiderMatch);
+            try {
+              localStorage.removeItem(LAST_RIDER_ORDER_ID_KEY);
+            } catch {
+              // ignore storage errors
+            }
+          }
         }
       )
       .on(
@@ -1489,10 +1764,30 @@ export default function App() {
         { event: '*', schema: 'public', table: 'platform_settings' },
         (payload) => {
           if (payload.eventType === 'DELETE') return;
-          const incoming = mapRowToSettings(payload.new as RowRecord);
+          const row = payload.new as RowRecord;
+          if (isVehiclePricingRowId(row.id)) {
+            const parsedPricing = parseVehiclePricingRow(row);
+            if (parsedPricing) {
+              setState((prev) => ({
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  vehiclePricing: normalizeVehiclePricing({
+                    ...prev.settings.vehiclePricing,
+                    [parsedPricing.key]: parsedPricing.rule,
+                  }),
+                },
+              }));
+            }
+            return;
+          }
+          const incoming = mapRowToSettings(row);
           setState((prev) => ({
             ...prev,
-            settings: incoming,
+            settings: {
+              ...incoming,
+              vehiclePricing: normalizeVehiclePricing(prev.settings.vehiclePricing),
+            },
           }));
         }
       )
@@ -1663,10 +1958,27 @@ export default function App() {
             return;
           }
           const incoming = mapRowToUserAccount(payload.new as RowRecord);
+          const normIncomingPhone = normalizePhoneInput(incoming.phone);
           setState((prev) => ({
             ...prev,
             accounts: ensureOwnerAccountPresent(upsertById(prev.accounts, incoming, true)),
+            drivers:
+              incoming.role === 'captain'
+                ? prev.drivers.map((d) =>
+                    d.id === incoming.driverId ||
+                    (normIncomingPhone && normalizePhoneInput(d.phone) === normIncomingPhone)
+                      ? applyAccountStatusToDriver(d, incoming)
+                      : d
+                  )
+                : prev.drivers,
           }));
+          if (
+            incoming.role === 'captain' &&
+            incoming.status === 'rejected' &&
+            blockedAccount?.id === incoming.id
+          ) {
+            setBlockedAccount(incoming);
+          }
         }
       )
       .on(
@@ -1746,7 +2058,7 @@ export default function App() {
       }
       void client.removeChannel(channel);
     };
-  }, [hydrateFromSupabase, emitNotification, showToast]);
+  }, [hydrateFromSupabase, emitNotification, showToast, persistExpiredPassengerRequest]);
 
   const isDriverScreenActive =
     state.authSession.isAuthenticated &&
@@ -2753,31 +3065,108 @@ export default function App() {
     }));
   };
 
-  // Auto-unlock waiting captain live via Supabase Realtime once is_verified flips true
+  // Auto-unlock (or reflect rejection) for waiting captain live via Supabase Realtime / refresh
   useEffect(() => {
-    if (state.authSession.isAuthenticated || !pendingCaptainId) return;
-    const drv = state.drivers.find((d) => d.id === pendingCaptainId);
-    if (!drv) return;
-    const isVerified = drv.isVerified ?? drv.docStatus === 'verified';
-    if (isVerified && drv.status !== 'suspended') {
-      setPendingCaptainId(null);
-      setBlockedAccount(null);
-      setState((prev) => ({
-        ...prev,
-        selectedDriverId: drv.id,
-        authSession: {
-          isAuthenticated: true,
-          role: 'driver',
-          accountId: drv.id,
-          accountStatus: 'approved',
-          driverId: drv.id,
-          pendingApprovalRequestId: undefined,
-        },
-      }));
-      setActiveRole('driver');
-      showToast(`تم توثيق حسابك يا كابتن ${drv.name}! تم فتح لوحة الكابتن تلقائياً`);
+    if (state.authSession.isAuthenticated) return;
+
+    if (pendingCaptainId) {
+      const drv = state.drivers.find((d) => d.id === pendingCaptainId);
+      if (!drv) return;
+      const normPhone = normalizePhoneInput(drv.phone);
+      const matchedAcc = state.accounts.find(
+        (a) =>
+          a.driverId === drv.id ||
+          (normPhone && normalizePhoneInput(a.phone) === normPhone)
+      );
+
+      if (matchedAcc?.status === 'rejected' || drv.docStatus === 'rejected') {
+        setPendingCaptainId(null);
+        setBlockedAccount(
+          matchedAcc || {
+            id: `ACC-${drv.id}`,
+            role: 'captain',
+            status: 'rejected',
+            fullName: drv.name,
+            phone: drv.phone,
+            passwordSalt: drv.passwordSalt || '',
+            passwordHash: drv.passwordHash || '',
+            driverId: drv.id,
+            createdAt: drv.createdAt || getFormattedNow(),
+            updatedAt: getFormattedNow(),
+          }
+        );
+        return;
+      }
+
+      if (isCaptainApproved(drv, state.accounts)) {
+        setPendingCaptainId(null);
+        setBlockedAccount(null);
+        setState((prev) => ({
+          ...prev,
+          selectedDriverId: drv.id,
+          authSession: {
+            isAuthenticated: true,
+            role: 'driver',
+            accountId: matchedAcc?.id || drv.id,
+            accountStatus: 'approved',
+            driverId: drv.id,
+            pendingApprovalRequestId: undefined,
+          },
+        }));
+        setActiveRole('driver');
+        showToast(`تم تفعيل حسابك يا كابتن ${drv.name}! يمكنك استقبال الطلبات الآن`);
+      }
+      return;
     }
-  }, [pendingCaptainId, state.drivers, state.authSession.isAuthenticated, showToast]);
+
+    if (blockedAccount && blockedAccount.role === 'captain' && blockedAccount.status === 'pending_approval') {
+      const blockedPhone = normalizePhoneInput(blockedAccount.phone);
+      const matchedAcc = state.accounts.find(
+        (a) =>
+          a.id === blockedAccount.id ||
+          (blockedPhone && normalizePhoneInput(a.phone) === blockedPhone)
+      );
+      const matchedDrv = state.drivers.find(
+        (d) =>
+          d.id === blockedAccount.driverId ||
+          (blockedPhone && normalizePhoneInput(d.phone) === blockedPhone)
+      );
+      if (matchedAcc?.status === 'rejected' || matchedDrv?.docStatus === 'rejected') {
+        setBlockedAccount(
+          matchedAcc || { ...blockedAccount, status: 'rejected' }
+        );
+        return;
+      }
+      if (
+        matchedAcc?.status === 'approved' &&
+        matchedDrv &&
+        isCaptainApproved(matchedDrv, state.accounts)
+      ) {
+        setBlockedAccount(null);
+        setState((prev) => ({
+          ...prev,
+          selectedDriverId: matchedDrv.id,
+          authSession: {
+            isAuthenticated: true,
+            role: 'driver',
+            accountId: matchedAcc.id,
+            accountStatus: 'approved',
+            driverId: matchedDrv.id,
+            pendingApprovalRequestId: undefined,
+          },
+        }));
+        setActiveRole('driver');
+        showToast(`تم تفعيل حسابك يا كابتن ${matchedDrv.name}! يمكنك استقبال الطلبات الآن`);
+      }
+    }
+  }, [
+    pendingCaptainId,
+    blockedAccount,
+    state.drivers,
+    state.accounts,
+    state.authSession.isAuthenticated,
+    showToast,
+  ]);
 
   const handleRiderLogin = async (payload: {
     phone: string;
@@ -3103,16 +3492,21 @@ export default function App() {
     }
 
     if (!drv) {
+      if (acc && acc.role === 'captain') {
+        if (acc.status === 'pending_approval' || acc.status === 'rejected' || acc.status === 'suspended') {
+          setPendingCaptainId(null);
+          setBlockedAccount(acc);
+          return { ok: true };
+        }
+      }
       return {
         ok: false,
         error: 'حساب الكابتن قيد استكمال البيانات، يرجى التواصل مع الإدارة.',
       };
     }
 
-    let upgradedDrv = drv;
+    let upgradedDrv = applyAccountStatusToDriver(drv, acc);
     let upgradedAcc = acc;
-    const isVerified =
-      upgradedDrv.isVerified ?? upgradedDrv.docStatus === 'verified';
 
     const drvNeedsHashUpgrade =
       !upgradedDrv.passwordSalt ||
@@ -3120,20 +3514,13 @@ export default function App() {
       Boolean(upgradedDrv.password && !upgradedDrv.password.startsWith('pbkdf2$'));
     const accNeedsHashUpgrade =
       Boolean(upgradedAcc) && (!upgradedAcc!.passwordSalt || !upgradedAcc!.passwordHash);
-    const accNeedsApprovalSync =
-      Boolean(upgradedAcc) &&
-      isVerified &&
-      upgradedDrv.status === 'active' &&
-      upgradedAcc!.status === 'pending_approval';
 
-    if (drvNeedsHashUpgrade || accNeedsHashUpgrade || accNeedsApprovalSync) {
+    if (drvNeedsHashUpgrade || accNeedsHashUpgrade) {
       let salted: { salt: string; hash: string; encoded: string } | null = null;
-      if (drvNeedsHashUpgrade || accNeedsHashUpgrade) {
-        try {
-          salted = await formatPbkdf2Record(payload.password);
-        } catch {
-          salted = null;
-        }
+      try {
+        salted = await formatPbkdf2Record(payload.password);
+      } catch {
+        salted = null;
       }
       if (salted && drvNeedsHashUpgrade) {
         upgradedDrv = {
@@ -3144,13 +3531,11 @@ export default function App() {
         };
         void syncUpsertDriver(upgradedDrv, schemaHintsRef.current.driversCamel);
       }
-      if (upgradedAcc && ((salted && accNeedsHashUpgrade) || accNeedsApprovalSync)) {
+      if (upgradedAcc && salted && accNeedsHashUpgrade) {
         upgradedAcc = {
           ...upgradedAcc,
-          ...(salted && accNeedsHashUpgrade
-            ? { passwordSalt: salted.salt, passwordHash: salted.hash }
-            : {}),
-          ...(accNeedsApprovalSync ? { status: 'approved' as const } : {}),
+          passwordSalt: salted.salt,
+          passwordHash: salted.hash,
           updatedAt: getFormattedNow(),
         };
         void syncUpsertUserAccount(upgradedAcc);
@@ -3207,7 +3592,10 @@ export default function App() {
       return { ok: true };
     }
 
-    if (!isVerified) {
+    const isApproved =
+      isCaptainApproved(upgradedDrv, upgradedAcc ? [upgradedAcc] : []) &&
+      upgradedAcc?.status !== 'pending_approval';
+    if (!isApproved) {
       setBlockedAccount(null);
       setPendingCaptainId(upgradedDrv.id);
       return { ok: true };
@@ -3320,7 +3708,8 @@ export default function App() {
       penaltyPoints: 0,
       reliabilityScore: 100,
       complaintsCount: 0,
-      needsAdminReview: false,
+      needsAdminReview: true,
+      createdAt: nowStr,
       passwordSalt: saltedHash.salt,
       passwordHash: saltedHash.hash,
     };
@@ -3368,6 +3757,9 @@ export default function App() {
           ...drvRes.driver,
           docStatus: 'pending_review',
           isVerified: false,
+          isOnline: false,
+          needsAdminReview: true,
+          createdAt: drvRes.driver.createdAt || nowStr,
           centerName: newDriver.centerName,
           currentCenterId: newDriver.currentCenterId,
           currentLat: newDriver.currentLat,
@@ -3881,7 +4273,10 @@ export default function App() {
     const fair =
       payload.fairPrice && Number.isFinite(payload.fairPrice)
         ? payload.fairPrice
-        : calculateKfsFairPrice(est.distanceKm, payload.vehicleType, payload.tripScope);
+        : calculateKfsFairPrice(est.distanceKm, payload.vehicleType, payload.tripScope, {
+            serviceType: payload.serviceType,
+            vehiclePricing: state.settings.vehiclePricing,
+          });
 
     const sanitizedFare = Math.max(10, Math.round(Number(payload.offeredFare) || 0));
     const passengerName = state.authSession.passenger?.name || 'أنت (الراكب)';
@@ -3895,6 +4290,7 @@ export default function App() {
     const otpCode = isDelivery ? String(Math.floor(1000 + Math.random() * 9000)) : undefined;
     const tripPin = String(Math.floor(1000 + Math.random() * 9000));
     const paymentMethod: OrderPaymentMethod = payload.paymentMethod ?? 'cash';
+    const createdAtIso = new Date().toISOString();
 
     const newReq: RideRequest = {
       id: orderId,
@@ -3925,6 +4321,7 @@ export default function App() {
       notes: payload.notes,
       status: 'bidding',
       createdAt: 'الآن',
+      createdAtIso,
       isFromPassengerMode: true,
       chatMessages: [],
       tripPreferences: payload.tripPreferences ?? [],
@@ -3962,8 +4359,16 @@ export default function App() {
           ...newReq,
           id: syncRes.ride.id,
           createdAt: syncRes.ride.createdAt || newReq.createdAt,
+          createdAtIso: syncRes.ride.createdAtIso || newReq.createdAtIso,
         }
       : newReq;
+
+    persistExpiredPassengerRequest(null);
+    try {
+      localStorage.setItem(LAST_RIDER_ORDER_ID_KEY, persistedReq.id);
+    } catch {
+      // ignore storage errors
+    }
 
     const matchRadiusKm = state.settings.captainMatchRadiusKm ?? 10;
 
@@ -4037,12 +4442,12 @@ export default function App() {
       }
     );
 
-    // Notify online captains of the matching vehicle type (proximity-preferred, or all if captain GPS isn't stored yet)
+    // Notify approved online captains of the matching vehicle type
     const eligibleDrivers = state.drivers.filter((d) => {
       const drvRadius = d.searchRadiusKm ?? matchRadiusKm;
       const hasExplicitGps = d.currentLat != null && d.currentLng != null;
       return (
-        d.status === 'active' &&
+        isCaptainApproved(d, state.accounts) &&
         d.isOnline &&
         !isDriverWalletBlocked(d.walletBalance, state.settings.minWalletLimit) &&
         d.vehicleType === persistedReq.vehicleType &&
@@ -4103,6 +4508,45 @@ export default function App() {
         : 'تم إرسال طلبك للكباتن وحفظه بنجاح'
     );
     return { ok: true };
+  };
+
+  const handleReorderExpiredRequest = async (req: RideRequest) => {
+    return handleCreatePassengerRequest({
+      serviceType: req.serviceType ?? 'ride',
+      tripScope: req.tripScope,
+      pickupCenterId: req.pickupCenterId,
+      pickupDistrict: req.pickupDistrict,
+      pickupLandmark: req.pickupLandmark,
+      pickupZoneId: req.pickupZoneId,
+      pickupLat: req.pickupLat,
+      pickupLng: req.pickupLng,
+      dropoffCenterId: req.dropoffCenterId,
+      dropoffDistrict: req.dropoffDistrict,
+      dropoffLandmark: req.dropoffLandmark,
+      dropoffZoneId: req.dropoffZoneId,
+      dropoffLat: req.dropoffLat,
+      dropoffLng: req.dropoffLng,
+      vehicleType: req.vehicleType,
+      offeredFare: req.offeredFare,
+      notes: req.notes || '',
+      distanceKm: req.distanceKm,
+      estimatedMinutes: req.estimatedMinutes,
+      fairPrice: req.fairPrice,
+      parcelSummary: req.parcelSummary,
+      recipientName: req.recipientName,
+      recipientPhone: req.recipientPhone,
+      codEnabled: req.codEnabled,
+      codAmount: req.codAmount,
+      feePayer: req.feePayer,
+      hidePhoneNumber: req.hidePhoneNumber,
+      tripPreferences: req.tripPreferences,
+      paymentMethod: req.paymentMethod,
+      cashChangePreference: req.cashChangePreference,
+    });
+  };
+
+  const handleDismissExpiredRequest = () => {
+    persistExpiredPassengerRequest(null);
   };
 
   const getRiderActiveRequest = (src: PersistedState): RideRequest | null => {
@@ -4179,6 +4623,7 @@ export default function App() {
   const handleCancelPassengerRequest = async () => {
     const current = getRiderActiveRequest(state);
     if (current) {
+      manualCancelledRideIdsRef.current.add(current.id);
       const nextVer = (current.stateVersion ?? 1) + 1;
       const cancelledReq: RideRequest = { ...current, status: 'cancelled', stateVersion: nextVer };
       const cancelRes = await syncUpsertRide(
@@ -4187,8 +4632,15 @@ export default function App() {
         schemaHintsRef.current.ridesCamel
       );
       if (!cancelRes.ok) {
+        manualCancelledRideIdsRef.current.delete(current.id);
         showToast(`تعذر إلغاء الطلب في Supabase: ${cancelRes.error || 'خطأ غير معروف'}`);
         return;
+      }
+      persistExpiredPassengerRequest(null);
+      try {
+        localStorage.removeItem(LAST_RIDER_ORDER_ID_KEY);
+      } catch {
+        // ignore storage errors
       }
       syncSheetOrder({ request: cancelledReq, cancelReason: 'إلغاء من الراكب' });
       emitNotification('ride.request.cancelled', {
@@ -5712,6 +6164,10 @@ export default function App() {
   const handleToggleDriverOnline = async (driverId: string): Promise<void> => {
     const target = state.drivers.find((d) => d.id === driverId);
     if (!target) return;
+    if (!isCaptainApproved(target, state.accounts)) {
+      showToast('حسابك قيد المراجعة لدى الإدارة — لا يمكن استقبال الطلبات قبل الموافقة');
+      return;
+    }
     const nextOnline = !target.isOnline;
     const drvRes = await syncUpsertDriver(
       { ...target, isOnline: nextOnline },
@@ -5959,11 +6415,17 @@ export default function App() {
     driver: Driver
   ): Promise<void> => {
     if (
+      !isCaptainApproved(driver, state.accounts) ||
       isDriverWalletBlocked(driver.walletBalance, state.settings.minWalletLimit) ||
-      driver.status === 'suspended' ||
       req.status !== 'bidding' ||
+      isRideSearchExpired(req) ||
       req.vehicleType !== driver.vehicleType
     ) {
+      if (!isCaptainApproved(driver, state.accounts)) {
+        showToast('حسابك لم يُعتمد من الإدارة بعد ولا يمكنك قبول الطلبات.');
+      } else if (isRideSearchExpired(req)) {
+        showToast('انتهت مهلة البحث لهذا الطلب (10 دقائق).');
+      }
       return;
     }
 
@@ -6100,13 +6562,19 @@ export default function App() {
   ): Promise<void> => {
     const safeFare = Math.round(Number(proposedFare) || 0);
     if (
+      !isCaptainApproved(driver, state.accounts) ||
       isDriverWalletBlocked(driver.walletBalance, state.settings.minWalletLimit) ||
-      driver.status === 'suspended' ||
       req.status !== 'bidding' ||
+      isRideSearchExpired(req) ||
       req.vehicleType !== driver.vehicleType ||
       !Number.isFinite(safeFare) ||
       safeFare < 10
     ) {
+      if (!isCaptainApproved(driver, state.accounts)) {
+        showToast('حسابك لم يُعتمد من الإدارة بعد ولا يمكنك تقديم عروض أسعار.');
+      } else if (isRideSearchExpired(req)) {
+        showToast('انتهت مهلة البحث لهذا الطلب (10 دقائق).');
+      }
       return;
     }
 
@@ -6720,10 +7188,87 @@ export default function App() {
     const timer = setInterval(() => {
       const curr = latestStateRef.current;
       const nowMs = Date.now();
-      const candidates: RideRequest[] = [
-        ...(curr.passengerActiveRequest ? [curr.passengerActiveRequest] : []),
-        ...curr.openRequests,
-      ].filter((r) => r.status === 'driver_assigned' && Boolean(r.assignedAt));
+
+      // 1) Auto-cancel any pending bidding ride after 10 minutes from DB created_at
+      const allTrackedPool = new Map<string, RideRequest>();
+      if (curr.passengerActiveRequest) {
+        allTrackedPool.set(curr.passengerActiveRequest.id, curr.passengerActiveRequest);
+      }
+      for (const r of curr.openRequests) {
+        if (!allTrackedPool.has(r.id)) {
+          allTrackedPool.set(r.id, r);
+        }
+      }
+
+      const riderNormPhone = normalizePhoneInput(curr.authSession.passenger?.phone || '');
+      const expiredBiddingRides = Array.from(allTrackedPool.values()).filter(
+        (r) => r.status === 'bidding' && isRideSearchExpired(r, nowMs)
+      );
+
+      for (const expReq of expiredBiddingRides) {
+        if (cancellingExpiredRideIdsRef.current.has(expReq.id)) continue;
+        cancellingExpiredRideIdsRef.current.add(expReq.id);
+
+        const belongsToCurrentRider =
+          curr.passengerActiveRequest?.id === expReq.id ||
+          (curr.authSession.role === 'passenger' &&
+            Boolean(riderNormPhone) &&
+            normalizePhoneInput(expReq.passengerPhone || '') === riderNormPhone);
+
+        const cancelledSnapshot: RideRequest = {
+          ...expReq,
+          status: 'cancelled',
+          stateVersion: (expReq.stateVersion ?? 1) + 1,
+        };
+
+        setState((prev) => ({
+          ...prev,
+          passengerActiveRequest:
+            prev.passengerActiveRequest?.id === expReq.id ? null : prev.passengerActiveRequest,
+          openRequests: prev.openRequests.filter((r) => r.id !== expReq.id),
+          passengerOffers: prev.passengerOffers.filter((o) => o.requestId !== expReq.id),
+        }));
+
+        if (belongsToCurrentRider) {
+          persistExpiredPassengerRequest(cancelledSnapshot);
+          try {
+            localStorage.removeItem(LAST_RIDER_ORDER_ID_KEY);
+          } catch {
+            // ignore storage errors
+          }
+          emitNotification('ride.request.cancelled', {
+            targetUserId: curr.authSession.passenger?.phone || 'passenger',
+            targetRole: 'sender_rider',
+            serviceType: expReq.serviceType ?? 'ride',
+            stateVersion: cancelledSnapshot.stateVersion ?? Date.now(),
+            dedupeKey: `ride_expired:${expReq.id}`,
+            metadata: {
+              order_id: expReq.id,
+              cancel_reason: 'انتهى وقت البحث (10 دقائق) لعدم استجابة أي كابتن',
+            },
+            explicitStatus: 'cancelled',
+          });
+          showToast(
+            'انتهى وقت البحث (10 دقائق) لعدم استجابة أي كابتن — يمكنك إعادة الطلب بضغطة واحدة'
+          );
+        }
+
+        syncSheetOrder({
+          request: cancelledSnapshot,
+          cancelReason: 'انتهاء مهلة البحث التلقائية (10 دقائق)',
+        });
+
+        void syncCancelExpiredPendingRideInSupabase(expReq.id).then((res) => {
+          if (!res.ok) {
+            cancellingExpiredRideIdsRef.current.delete(expReq.id);
+          }
+        });
+      }
+
+      // 2) Auto-reopen driver_assigned rides if captain did not move within 3 minutes
+      const candidates: RideRequest[] = Array.from(allTrackedPool.values()).filter(
+        (r) => r.status === 'driver_assigned' && Boolean(r.assignedAt)
+      );
 
       if (candidates.length === 0) return;
 
@@ -6871,32 +7416,38 @@ export default function App() {
     }, 5000);
 
     return () => clearInterval(timer);
-  }, [emitNotification, showToast]);
+  }, [emitNotification, persistExpiredPassengerRequest, showToast]);
 
   // ADMIN ACTIONS
-  const handleSaveSettings = async (next: PlatformSettings): Promise<void> => {
+  const handleSaveSettings = async (
+    next: PlatformSettings
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const normalizedNext: PlatformSettings = {
+      ...next,
+      vehiclePricing: normalizeVehiclePricing(next.vehiclePricing),
+    };
     const res = await syncUpsertSettings(
-      next,
+      normalizedNext,
       schemaHintsRef.current.settingsRowId,
       schemaHintsRef.current.settingsCamel
     );
     if (!res.ok) {
-      showToast(
-        `فشل حفظ الإعدادات في Supabase: ${res.error || 'خطأ غير معروف'}`
-      );
-      return;
+      const errMsg = res.error || 'خطأ غير معروف';
+      showToast(`فشل حفظ الإعدادات في Supabase: ${errMsg}`);
+      return { ok: false, error: errMsg };
     }
     setState((prev) => ({
       ...prev,
-      settings: next,
+      settings: normalizedNext,
     }));
-    setGoogleSheetsWebhookOverride(next.gsheetWebhookUrl);
+    setGoogleSheetsWebhookOverride(normalizedNext.gsheetWebhookUrl);
     syncSheetAuditOrFinance({
       eventType: 'تحديث إعدادات المنصة',
       actor: state.authSession.staff?.name || 'الإدارة',
-      details: `نموذج الربح: ${next.revenueModel} · العمولة: ${next.commissionRate}% · نطاق الكابتن: ${next.captainMatchRadiusKm ?? 10} كم`,
+      details: `نموذج الربح: ${normalizedNext.revenueModel} · العمولة: ${normalizedNext.commissionRate}% · نطاق الكابتن: ${normalizedNext.captainMatchRadiusKm ?? 10} كم`,
     });
-    showToast('تم حفظ إعدادات المنصة في Supabase بنجاح');
+    showToast('تم حفظ الإعدادات والأسعار في Supabase بنجاح');
+    return { ok: true };
   };
 
   const handleTopUpDriver = async (
@@ -7075,13 +7626,17 @@ export default function App() {
   const handleReviewDriverDoc = async (
     driverId: string,
     docStatus: DriverDocStatus
-  ): Promise<void> => {
+  ): Promise<{ ok: boolean; error?: string }> => {
     const target = state.drivers.find((d) => d.id === driverId);
-    if (!target) return;
+    if (!target) {
+      return { ok: false, error: 'تعذر العثور على الكابتن' };
+    }
     const updatedDriver: Driver = {
       ...target,
       docStatus,
       isVerified: docStatus === 'verified',
+      isOnline: docStatus === 'verified' ? true : false,
+      needsAdminReview: docStatus === 'pending_review',
       status: docStatus === 'rejected' ? 'suspended' : 'active',
       accountStatus: docStatus === 'rejected' ? 'suspended_review' : 'active',
     };
@@ -7090,42 +7645,60 @@ export default function App() {
       schemaHintsRef.current.driversCamel
     );
     if (!drvRes.ok) {
-      showToast(
-        `فشل حفظ نتيجة مراجعة المستند في Supabase: ${drvRes.error || 'خطأ غير معروف'}`
-      );
-      return;
+      const errMsg = drvRes.error || 'خطأ غير معروف';
+      showToast(`فشل حفظ نتيجة مراجعة المستند في Supabase: ${errMsg}`);
+      return { ok: false, error: errMsg };
     }
     const targetPhone = normalizePhoneInput(target.phone);
     const nextAccStatus: RegisteredAccount['status'] =
-      docStatus === 'rejected' ? 'rejected' : 'approved';
+      docStatus === 'rejected'
+        ? 'rejected'
+        : docStatus === 'pending_review'
+        ? 'pending_approval'
+        : 'approved';
     const reviewedAccounts = state.accounts
       .filter(
         (acc) =>
-          acc.driverId === driverId || normalizePhoneInput(acc.phone) === targetPhone
+          acc.driverId === driverId ||
+          (targetPhone && normalizePhoneInput(acc.phone) === targetPhone)
       )
       .map((acc) => ({
         ...acc,
+        driverId: acc.driverId || target.id,
         status: nextAccStatus,
         updatedAt: getFormattedNow(),
       }));
     if (reviewedAccounts.length > 0) {
-      await Promise.all(reviewedAccounts.map((acc) => syncUpsertUserAccount(acc)));
+      const accResults = await Promise.all(
+        reviewedAccounts.map((acc) => syncUpsertUserAccount(acc))
+      );
+      const failedAcc = accResults.find((r) => !r.ok);
+      if (failedAcc && !failedAcc.ok) {
+        const errMsg = failedAcc.error || 'تعذر تحديث حالة الحساب في جدول accounts';
+        showToast(`فشل تحديث حالة الكابتن في جدول الحسابات: ${errMsg}`);
+        return { ok: false, error: errMsg };
+      }
     }
     setState((prev) => ({
       ...prev,
       drivers: prev.drivers.map((d) => (d.id === driverId ? updatedDriver : d)),
       accounts: prev.accounts.map((acc) => {
         const matches =
-          acc.driverId === driverId || normalizePhoneInput(acc.phone) === targetPhone;
+          acc.driverId === driverId ||
+          (targetPhone && normalizePhoneInput(acc.phone) === targetPhone);
         if (!matches) return acc;
         return {
           ...acc,
+          driverId: acc.driverId || target.id,
           status: nextAccStatus,
           updatedAt: getFormattedNow(),
         };
       }),
     }));
-    syncSheetDriverRecord(updatedDriver, docStatus === 'rejected' ? 'موقوف' : 'مفعل');
+    syncSheetDriverRecord(
+      updatedDriver,
+      docStatus === 'rejected' ? 'موقوف' : docStatus === 'verified' ? 'مفعل' : 'بانتظار الموافقة'
+    );
     void dispatchGsheetWithMonitoring(state.settings.gsheetWebhookUrl, 'driver_doc_reviewed', {
       driverId: target.id,
       driverName: target.name,
@@ -7149,9 +7722,252 @@ export default function App() {
     });
     showToast(
       docStatus === 'verified'
-        ? `تم توثيق مستند كابتن ${target.name} بنجاح`
-        : `تم رفض مستند كابتن ${target.name} وإيقاف الحساب مؤقتاً`
+        ? `تمت الموافقة وتفعيل حساب كابتن ${target.name} بنجاح`
+        : `تم رفض مستند كابتن ${target.name} وإيقاف الحساب`
     );
+    return { ok: true };
+  };
+
+  const handleApproveCaptainRegistration = async (
+    idOrPhone: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const normTarget = normalizePhoneInput(idOrPhone);
+    const matchedDriver = state.drivers.find(
+      (d) =>
+        d.id === idOrPhone ||
+        (normTarget && normalizePhoneInput(d.phone) === normTarget)
+    );
+    const targetNormPhone = normalizePhoneInput(matchedDriver?.phone || idOrPhone);
+    const matchedAccounts = state.accounts.filter(
+      (acc) =>
+        acc.id === idOrPhone ||
+        acc.driverId === idOrPhone ||
+        (matchedDriver && acc.driverId === matchedDriver.id) ||
+        (targetNormPhone && normalizePhoneInput(acc.phone) === targetNormPhone)
+    );
+
+    if (!matchedDriver && matchedAccounts.length === 0) {
+      return { ok: false, error: 'تعذر العثور على بيانات الكابتن المحددة' };
+    }
+
+    let persistedDriver: Driver | null = null;
+    if (matchedDriver) {
+      const approvedDriver: Driver = {
+        ...matchedDriver,
+        status: 'active',
+        accountStatus: 'active',
+        docStatus: 'verified',
+        isVerified: true,
+        isOnline: true,
+        needsAdminReview: false,
+      };
+      const drvRes = await syncUpsertDriver(
+        approvedDriver,
+        schemaHintsRef.current.driversCamel
+      );
+      if (!drvRes.ok) {
+        const errMsg = drvRes.error || 'تعذر تفعيل الكابتن في قاعدة البيانات';
+        showToast(`فشل تفعيل الكابتن: ${errMsg}`);
+        return { ok: false, error: errMsg };
+      }
+      persistedDriver = drvRes.driver
+        ? {
+            ...approvedDriver,
+            ...drvRes.driver,
+            status: 'active',
+            accountStatus: 'active',
+            docStatus: 'verified',
+            isVerified: true,
+            isOnline: true,
+            needsAdminReview: false,
+          }
+        : approvedDriver;
+    }
+
+    if (matchedAccounts.length > 0) {
+      const updatedAccounts = matchedAccounts.map((acc) => ({
+        ...acc,
+        role: acc.role === 'owner' || acc.role === 'admin' ? acc.role : ('captain' as const),
+        status: 'approved' as const,
+        driverId: persistedDriver?.id || acc.driverId,
+        rejectionReason: undefined,
+        updatedAt: getFormattedNow(),
+      }));
+      const accResults = await Promise.all(
+        updatedAccounts.map((acc) => syncUpsertUserAccount(acc))
+      );
+      const failedAcc = accResults.find((r) => !r.ok);
+      if (failedAcc && !failedAcc.ok) {
+        const errMsg = failedAcc.error || 'تعذر تحديث حالة الحساب في جدول accounts';
+        showToast(`فشل اعتماد الحساب في Supabase: ${errMsg}`);
+        return { ok: false, error: errMsg };
+      }
+    }
+
+    const updatedAccountIds = new Set(matchedAccounts.map((a) => a.id));
+    setState((prev) => ({
+      ...prev,
+      drivers: persistedDriver
+        ? prev.drivers.map((d) => (d.id === persistedDriver!.id ? persistedDriver! : d))
+        : prev.drivers,
+      accounts: prev.accounts.map((acc) => {
+        if (
+          !updatedAccountIds.has(acc.id) &&
+          !(persistedDriver && acc.driverId === persistedDriver.id) &&
+          !(targetNormPhone && normalizePhoneInput(acc.phone) === targetNormPhone)
+        ) {
+          return acc;
+        }
+        return {
+          ...acc,
+          status: 'approved',
+          driverId: persistedDriver?.id || acc.driverId,
+          rejectionReason: undefined,
+          updatedAt: getFormattedNow(),
+        };
+      }),
+    }));
+
+    const captainDisplayName =
+      persistedDriver?.name || matchedAccounts[0]?.fullName || 'الكابتن';
+    if (persistedDriver) {
+      syncSheetDriverRecord(persistedDriver, 'مفعل');
+      emitNotification('captain.docs.status_changed', {
+        targetUserId: persistedDriver.id,
+        targetRole: 'captain',
+        serviceType: 'account',
+        stateVersion: Date.now(),
+        metadata: {
+          captain_name: captainDisplayName,
+          doc_status_label: 'معتمد ومفعل',
+          doc_note: 'تمت موافقة الإدارة على حسابك — يمكنك الآن استقبال الطلبات في كفر الشيخ.',
+        },
+      });
+    }
+    showToast(`تمت الموافقة على كابتن ${captainDisplayName} وتفعيله في قاعدة البيانات بنجاح`);
+    return { ok: true };
+  };
+
+  const handleRejectCaptainRegistration = async (
+    idOrPhone: string,
+    reason?: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const cleanReason =
+      (reason || '').trim() || 'لم يتم اعتماد طلب التسجيل من الإدارة';
+    const normTarget = normalizePhoneInput(idOrPhone);
+    const matchedDriver = state.drivers.find(
+      (d) =>
+        d.id === idOrPhone ||
+        (normTarget && normalizePhoneInput(d.phone) === normTarget)
+    );
+    const targetNormPhone = normalizePhoneInput(matchedDriver?.phone || idOrPhone);
+    const matchedAccounts = state.accounts.filter(
+      (acc) =>
+        acc.id === idOrPhone ||
+        acc.driverId === idOrPhone ||
+        (matchedDriver && acc.driverId === matchedDriver.id) ||
+        (targetNormPhone && normalizePhoneInput(acc.phone) === targetNormPhone)
+    );
+
+    if (!matchedDriver && matchedAccounts.length === 0) {
+      return { ok: false, error: 'تعذر العثور على بيانات الكابتن المحددة' };
+    }
+
+    let persistedDriver: Driver | null = null;
+    if (matchedDriver) {
+      const rejectedDriver: Driver = {
+        ...matchedDriver,
+        status: 'suspended',
+        accountStatus: 'suspended_review',
+        docStatus: 'rejected',
+        isVerified: false,
+        isOnline: false,
+        needsAdminReview: false,
+      };
+      const drvRes = await syncUpsertDriver(
+        rejectedDriver,
+        schemaHintsRef.current.driversCamel
+      );
+      if (!drvRes.ok) {
+        const errMsg = drvRes.error || 'تعذر تحديث رفض الكابتن في قاعدة البيانات';
+        showToast(`فشل رفض الكابتن: ${errMsg}`);
+        return { ok: false, error: errMsg };
+      }
+      persistedDriver = drvRes.driver
+        ? {
+            ...rejectedDriver,
+            ...drvRes.driver,
+            status: 'suspended',
+            accountStatus: 'suspended_review',
+            docStatus: 'rejected',
+            isVerified: false,
+            isOnline: false,
+            needsAdminReview: false,
+          }
+        : rejectedDriver;
+    }
+
+    if (matchedAccounts.length > 0) {
+      const updatedAccounts = matchedAccounts.map((acc) => ({
+        ...acc,
+        status: 'rejected' as const,
+        driverId: persistedDriver?.id || acc.driverId,
+        rejectionReason: cleanReason,
+        updatedAt: getFormattedNow(),
+      }));
+      const accResults = await Promise.all(
+        updatedAccounts.map((acc) => syncUpsertUserAccount(acc))
+      );
+      const failedAcc = accResults.find((r) => !r.ok);
+      if (failedAcc && !failedAcc.ok) {
+        const errMsg = failedAcc.error || 'تعذر تحديث حالة الرفض في جدول accounts';
+        showToast(`فشل رفض الحساب في Supabase: ${errMsg}`);
+        return { ok: false, error: errMsg };
+      }
+    }
+
+    const updatedAccountIds = new Set(matchedAccounts.map((a) => a.id));
+    setState((prev) => ({
+      ...prev,
+      drivers: persistedDriver
+        ? prev.drivers.map((d) => (d.id === persistedDriver!.id ? persistedDriver! : d))
+        : prev.drivers,
+      accounts: prev.accounts.map((acc) => {
+        if (
+          !updatedAccountIds.has(acc.id) &&
+          !(persistedDriver && acc.driverId === persistedDriver.id) &&
+          !(targetNormPhone && normalizePhoneInput(acc.phone) === targetNormPhone)
+        ) {
+          return acc;
+        }
+        return {
+          ...acc,
+          status: 'rejected',
+          driverId: persistedDriver?.id || acc.driverId,
+          rejectionReason: cleanReason,
+          updatedAt: getFormattedNow(),
+        };
+      }),
+    }));
+
+    const captainDisplayName =
+      persistedDriver?.name || matchedAccounts[0]?.fullName || 'الكابتن';
+    if (persistedDriver) {
+      syncSheetDriverRecord(persistedDriver, 'موقوف');
+      emitNotification('captain.docs.status_changed', {
+        targetUserId: persistedDriver.id,
+        targetRole: 'captain',
+        serviceType: 'account',
+        stateVersion: Date.now(),
+        metadata: {
+          captain_name: captainDisplayName,
+          doc_status_label: 'مرفوض من الإدارة',
+          doc_note: cleanReason,
+        },
+      });
+    }
+    showToast(`تم رفض طلب تسجيل كابتن ${captainDisplayName} وحفظ الحالة في Supabase`);
+    return { ok: true };
   };
 
   const handleChargeSubscription = async (driverId: string): Promise<void> => {
@@ -7260,6 +8076,7 @@ export default function App() {
 
   captainProximityRef.current = {
     selectedDriver,
+    accounts: state.accounts,
     radiusKm: activeCaptainRadiusKm,
     minWalletLimit: state.settings.minWalletLimit,
     activeRole,
@@ -7267,7 +8084,7 @@ export default function App() {
 
   // Match all open bidding rides for the captain's vehicle type across Kafr El-Sheikh, sorting nearby/in-radius rides first
   const { driverFeedRequests, otherVehicleOpenCount } = useMemo(() => {
-    if (!selectedDriver) {
+    if (!selectedDriver || !isCaptainApproved(selectedDriver, state.accounts)) {
       return { driverFeedRequests: [] as RideRequest[], otherVehicleOpenCount: 0 };
     }
     const radiusKm = activeCaptainRadiusKm;
@@ -7276,7 +8093,9 @@ export default function App() {
     let otherCount = 0;
 
     const tryPush = (req: RideRequest) => {
-      if (seenIds.has(req.id) || req.status !== 'bidding') return;
+      if (seenIds.has(req.id) || req.status !== 'bidding' || isRideSearchExpired(req)) {
+        return;
+      }
       seenIds.add(req.id);
       if (req.vehicleType !== selectedDriver.vehicleType) {
         otherCount += 1;
@@ -7308,6 +8127,7 @@ export default function App() {
   }, [
     state.passengerActiveRequest,
     state.openRequests,
+    state.accounts,
     selectedDriver,
     activeCaptainRadiusKm,
   ]);
@@ -7690,6 +8510,9 @@ export default function App() {
           onCaptainRegister={handleCaptainQuickRegister}
           onStaffLogin={handleStaffLogin}
           onClearPendingView={handleClearPendingView}
+          onRefreshApprovalStatus={async () => {
+            await hydrateFromSupabase(true);
+          }}
           onOpenSupportForBlockedUser={(user) => setBlockedSupportUser(user)}
         />
         {blockedSupportUser && (
@@ -7872,6 +8695,18 @@ export default function App() {
         {effectiveViewRole === 'passenger' && (
           <PassengerMode
             activeRequest={isAdminPreviewActive ? null : isolatedPassengerActiveRequest}
+            expiredRequest={isAdminPreviewActive ? null : expiredPassengerRequest}
+            onReorderExpiredRequest={
+              isAdminPreviewActive
+                ? async () => {
+                    blockPreviewMutation('إعادة الطلب');
+                    return { ok: false, error: 'وضع المعاينة للقراءة فقط' };
+                  }
+                : handleReorderExpiredRequest
+            }
+            onDismissExpiredRequest={
+              isAdminPreviewActive ? () => {} : handleDismissExpiredRequest
+            }
             offers={
               isAdminPreviewActive
                 ? []
@@ -8160,6 +8995,8 @@ export default function App() {
             onTopUpDriver={handleTopUpDriver}
             onToggleDriverStatus={handleToggleDriverStatus}
             onReviewDriverDoc={handleReviewDriverDoc}
+            onApproveCaptain={handleApproveCaptainRegistration}
+            onRejectCaptain={handleRejectCaptainRegistration}
             onChargeSubscription={handleChargeSubscription}
             onConfirmComplaintPenalty={handleConfirmComplaintPenalty}
             onDismissComplaint={handleDismissComplaint}

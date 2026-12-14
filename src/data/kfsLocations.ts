@@ -1,4 +1,12 @@
-import { KfsCenter, TripScope, VehicleOption, VehicleType } from '../types';
+import {
+  KfsCenter,
+  PricingVehicleKey,
+  ServiceType,
+  TripScope,
+  VehicleOption,
+  VehiclePricingConfig,
+  VehicleType,
+} from '../types';
 
 export const KFS_CENTERS: KfsCenter[] = [
   {
@@ -283,9 +291,29 @@ export function estimateKfsRoute(params: {
 export function calculateKfsFairPrice(
   distanceKm: number,
   vehicleType: VehicleType,
-  tripScope: TripScope
+  tripScope: TripScope,
+  options?: {
+    serviceType?: ServiceType;
+    vehiclePricing?: VehiclePricingConfig;
+  }
 ): number {
   const safeDistance = Number.isFinite(distanceKm) && distanceKm > 0 ? distanceKm : 2.0;
+
+  if (options?.vehiclePricing) {
+    const key: PricingVehicleKey =
+      options.serviceType === 'delivery' ? 'delivery' : vehicleType;
+    const rule = options.vehiclePricing[key];
+    if (rule && Number.isFinite(rule.baseFare) && Number.isFinite(rule.perKm)) {
+      const base = Math.max(5, Number(rule.baseFare) || 0);
+      const perKm = Math.max(0, Number(rule.perKm) || 0);
+      const raw =
+        tripScope === 'intercity' && options.serviceType !== 'delivery'
+          ? base + safeDistance * perKm
+          : base + Math.max(0, safeDistance - 1.5) * perKm;
+      return Math.max(Math.round(base), Math.round(raw / 5) * 5);
+    }
+  }
+
   const vehicle = getVehicleOption(vehicleType);
 
   if (tripScope === 'internal') {
