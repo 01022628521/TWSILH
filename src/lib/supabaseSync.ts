@@ -43,7 +43,12 @@ import {
   VehicleType,
   WalletTransaction,
 } from '../types';
-import { normalizePhoneInput, verifyPasswordAgainstRecord } from './authSecurity';
+import {
+  formatPbkdf2Record,
+  isValidEgyptPhone,
+  normalizePhoneInput,
+  verifyPasswordAgainstRecord,
+} from './authSecurity';
 import { sanitizeAvatarUrl } from './avatarUpload';
 import { sanitizeBrandLogoUrl } from './gsheetsSync';
 import { sanitizeSupportAttachmentUrl } from './supportAttachment';
@@ -2453,6 +2458,119 @@ export async function syncUpsertUserAccount(
   }
 }
 
+export function buildAccountPasswordResetPatch(encodedPassword: string): {
+  password: string;
+} {
+  return {
+    password: encodedPassword,
+  };
+}
+
+export async function syncResetAccountPasswordByPhone(
+  phone: string,
+  newPassword: string
+): Promise<{
+  ok: boolean;
+  error?: string;
+  account?: RegisteredAccount;
+  salted?: { salt: string; hash: string; encoded: string };
+}> {
+  const normalizedPhone = normalizePhoneInput(phone);
+  if (!isValidEgyptPhone(normalizedPhone)) {
+    return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
+  }
+  if (!newPassword || newPassword.length < 6) {
+    return { ok: false, error: 'يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.' };
+  }
+  if (!supabase) {
+    return {
+      ok: false,
+      error: 'تعذر الاتصال بقاعدة البيانات حالياً، يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+    };
+  }
+
+  let salted: { salt: string; hash: string; encoded: string };
+  try {
+    salted = await formatPbkdf2Record(newPassword);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'تعذر تشفير كلمة المرور الجديدة بأمان.',
+    };
+  }
+
+  try {
+    const { data: existingRow, error: lookupErr } = await supabase
+      .from('accounts')
+      .select('*')
+      .eq('phone', normalizedPhone)
+      .limit(1)
+      .maybeSingle();
+
+    if (lookupErr) {
+      notifySupabaseSyncFailure('التحقق من رقم الهاتف في الحسابات', lookupErr);
+      return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
+    }
+
+    if (!existingRow) {
+      return {
+        ok: false,
+        error: 'رقم الهاتف غير مسجل في قاعدة البيانات، يرجى التأكد من الرقم أو إنشاء حساب جديد.',
+      };
+    }
+
+    const patch = buildAccountPasswordResetPatch(salted.encoded);
+    const { data: updatedRow, error: updateErr } = await supabase
+      .from('accounts')
+      .update(patch)
+      .eq('id', existingRow.id)
+      .select('*')
+      .single();
+
+    if (updateErr) {
+      notifySupabaseSyncFailure('تحديث كلمة المرور في الحسابات', updateErr);
+      return { ok: false, error: formatSupabaseErrorReason(updateErr) };
+    }
+
+    const updatedAccount = mapRowToUserAccount(
+      (updatedRow || { ...existingRow, password: salted.encoded }) as RowRecord
+    );
+
+    // Best-effort sync of password hash ONLY on matching existing rows in secondary role tables
+    // (never inserts new rows or alters status/role/profile fields)
+    try {
+      if (updatedAccount.role === 'rider') {
+        await supabase
+          .from('riders')
+          .update({ password: salted.encoded })
+          .eq('phone', normalizedPhone);
+      } else if (updatedAccount.role === 'captain') {
+        await supabase
+          .from('drivers')
+          .update({ password: salted.encoded })
+          .eq('phone', normalizedPhone);
+      } else if (updatedAccount.role === 'admin' || updatedAccount.role === 'owner') {
+        await supabase
+          .from('staff')
+          .update({ password: salted.encoded })
+          .eq('phone', normalizedPhone);
+      }
+    } catch {
+      // Secondary table sync is best-effort; `accounts` is the primary source of truth
+    }
+
+    notifySupabaseSyncSuccess('تحديث كلمة المرور');
+    return {
+      ok: true,
+      account: updatedAccount,
+      salted,
+    };
+  } catch (err) {
+    notifySupabaseSyncFailure('تحديث كلمة المرور', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
+  }
+}
+
 export async function syncDeleteUserAccount(
   accountId: string,
   phone?: string
@@ -3527,6 +3645,7 @@ export async function syncUpsertRide(
 export async function syncCheckRideStillPending(rideId: string): Promise<{
   ok: boolean;
   stillPending: boolean;
+  expired?: boolean;
   error?: string;
 }> {
   if (!supabase || !rideId) {
@@ -3535,7 +3654,7 @@ export async function syncCheckRideStillPending(rideId: string): Promise<{
   try {
     const { data, error } = await supabase
       .from('rides')
-      .select('id,status,assigned_driver_id')
+      .select('id,status,assigned_driver_id,created_at')
       .eq('id', rideId)
       .maybeSingle();
     if (error) {
@@ -3544,10 +3663,24 @@ export async function syncCheckRideStillPending(rideId: string): Promise<{
     if (!data) {
       return { ok: true, stillPending: false };
     }
-    const statusRaw = String((data as RowRecord).status || '');
-    const assignedId = (data as RowRecord).assigned_driver_id;
+    const row = data as RowRecord;
+    const statusRaw = String(row.status || '');
+    const assignedId = row.assigned_driver_id;
+    const createdAtRaw = pickStr(row, ['created_at', 'createdAt'], '');
     const isPending =
       (statusRaw === 'pending' || statusRaw === 'bidding') && !assignedId;
+    if (
+      isPending &&
+      createdAtRaw &&
+      isRideSearchExpired({
+        status: 'bidding',
+        createdAtIso: createdAtRaw,
+        createdAt: createdAtRaw,
+      })
+    ) {
+      void syncCancelExpiredPendingRideInSupabase(rideId);
+      return { ok: true, stillPending: false, expired: true };
+    }
     return { ok: true, stillPending: isPending };
   } catch (err) {
     return { ok: false, stillPending: false, error: formatSupabaseErrorReason(err) };
@@ -3650,7 +3783,7 @@ export async function syncCancelExpiredPendingRideInSupabase(
       .from('rides')
       .update({ status: 'cancelled' })
       .eq('id', rideId)
-      .eq('status', 'pending')
+      .in('status', ['pending', 'bidding'])
       .is('assigned_driver_id', null)
       .select('id');
     if (error) {

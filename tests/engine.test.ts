@@ -1327,5 +1327,56 @@ test('Cross-device captain live GPS (cap_loc:) and ride geo (ride_geo:) persist 
   assert.equal(hydratedRide.dropoffZoneId, 'kfs_uni');
 });
 
+test('Forgot password: PBKDF2 patch updates password only, preserves role/status, and rejects invalid phone without creating accounts', async () => {
+  const { formatPbkdf2Record, verifyPasswordAgainstRecord } = await import('../src/lib/authSecurity.ts');
+  const {
+    buildAccountPasswordResetPatch,
+    mapRowToUserAccount,
+    syncResetAccountPasswordByPhone,
+  } = await import('../src/lib/supabaseSync.ts');
 
+  const oldSalted = await formatPbkdf2Record('OldPass@123');
+  const existingAccountRow = {
+    id: '00000000-0000-4000-8000-000000000111',
+    name: 'كابتن كريم',
+    phone: '01099887766',
+    role: 'captain_pending',
+    password: oldSalted.encoded,
+    created_at: '2026-06-01T10:00:00.000Z',
+  };
 
+  const newSalted = await formatPbkdf2Record('NewPass@456');
+  const patch = buildAccountPasswordResetPatch(newSalted.encoded);
+  assert.deepEqual(Object.keys(patch), ['password']);
+  assert.ok(patch.password.startsWith('pbkdf2$'));
+
+  const updatedRow = { ...existingAccountRow, ...patch };
+  const mappedAccount = mapRowToUserAccount(updatedRow);
+  assert.equal(mappedAccount.role, 'captain');
+  assert.equal(mappedAccount.status, 'pending_approval');
+  assert.equal(mappedAccount.fullName, 'كابتن كريم');
+  assert.equal(mappedAccount.phone, '01099887766');
+
+  assert.equal(
+    await verifyPasswordAgainstRecord('NewPass@456', {
+      passwordSalt: mappedAccount.passwordSalt,
+      passwordHash: mappedAccount.passwordHash,
+    }),
+    true
+  );
+  assert.equal(
+    await verifyPasswordAgainstRecord('OldPass@123', {
+      passwordSalt: mappedAccount.passwordSalt,
+      passwordHash: mappedAccount.passwordHash,
+    }),
+    false
+  );
+
+  const invalidPhoneRes = await syncResetAccountPasswordByPhone('12345', 'NewPass@456');
+  assert.equal(invalidPhoneRes.ok, false);
+  assert.match(invalidPhoneRes.error || '', /11/);
+
+  const shortPwdRes = await syncResetAccountPasswordByPhone('01099887766', '123');
+  assert.equal(shortPwdRes.ok, false);
+  assert.match(shortPwdRes.error || '', /6/);
+});

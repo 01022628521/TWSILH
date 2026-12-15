@@ -12,6 +12,7 @@ import {
   FileImage,
   Headphones,
   ImagePlus,
+  KeyRound,
   Loader2,
   Lock,
   Radio,
@@ -91,6 +92,10 @@ interface AuthOnboardingProps {
     phone: string;
     password: string;
   }) => Promise<{ ok: boolean; error?: string }>;
+  onResetPassword?: (payload: {
+    phone: string;
+    newPassword: string;
+  }) => Promise<{ ok: boolean; error?: string; role?: 'rider' | 'captain' | 'admin' | 'owner' }>;
   onClearPendingView: () => void;
   onRefreshApprovalStatus?: () => Promise<void> | void;
   onOpenSupportForBlockedUser?: (user: {
@@ -116,6 +121,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   onCaptainLogin,
   onCaptainRegister,
   onStaffLogin,
+  onResetPassword,
   onClearPendingView,
   onRefreshApprovalStatus,
   onOpenSupportForBlockedUser,
@@ -179,6 +185,87 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [showStaffPwd, setShowStaffPwd] = useState(false);
   const [isSubmittingStaff, setIsSubmittingStaff] = useState(false);
   const [staffError, setStaffError] = useState<string | null>(null);
+
+  // Forgot Password Modal state
+  const [isForgotPwdOpen, setIsForgotPwdOpen] = useState(false);
+  const [forgotPhone, setForgotPhone] = useState('');
+  const [forgotNewPwd, setForgotNewPwd] = useState('');
+  const [forgotConfirmPwd, setForgotConfirmPwd] = useState('');
+  const [showForgotNewPwd, setShowForgotNewPwd] = useState(false);
+  const [showForgotConfirmPwd, setShowForgotConfirmPwd] = useState(false);
+  const [forgotError, setForgotError] = useState<string | null>(null);
+  const [forgotSuccessMsg, setForgotSuccessMsg] = useState<string | null>(null);
+  const [isResettingPwd, setIsResettingPwd] = useState(false);
+
+  const openForgotPasswordModal = (prefillPhone = '') => {
+    setForgotPhone(prefillPhone.trim());
+    setForgotNewPwd('');
+    setForgotConfirmPwd('');
+    setShowForgotNewPwd(false);
+    setShowForgotConfirmPwd(false);
+    setForgotError(null);
+    setForgotSuccessMsg(null);
+    setIsForgotPwdOpen(true);
+  };
+
+  const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalizedPhone = normalizePhoneInput(forgotPhone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      setForgotError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم يبدأ بـ 01.');
+      return;
+    }
+    if (forgotNewPwd.length < 6) {
+      setForgotError('يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.');
+      return;
+    }
+    if (forgotNewPwd !== forgotConfirmPwd) {
+      setForgotError('كلمة المرور الجديدة وتأكيدها غير متطابقتين.');
+      return;
+    }
+    if (!onResetPassword) {
+      setForgotError('خدمة استعادة كلمة المرور غير متاحة حالياً.');
+      return;
+    }
+
+    setForgotError(null);
+    setForgotSuccessMsg(null);
+    setIsResettingPwd(true);
+    const res = await onResetPassword({
+      phone: normalizedPhone,
+      newPassword: forgotNewPwd,
+    });
+    setIsResettingPwd(false);
+
+    if (!res.ok) {
+      setForgotError(res.error || 'تعذر تحديث كلمة المرور، يرجى التحقق من رقم الهاتف.');
+      return;
+    }
+
+    // Pre-fill login phone and align active tab with the account role
+    if (res.role === 'captain') {
+      setRoleTab('captain');
+      setCaptainMode('login');
+      setCaptainLoginPhone(normalizedPhone);
+      setCaptainLoginPwd('');
+      setCaptainLoginError(null);
+    } else if (res.role === 'admin' || res.role === 'owner') {
+      setRoleTab('staff');
+      setStaffPhone(normalizedPhone);
+      setStaffPassword('');
+      setStaffError(null);
+    } else {
+      setRoleTab('rider');
+      setRiderMode('login');
+      setRiderLoginPhone(normalizedPhone);
+      setRiderLoginPwd('');
+      setRiderError(null);
+    }
+
+    setForgotSuccessMsg(
+      'تم تعيين كلمة المرور الجديدة وحفظها بنجاح. يمكنك الآن تسجيل الدخول فوراً بكلمة المرور الجديدة.'
+    );
+  };
 
   const avatarGalleryInputRef = useRef<HTMLInputElement | null>(null);
   const avatarCameraInputRef = useRef<HTMLInputElement | null>(null);
@@ -911,6 +998,15 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             )}
                           </button>
                         </div>
+                        <div className="mt-2 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => openForgotPasswordModal(riderLoginPhone)}
+                            className="text-xs font-extrabold text-[#0F172A] hover:text-[#4D7805] underline underline-offset-4 cursor-pointer py-1"
+                          >
+                            نسيت كلمة المرور؟
+                          </button>
+                        </div>
                       </div>
 
                       {riderError && (
@@ -1182,6 +1278,15 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                             ) : (
                               <Eye className="w-4 h-4" />
                             )}
+                          </button>
+                        </div>
+                        <div className="mt-2 flex justify-end">
+                          <button
+                            type="button"
+                            onClick={() => openForgotPasswordModal(captainLoginPhone)}
+                            className="text-xs font-extrabold text-[#0F172A] hover:text-[#4D7805] underline underline-offset-4 cursor-pointer py-1"
+                          >
+                            نسيت كلمة المرور؟
                           </button>
                         </div>
                       </div>
@@ -1809,6 +1914,15 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                           )}
                         </button>
                       </div>
+                      <div className="mt-2 flex justify-end">
+                        <button
+                          type="button"
+                          onClick={() => openForgotPasswordModal(staffPhone)}
+                          className="text-xs font-extrabold text-[#0F172A] hover:text-[#4D7805] underline underline-offset-4 cursor-pointer py-1"
+                        >
+                          نسيت كلمة المرور؟
+                        </button>
+                      </div>
                     </div>
 
                     {staffError && (
@@ -1852,6 +1966,205 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       <footer className="py-5 px-4 text-center text-xs font-bold text-[#0B1220]/80">
         إدارة أحمد عبدالحميد
       </footer>
+
+      {isForgotPwdOpen && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0B1220]/70 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="forgot-password-title"
+          onClick={() => {
+            if (!isResettingPwd) setIsForgotPwdOpen(false);
+          }}
+        >
+          <div
+            dir="rtl"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-md rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+          >
+            <div className="bg-[#0F172A] px-5 py-4 flex items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+                  <KeyRound className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 id="forgot-password-title" className="text-sm sm:text-base font-black text-white">
+                    استعادة وتعيين كلمة المرور
+                  </h3>
+                  <p className="text-[11px] text-slate-300">
+                    أدخل رقم الموبايل المسجل لتعيين كلمة مرور جديدة
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                disabled={isResettingPwd}
+                onClick={() => setIsForgotPwdOpen(false)}
+                aria-label="إغلاق نافذة نسيت كلمة المرور"
+                className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 sm:p-6">
+              {forgotSuccessMsg ? (
+                <div className="space-y-4">
+                  <div className="p-4 rounded-2xl bg-lime-50 border border-[#B5F329] flex items-start gap-3">
+                    <CheckCircle2 className="w-5 h-5 text-[#4D7805] shrink-0 mt-0.5" />
+                    <div className="text-xs sm:text-sm font-bold text-[#0F172A] leading-relaxed">
+                      {forgotSuccessMsg}
+                    </div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setIsForgotPwdOpen(false)}
+                    className="w-full min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-sm shadow-lg shadow-[#B5F329]/25 cursor-pointer flex items-center justify-center gap-2"
+                  >
+                    <span>العودة لتسجيل الدخول</span>
+                    <ArrowLeft className="w-4 h-4" />
+                  </button>
+                </div>
+              ) : (
+                <form onSubmit={handleForgotPasswordSubmit} className="space-y-3.5">
+                  <div>
+                    <label
+                      htmlFor="forgot-phone-input"
+                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                    >
+                      رقم الهاتف المسجل
+                    </label>
+                    <input
+                      id="forgot-phone-input"
+                      type="tel"
+                      required
+                      value={forgotPhone}
+                      onChange={(e) => {
+                        setForgotPhone(e.target.value);
+                        setForgotError(null);
+                      }}
+                      placeholder="01012345678"
+                      dir="ltr"
+                      autoComplete="tel"
+                      className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                    />
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="forgot-new-password"
+                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                    >
+                      كلمة المرور الجديدة (6 أحرف على الأقل)
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="forgot-new-password"
+                        type={showForgotNewPwd ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={forgotNewPwd}
+                        onChange={(e) => {
+                          setForgotNewPwd(e.target.value);
+                          setForgotError(null);
+                        }}
+                        placeholder="••••••••"
+                        dir="ltr"
+                        autoComplete="new-password"
+                        className="w-full h-12 pl-11 pr-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowForgotNewPwd((v) => !v)}
+                        aria-label={showForgotNewPwd ? 'إخفاء كلمة المرور' : 'إظهار كلمة المرور'}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0F172A] cursor-pointer p-1"
+                      >
+                        {showForgotNewPwd ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="forgot-confirm-password"
+                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                    >
+                      تأكيد كلمة المرور الجديدة
+                    </label>
+                    <div className="relative">
+                      <input
+                        id="forgot-confirm-password"
+                        type={showForgotConfirmPwd ? 'text' : 'password'}
+                        required
+                        minLength={6}
+                        value={forgotConfirmPwd}
+                        onChange={(e) => {
+                          setForgotConfirmPwd(e.target.value);
+                          setForgotError(null);
+                        }}
+                        placeholder="••••••••"
+                        dir="ltr"
+                        autoComplete="new-password"
+                        className="w-full h-12 pl-11 pr-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => setShowForgotConfirmPwd((v) => !v)}
+                        aria-label={showForgotConfirmPwd ? 'إخفاء تأكيد كلمة المرور' : 'إظهار تأكيد كلمة المرور'}
+                        className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 hover:text-[#0F172A] cursor-pointer p-1"
+                      >
+                        {showForgotConfirmPwd ? (
+                          <EyeOff className="w-4 h-4" />
+                        ) : (
+                          <Eye className="w-4 h-4" />
+                        )}
+                      </button>
+                    </div>
+                  </div>
+
+                  {forgotError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                      {forgotError}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={isResettingPwd}
+                      className="flex-1 min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-sm shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      {isResettingPwd ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>جاري حفظ كلمة المرور...</span>
+                        </>
+                      ) : (
+                        <>
+                          <CheckCircle2 className="w-4 h-4" />
+                          <span>حفظ كلمة المرور الجديدة</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isResettingPwd}
+                      onClick={() => setIsForgotPwdOpen(false)}
+                      className="px-4 min-h-[48px] rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs cursor-pointer"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                </form>
+              )}
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   );
 };

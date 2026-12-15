@@ -118,6 +118,7 @@ import {
   syncInsertSupportMessage,
   syncMarkOrderMessagesRead,
   syncMarkSupportMessagesRead,
+  syncResetAccountPasswordByPhone,
   syncUpsertDriver,
   syncUpsertDriverLocation,
   syncUpsertOffers,
@@ -185,6 +186,7 @@ import {
   TripReceipt,
   TripScope,
   TripStatus,
+  UserAccountRole,
   VehicleType,
   WalletTransaction,
 } from './types';
@@ -2672,10 +2674,32 @@ export default function App() {
                 passengerOffers: mergedOffers,
               };
             });
-          } else if (remoteRide && isRideSearchExpired(remoteRide, nowMs)) {
-            if (!cancellingExpiredRideIdsRef.current.has(remoteRide.id)) {
+          } else if (remoteRide && (remoteRide.status === 'cancelled' || isRideSearchExpired(remoteRide, nowMs))) {
+            if (isRideSearchExpired(remoteRide, nowMs) && !cancellingExpiredRideIdsRef.current.has(remoteRide.id)) {
               cancellingExpiredRideIdsRef.current.add(remoteRide.id);
               void syncCancelExpiredPendingRideInSupabase(remoteRide.id);
+            }
+            const expiredSnapshot: RideRequest | null =
+              !manualCancelledRideIdsRef.current.has(remoteRide.id) &&
+              !remoteRide.assignedDriverId &&
+              isRideSearchExpired({ ...remoteRide, status: 'bidding' }, nowMs)
+                ? { ...remoteRide, status: 'cancelled' }
+                : null;
+            setState((prev) => ({
+              ...prev,
+              openRequests: prev.openRequests.filter((r) => r.id !== remoteRide.id),
+              passengerActiveRequest:
+                prev.passengerActiveRequest?.id === remoteRide.id
+                  ? null
+                  : prev.passengerActiveRequest,
+            }));
+            if (expiredSnapshot) {
+              persistExpiredPassengerRequest(expiredSnapshot);
+              try {
+                localStorage.removeItem(LAST_RIDER_ORDER_ID_KEY);
+              } catch {
+                // ignore storage errors
+              }
             }
           }
         }
@@ -4692,6 +4716,58 @@ export default function App() {
     return { ok: true };
   };
 
+  const handleResetPassword = async (payload: {
+    phone: string;
+    newPassword: string;
+  }): Promise<{ ok: boolean; error?: string; role?: UserAccountRole }> => {
+    const normalizedPhone = normalizePhoneInput(payload.phone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
+    }
+    if (!payload.newPassword || payload.newPassword.length < 6) {
+      return { ok: false, error: 'يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.' };
+    }
+
+    const res = await syncResetAccountPasswordByPhone(normalizedPhone, payload.newPassword);
+    if (!res.ok || !res.account || !res.salted) {
+      return {
+        ok: false,
+        error:
+          res.error ||
+          'رقم الهاتف غير مسجل في جدول الحسابات أو تعذر تحديث كلمة المرور.',
+      };
+    }
+
+    const updatedAcc = res.account;
+    const { salt, hash, encoded } = res.salted;
+    if (updatedAcc.role === 'owner') {
+      syncStoredOwnerCredentialFromAccount(updatedAcc);
+    }
+
+    setState((prev) => ({
+      ...prev,
+      accounts: ensureOwnerAccountPresent(upsertById(prev.accounts, updatedAcc, true)),
+      riders: prev.riders.map((r) =>
+        normalizePhoneInput(r.phone) === normalizedPhone
+          ? { ...r, passwordSalt: salt, passwordHash: hash, password: encoded }
+          : r
+      ),
+      drivers: prev.drivers.map((d) =>
+        normalizePhoneInput(d.phone) === normalizedPhone
+          ? { ...d, passwordSalt: salt, passwordHash: hash, password: encoded }
+          : d
+      ),
+      staffList: prev.staffList.map((s) =>
+        normalizePhoneInput(s.phone || s.staffCode) === normalizedPhone
+          ? { ...s, passwordSalt: salt, passwordHash: hash, password: encoded }
+          : s
+      ),
+    }));
+
+    showToast('تم تحديث كلمة المرور بنجاح، يمكنك تسجيل الدخول الآن');
+    return { ok: true, role: updatedAcc.role };
+  };
+
   const handleToggleStaffActive = async (
     staffId: string
   ): Promise<{ ok: boolean; error?: string }> => {
@@ -5368,7 +5444,16 @@ export default function App() {
       return;
     }
 
+    if (isRideSearchExpired(currentReq)) {
+      showToast('انتهت مهلة البحث لهذا الطلب (10 دقائق) — يرجى إنشاء طلب جديد.');
+      return;
+    }
+
     if (assignedDriver) {
+      if (!isCaptainApproved(assignedDriver, state.accounts)) {
+        showToast('حساب هذا الكابتن غير مفعل حالياً — يمكنك اختيار عرض كابتن آخر.');
+        return;
+      }
       const drvSyncRes = await syncUpsertDriver(
         assignedDriver,
         schemaHintsRef.current.driversCamel
@@ -7146,6 +7231,10 @@ export default function App() {
     ) {
       if (!isCaptainApproved(driver, state.accounts)) {
         showToast('حسابك لم يُعتمد من الإدارة بعد ولا يمكنك قبول الطلبات.');
+      } else if (isDriverWalletBlocked(driver.walletBalance, state.settings.minWalletLimit)) {
+        showToast(
+          `رصيد محفظتك (${driver.walletBalance} ج.م) أقل من الحد الأدنى المسموح (${state.settings.minWalletLimit} ج.م) — يرجى شحن المحفظة أولاً.`
+        );
       } else if (isRideSearchExpired(req)) {
         showToast('انتهت مهلة البحث لهذا الطلب (10 دقائق).');
       }
@@ -7305,6 +7394,10 @@ export default function App() {
     ) {
       if (!isCaptainApproved(driver, state.accounts)) {
         showToast('حسابك لم يُعتمد من الإدارة بعد ولا يمكنك تقديم عروض أسعار.');
+      } else if (isDriverWalletBlocked(driver.walletBalance, state.settings.minWalletLimit)) {
+        showToast(
+          `رصيد محفظتك (${driver.walletBalance} ج.م) أقل من الحد الأدنى المسموح (${state.settings.minWalletLimit} ج.م) — يرجى شحن المحفظة أولاً.`
+        );
       } else if (isRideSearchExpired(req)) {
         showToast('انتهت مهلة البحث لهذا الطلب (10 دقائق).');
       }
@@ -9271,6 +9364,7 @@ export default function App() {
           onCaptainLogin={handleCaptainLogin}
           onCaptainRegister={handleCaptainQuickRegister}
           onStaffLogin={handleStaffLogin}
+          onResetPassword={handleResetPassword}
           onClearPendingView={handleClearPendingView}
           onRefreshApprovalStatus={async () => {
             await hydrateFromSupabase(true);
