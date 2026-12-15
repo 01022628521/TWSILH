@@ -14,6 +14,7 @@ import {
   FeePayer,
   OrderMessage,
   OrderPaymentMethod,
+  PasswordResetRequest,
   PenaltyReasonType,
   PlatformSettings,
   PricingVehicleKey,
@@ -1527,6 +1528,10 @@ export const SUPPORT_MSG_ADMIN_PREFIX = 'sup_ma:';
 export const CAPTAIN_DOCS_PREFIX = 'cap_docs:';
 export const CAPTAIN_LOCATION_PREFIX = 'cap_loc:';
 export const RIDE_GEO_PREFIX = 'ride_geo:';
+export const PWD_RESET_PREFIX = 'pwd_reset:';
+export const TERMS_CONSENT_PREFIX = 'terms_consent:';
+export const TAWSELA_TERMS_VERSION = '2026-v1';
+export const PASSWORD_RESET_OTP_TTL_MS = 10 * 60 * 1000;
 
 export function isCaptainDocsRowId(id: unknown): boolean {
   return typeof id === 'string' && id.startsWith(CAPTAIN_DOCS_PREFIX);
@@ -1538,6 +1543,14 @@ export function isCaptainLocationRowId(id: unknown): boolean {
 
 export function isRideGeoRowId(id: unknown): boolean {
   return typeof id === 'string' && id.startsWith(RIDE_GEO_PREFIX);
+}
+
+export function isPasswordResetRowId(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith(PWD_RESET_PREFIX);
+}
+
+export function isTermsConsentRowId(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith(TERMS_CONSENT_PREFIX);
 }
 
 export function isPlatformChatRowId(id: unknown): boolean {
@@ -1761,6 +1774,115 @@ export function mergeRideGeoIntoRide(
     dropoffLat: ride.dropoffLat ?? geo.dropoffLat,
     dropoffLng: ride.dropoffLng ?? geo.dropoffLng,
     dropoffZoneId: ride.dropoffZoneId || geo.dropoffZoneId,
+  };
+}
+
+export interface PasswordResetOtpPayload {
+  v: 1;
+  kind: 'pwd_reset';
+  phone: string;
+  fullName: string;
+  role: UserAccountRole;
+  otpCode: string;
+  createdAt: string;
+  expiresAt: string;
+  consumed?: boolean;
+}
+
+export function generateNumericOtpCode(digits = 6): string {
+  const safeDigits = Math.max(4, Math.min(8, Math.floor(digits)));
+  const min = Math.pow(10, safeDigits - 1);
+  const span = 9 * min;
+  if (typeof crypto !== 'undefined' && typeof crypto.getRandomValues === 'function') {
+    const arr = new Uint32Array(1);
+    crypto.getRandomValues(arr);
+    return String(min + (arr[0] % span));
+  }
+  return String(min + Math.floor(Math.random() * span));
+}
+
+export function isPasswordResetExpired(
+  req: Pick<PasswordResetRequest, 'expiresAt' | 'consumed'>,
+  nowMs = Date.now()
+): boolean {
+  if (req.consumed) return true;
+  const expMs = Date.parse(req.expiresAt || '');
+  if (!Number.isFinite(expMs)) return true;
+  return nowMs > expMs;
+}
+
+export function parsePasswordResetRequestsFromSettingsRows(
+  rows: RowRecord[],
+  nowMs = Date.now()
+): PasswordResetRequest[] {
+  const byPhone = new Map<string, PasswordResetRequest>();
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (!isPasswordResetRowId(id)) continue;
+    const parsed = safeParseCollectionJson<PasswordResetOtpPayload>(row);
+    if (!parsed || parsed.kind !== 'pwd_reset' || !parsed.otpCode) continue;
+    const phone = normalizePhoneInput(parsed.phone || id.slice(PWD_RESET_PREFIX.length));
+    if (!phone) continue;
+    const item: PasswordResetRequest = {
+      id,
+      phone,
+      fullName: parsed.fullName || 'مستخدم TAWSELA',
+      role: parsed.role || 'rider',
+      otpCode: String(parsed.otpCode).trim(),
+      createdAt: parsed.createdAt || new Date(nowMs).toISOString(),
+      expiresAt: parsed.expiresAt || '',
+      consumed: Boolean(parsed.consumed),
+    };
+    if (isPasswordResetExpired(item, nowMs)) continue;
+    byPhone.set(phone, item);
+  }
+  return Array.from(byPhone.values()).sort(
+    (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+  );
+}
+
+export interface TermsConsentPayload {
+  v: 1;
+  kind: 'terms_consent';
+  phone: string;
+  role: UserAccountRole;
+  fullName?: string;
+  termsAccepted: boolean;
+  termsAcceptedAt: string;
+  termsVersion: string;
+}
+
+export function parseTermsConsentFromSettingsRows(
+  rows: RowRecord[]
+): Map<string, TermsConsentPayload> {
+  const map = new Map<string, TermsConsentPayload>();
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (!isTermsConsentRowId(id)) continue;
+    const parsed = safeParseCollectionJson<TermsConsentPayload>(row);
+    if (!parsed || parsed.kind !== 'terms_consent' || !parsed.termsAccepted) continue;
+    const phone = normalizePhoneInput(parsed.phone || id.slice(TERMS_CONSENT_PREFIX.length));
+    if (!phone) continue;
+    map.set(phone, {
+      ...parsed,
+      phone,
+    });
+  }
+  return map;
+}
+
+export function mergeTermsConsentIntoAccount(
+  account: RegisteredAccount,
+  consentMap: Map<string, TermsConsentPayload>
+): RegisteredAccount {
+  const normPhone = normalizePhoneInput(account.phone);
+  const consent = normPhone ? consentMap.get(normPhone) : undefined;
+  if (!consent) return account;
+  return {
+    ...account,
+    termsAccepted: Boolean(consent.termsAccepted),
+    termsAcceptedAt: consent.termsAcceptedAt || account.termsAcceptedAt,
+    termsVersion: consent.termsVersion || account.termsVersion,
   };
 }
 
@@ -2009,7 +2131,9 @@ export function mergePlatformSettingsRows(rows: RowRecord[]): {
         !isPlatformChatRowId(r.id) &&
         !isCaptainDocsRowId(r.id) &&
         !isCaptainLocationRowId(r.id) &&
-        !isRideGeoRowId(r.id)
+        !isRideGeoRowId(r.id) &&
+        !isPasswordResetRowId(r.id) &&
+        !isTermsConsentRowId(r.id)
     ) ||
     null;
 
@@ -2050,7 +2174,9 @@ export function mapSettingsToRow(
     isPlatformChatRowId(id) ||
     isCaptainDocsRowId(id) ||
     isCaptainLocationRowId(id) ||
-    isRideGeoRowId(id)
+    isRideGeoRowId(id) ||
+    isPasswordResetRowId(id) ||
+    isTermsConsentRowId(id)
       ? 'default'
       : String(id);
   const dbModel = settings.revenueModel === 'subscription' ? 'subscription' : 'commission';
@@ -2571,6 +2697,358 @@ export async function syncResetAccountPasswordByPhone(
   }
 }
 
+async function findAccountRowInSupabaseByPhone(
+  normalizedPhone: string
+): Promise<{ row: RowRecord | null; error?: string }> {
+  if (!supabase) {
+    return {
+      row: null,
+      error: 'تعذر الاتصال بقاعدة البيانات حالياً، يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+    };
+  }
+  const { data: exactRow, error: exactErr } = await supabase
+    .from('accounts')
+    .select('*')
+    .eq('phone', normalizedPhone)
+    .limit(1)
+    .maybeSingle();
+
+  if (exactErr) {
+    notifySupabaseSyncFailure('التحقق من رقم الهاتف في الحسابات', exactErr);
+    return { row: null, error: formatSupabaseErrorReason(exactErr) };
+  }
+  if (exactRow) {
+    return { row: exactRow as RowRecord };
+  }
+
+  // Fallback: scan accounts table in case legacy phone formatting had spaces/+20
+  const { data: allRows, error: listErr } = await supabase
+    .from('accounts')
+    .select('*')
+    .limit(1000);
+  if (listErr) {
+    notifySupabaseSyncFailure('التحقق من رقم الهاتف في الحسابات', listErr);
+    return { row: null, error: formatSupabaseErrorReason(listErr) };
+  }
+  const matched = ((allRows || []) as RowRecord[]).find(
+    (r) => normalizePhoneInput(pickStr(r, ['phone'], '')) === normalizedPhone
+  );
+  return { row: matched || null };
+}
+
+export async function deletePasswordResetOtpRow(normalizedPhone: string): Promise<void> {
+  if (!supabase || !normalizedPhone) return;
+  const rowId = `${PWD_RESET_PREFIX}${normalizedPhone}`;
+  try {
+    await supabase.from('platform_settings').delete().eq('id', rowId);
+  } catch {
+    // non-fatal cleanup
+  }
+}
+
+export async function syncRequestPasswordResetOtp(phone: string): Promise<{
+  ok: boolean;
+  error?: string;
+  request?: PasswordResetRequest;
+}> {
+  const normalizedPhone = normalizePhoneInput(phone);
+  if (!isValidEgyptPhone(normalizedPhone)) {
+    return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
+  }
+  if (!supabase) {
+    return {
+      ok: false,
+      error: 'تعذر الاتصال بقاعدة البيانات حالياً، يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+    };
+  }
+
+  try {
+    const lookup = await findAccountRowInSupabaseByPhone(normalizedPhone);
+    if (lookup.error) {
+      return { ok: false, error: lookup.error };
+    }
+    if (!lookup.row) {
+      return {
+        ok: false,
+        error: 'هذا الرقم غير مسجل',
+      };
+    }
+
+    const account = mapRowToUserAccount(lookup.row);
+    const otpCode = generateNumericOtpCode(6);
+    const nowMs = Date.now();
+    const createdAt = new Date(nowMs).toISOString();
+    const expiresAt = new Date(nowMs + PASSWORD_RESET_OTP_TTL_MS).toISOString();
+    const rowId = `${PWD_RESET_PREFIX}${normalizedPhone}`;
+    const payload: PasswordResetOtpPayload = {
+      v: 1,
+      kind: 'pwd_reset',
+      phone: normalizedPhone,
+      fullName: account.fullName || 'مستخدم TAWSELA',
+      role: account.role,
+      otpCode,
+      createdAt,
+      expiresAt,
+      consumed: false,
+    };
+
+    const saved = await upsertPlatformSettingsJsonRow(
+      rowId,
+      payload,
+      'حفظ طلب استعادة كلمة المرور'
+    );
+    if (!saved) {
+      return {
+        ok: false,
+        error: 'تعذر حفظ طلب استعادة كلمة المرور في قاعدة البيانات، حاول مرة أخرى.',
+      };
+    }
+
+    return {
+      ok: true,
+      request: {
+        id: rowId,
+        phone: normalizedPhone,
+        fullName: payload.fullName,
+        role: payload.role,
+        otpCode,
+        createdAt,
+        expiresAt,
+        consumed: false,
+      },
+    };
+  } catch (err) {
+    notifySupabaseSyncFailure('طلب كود استعادة كلمة المرور', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
+  }
+}
+
+export async function syncVerifyPasswordResetOtp(
+  phone: string,
+  otpCode: string
+): Promise<{
+  ok: boolean;
+  error?: string;
+  request?: PasswordResetRequest;
+}> {
+  const normalizedPhone = normalizePhoneInput(phone);
+  const cleanCode = otpCode.trim();
+  if (!isValidEgyptPhone(normalizedPhone)) {
+    return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
+  }
+  if (!/^\d{4,8}$/.test(cleanCode)) {
+    return { ok: false, error: 'يرجى إدخال كود التأكيد الرقمي المرسل إليك.' };
+  }
+  if (!supabase) {
+    return {
+      ok: false,
+      error: 'تعذر الاتصال بقاعدة البيانات حالياً، يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+    };
+  }
+
+  const rowId = `${PWD_RESET_PREFIX}${normalizedPhone}`;
+  try {
+    const { data, error } = await supabase
+      .from('platform_settings')
+      .select('id,collection_phone')
+      .eq('id', rowId)
+      .maybeSingle();
+
+    if (error) {
+      notifySupabaseSyncFailure('التحقق من كود استعادة كلمة المرور', error);
+      return { ok: false, error: formatSupabaseErrorReason(error) };
+    }
+    if (!data) {
+      return {
+        ok: false,
+        error: 'لا يوجد طلب استعادة كلمة مرور نشط لهذا الرقم أو انتهت صلاحية الكود.',
+      };
+    }
+
+    const parsed = safeParseCollectionJson<PasswordResetOtpPayload>(data as RowRecord);
+    if (!parsed || parsed.kind !== 'pwd_reset' || !parsed.otpCode) {
+      await deletePasswordResetOtpRow(normalizedPhone);
+      return { ok: false, error: 'بيانات كود التأكيد غير صالحة، يرجى طلب كود جديد.' };
+    }
+
+    const record: PasswordResetRequest = {
+      id: rowId,
+      phone: normalizedPhone,
+      fullName: parsed.fullName || 'مستخدم TAWSELA',
+      role: parsed.role || 'rider',
+      otpCode: String(parsed.otpCode).trim(),
+      createdAt: parsed.createdAt || '',
+      expiresAt: parsed.expiresAt || '',
+      consumed: Boolean(parsed.consumed),
+    };
+
+    if (isPasswordResetExpired(record, Date.now())) {
+      await deletePasswordResetOtpRow(normalizedPhone);
+      return {
+        ok: false,
+        error: 'انتهت صلاحية كود التأكيد (10 دقائق)، يرجى طلب كود جديد.',
+      };
+    }
+
+    if (record.otpCode !== cleanCode) {
+      return {
+        ok: false,
+        error: 'كود التأكيد غير صحيح، يرجى مراجعة الرسالة والمحاولة مرة أخرى.',
+      };
+    }
+
+    return { ok: true, request: record };
+  } catch (err) {
+    notifySupabaseSyncFailure('التحقق من كود استعادة كلمة المرور', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
+  }
+}
+
+export async function syncCompletePasswordResetWithOtp(
+  phone: string,
+  otpCode: string,
+  newPassword: string
+): Promise<{
+  ok: boolean;
+  error?: string;
+  account?: RegisteredAccount;
+  salted?: { salt: string; hash: string; encoded: string };
+}> {
+  const normalizedPhone = normalizePhoneInput(phone);
+  if (!newPassword || newPassword.length < 6) {
+    return { ok: false, error: 'يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.' };
+  }
+
+  const verifyRes = await syncVerifyPasswordResetOtp(normalizedPhone, otpCode);
+  if (!verifyRes.ok) {
+    return { ok: false, error: verifyRes.error };
+  }
+  if (!supabase) {
+    return {
+      ok: false,
+      error: 'تعذر الاتصال بقاعدة البيانات حالياً، يرجى التحقق من الاتصال والمحاولة مرة أخرى.',
+    };
+  }
+
+  let salted: { salt: string; hash: string; encoded: string };
+  try {
+    salted = await formatPbkdf2Record(newPassword);
+  } catch (err) {
+    return {
+      ok: false,
+      error: err instanceof Error ? err.message : 'تعذر تشفير كلمة المرور الجديدة بأمان.',
+    };
+  }
+
+  try {
+    const lookup = await findAccountRowInSupabaseByPhone(normalizedPhone);
+    if (lookup.error) {
+      return { ok: false, error: lookup.error };
+    }
+    if (!lookup.row) {
+      return { ok: false, error: 'هذا الرقم غير مسجل' };
+    }
+
+    const patch = buildAccountPasswordResetPatch(salted.encoded);
+    const { data: updatedRow, error: updateErr } = await supabase
+      .from('accounts')
+      .update(patch)
+      .eq('id', lookup.row.id)
+      .select('*')
+      .single();
+
+    if (updateErr) {
+      notifySupabaseSyncFailure('تحديث كلمة المرور في الحسابات', updateErr);
+      return { ok: false, error: formatSupabaseErrorReason(updateErr) };
+    }
+
+    const updatedAccount = mapRowToUserAccount(
+      (updatedRow || { ...lookup.row, password: salted.encoded }) as RowRecord
+    );
+
+    // Best-effort secondary role table sync (password only)
+    try {
+      if (updatedAccount.role === 'rider') {
+        await supabase
+          .from('riders')
+          .update({ password: salted.encoded })
+          .eq('phone', normalizedPhone);
+      } else if (updatedAccount.role === 'captain') {
+        await supabase
+          .from('drivers')
+          .update({ password: salted.encoded })
+          .eq('phone', normalizedPhone);
+      } else if (updatedAccount.role === 'admin' || updatedAccount.role === 'owner') {
+        await supabase
+          .from('staff')
+          .update({ password: salted.encoded })
+          .eq('phone', normalizedPhone);
+      }
+    } catch {
+      // Secondary table sync is best-effort
+    }
+
+    // Immediately consume & delete OTP so it cannot be reused and vanishes from Admin Dashboard
+    await deletePasswordResetOtpRow(normalizedPhone);
+    notifySupabaseSyncSuccess('تحديث كلمة المرور بكود التأكيد');
+    return {
+      ok: true,
+      account: updatedAccount,
+      salted,
+    };
+  } catch (err) {
+    notifySupabaseSyncFailure('تحديث كلمة المرور بكود التأكيد', err);
+    return { ok: false, error: formatSupabaseErrorReason(err) };
+  }
+}
+
+export async function syncUpsertTermsConsent(params: {
+  phone: string;
+  role: UserAccountRole;
+  fullName?: string;
+  acceptedAt?: string;
+}): Promise<{ ok: boolean; acceptedAt: string; version: string }> {
+  const normalizedPhone = normalizePhoneInput(params.phone);
+  const acceptedAt = params.acceptedAt || new Date().toISOString();
+  const version = TAWSELA_TERMS_VERSION;
+  if (!normalizedPhone) {
+    return { ok: false, acceptedAt, version };
+  }
+
+  const payload: TermsConsentPayload = {
+    v: 1,
+    kind: 'terms_consent',
+    phone: normalizedPhone,
+    role: params.role,
+    fullName: params.fullName?.trim() || undefined,
+    termsAccepted: true,
+    termsAcceptedAt: acceptedAt,
+    termsVersion: version,
+  };
+
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem('twsila_terms_consent_v1');
+      const map = raw ? (JSON.parse(raw) as Record<string, TermsConsentPayload>) : {};
+      map[normalizedPhone] = payload;
+      localStorage.setItem('twsila_terms_consent_v1', JSON.stringify(map));
+    } catch {
+      // ignore localStorage failure
+    }
+  }
+
+  if (!supabase) {
+    return { ok: false, acceptedAt, version };
+  }
+  const rowId = `${TERMS_CONSENT_PREFIX}${normalizedPhone}`;
+  const saved = await upsertPlatformSettingsJsonRow(
+    rowId,
+    payload,
+    'توثيق الموافقة على الشروط والأحكام'
+  );
+  return { ok: saved, acceptedAt, version };
+}
+
 export async function syncDeleteUserAccount(
   accountId: string,
   phone?: string
@@ -2979,6 +3457,7 @@ export interface SupabaseFetchResult {
   riderComplaints: RiderComplaint[];
   supportThreads: SupportThread[];
   supportMessages: SupportMessage[];
+  passwordResetRequests: PasswordResetRequest[];
   settings: PlatformSettings | null;
   schemaHints: SupabaseSchemaHints;
 }
@@ -3014,6 +3493,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       riderComplaints: [],
       supportThreads: [],
       supportMessages: [],
+      passwordResetRequests: [],
       settings: null,
       schemaHints: hints,
     };
@@ -3106,6 +3586,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
         riderComplaints: [],
         supportThreads: [],
         supportMessages: [],
+        passwordResetRequests: [],
         settings: null,
         schemaHints: hints,
       };
@@ -3117,13 +3598,17 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     const staffRows = (staffRes.data || []) as RowRecord[];
     const staffList = staffRows.map(mapRowToStaff);
 
-    const userAccountRows = (accountsRes.data || []) as RowRecord[];
-    const userAccounts = userAccountRows.map(mapRowToUserAccount);
-
     const settingsRows = (settingsRes.data || []) as RowRecord[];
     const captainDocsMap = parseCaptainDocsFromSettingsRows(settingsRows);
     const captainLocationsMap = parseCaptainLocationsFromSettingsRows(settingsRows);
     const rideGeoMap = parseRideGeoFromSettingsRows(settingsRows);
+    const passwordResetRequests = parsePasswordResetRequestsFromSettingsRows(settingsRows);
+    const termsConsentMap = parseTermsConsentFromSettingsRows(settingsRows);
+
+    const userAccountRows = (accountsRes.data || []) as RowRecord[];
+    const userAccounts = userAccountRows
+      .map(mapRowToUserAccount)
+      .map((acc) => mergeTermsConsentIntoAccount(acc, termsConsentMap));
 
     const driverRows = (driversRes.data || []) as RowRecord[];
     if (driverRows[0] && 'walletBalance' in driverRows[0]) hints.driversCamel = true;
@@ -3246,6 +3731,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       riderComplaints,
       supportThreads,
       supportMessages,
+      passwordResetRequests,
       settings,
       schemaHints: hints,
     };
@@ -3269,6 +3755,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       riderComplaints: [],
       supportThreads: [],
       supportMessages: [],
+      passwordResetRequests: [],
       settings: null,
       schemaHints: hints,
     };
@@ -4106,6 +4593,7 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
   orderMessages: OrderMessage[];
   supportThreads: SupportThread[];
   supportMessages: SupportMessage[];
+  passwordResetRequests: PasswordResetRequest[];
 }> {
   if (!supabase) {
     return {
@@ -4113,6 +4601,7 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
       orderMessages: [],
       supportThreads: [],
       supportMessages: [],
+      passwordResetRequests: [],
     };
   }
   try {
@@ -4123,16 +4612,19 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
         orderMessages: [],
         supportThreads: [],
         supportMessages: [],
+        passwordResetRequests: [],
       };
     }
     const rows = (data || []) as RowRecord[];
     const orderMessages = parseOrderChatRowsFromSettings(rows);
     const { supportThreads, supportMessages } = parseSupportFromSettingsRows(rows);
+    const passwordResetRequests = parsePasswordResetRequestsFromSettingsRows(rows);
     return {
       ok: true,
       orderMessages,
       supportThreads,
       supportMessages,
+      passwordResetRequests,
     };
   } catch {
     return {
@@ -4140,6 +4632,7 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
       orderMessages: [],
       supportThreads: [],
       supportMessages: [],
+      passwordResetRequests: [],
     };
   }
 }

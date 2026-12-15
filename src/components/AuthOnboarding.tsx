@@ -10,6 +10,7 @@ import {
   Eye,
   EyeOff,
   FileImage,
+  FileText,
   Headphones,
   ImagePlus,
   KeyRound,
@@ -60,16 +61,19 @@ interface AuthOnboardingProps {
   onRiderLogin: (payload: {
     phone: string;
     password: string;
+    termsAccepted?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   onRiderRegister: (payload: {
     name: string;
     phone: string;
     password: string;
     centerName?: string;
+    termsAccepted?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   onCaptainLogin: (payload: {
     phone: string;
     password: string;
+    termsAccepted?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   onCaptainRegister: (payload: {
     name: string;
@@ -87,13 +91,20 @@ interface AuthOnboardingProps {
     idBackFileName?: string;
     licenseDocUrl?: string;
     licenseFileName?: string;
+    termsAccepted?: boolean;
   }) => Promise<{ ok: boolean; error?: string }>;
   onStaffLogin: (payload: {
     phone: string;
     password: string;
   }) => Promise<{ ok: boolean; error?: string }>;
-  onResetPassword?: (payload: {
+  onRequestPasswordResetOtp?: (phone: string) => Promise<{ ok: boolean; error?: string }>;
+  onVerifyPasswordResetOtp?: (
+    phone: string,
+    otpCode: string
+  ) => Promise<{ ok: boolean; error?: string }>;
+  onCompletePasswordResetWithOtp?: (payload: {
     phone: string;
+    otpCode: string;
     newPassword: string;
   }) => Promise<{ ok: boolean; error?: string; role?: 'rider' | 'captain' | 'admin' | 'owner' }>;
   onClearPendingView: () => void;
@@ -121,7 +132,9 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   onCaptainLogin,
   onCaptainRegister,
   onStaffLogin,
-  onResetPassword,
+  onRequestPasswordResetOtp,
+  onVerifyPasswordResetOtp,
+  onCompletePasswordResetWithOtp,
   onClearPendingView,
   onRefreshApprovalStatus,
   onOpenSupportForBlockedUser,
@@ -186,9 +199,41 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [isSubmittingStaff, setIsSubmittingStaff] = useState(false);
   const [staffError, setStaffError] = useState<string | null>(null);
 
-  // Forgot Password Modal state
+  // Mandatory Terms & Conditions + Disclaimer consent state (Rider & Captain Login/Register)
+  const [riderLoginTermsAccepted, setRiderLoginTermsAccepted] = useState(false);
+  const [riderRegTermsAccepted, setRiderRegTermsAccepted] = useState(false);
+  const [captainLoginTermsAccepted, setCaptainLoginTermsAccepted] = useState(false);
+  const [captainRegTermsAccepted, setCaptainRegTermsAccepted] = useState(false);
+  const [termsModalSource, setTermsModalSource] = useState<
+    'rider_login' | 'rider_register' | 'captain_login' | 'captain_register' | null
+  >(null);
+
+  const TERMS_CONSENT_REQUIRED_MSG =
+    'يجب الموافقة على الشروط والأحكام وإخلاء المسؤولية للمتابعة';
+
+  const handleAcceptTermsFromModal = () => {
+    if (termsModalSource === 'rider_login') {
+      setRiderLoginTermsAccepted(true);
+      setRiderError((prev) => (prev === TERMS_CONSENT_REQUIRED_MSG ? null : prev));
+    } else if (termsModalSource === 'rider_register') {
+      setRiderRegTermsAccepted(true);
+      setRiderError((prev) => (prev === TERMS_CONSENT_REQUIRED_MSG ? null : prev));
+    } else if (termsModalSource === 'captain_login') {
+      setCaptainLoginTermsAccepted(true);
+      setCaptainLoginError((prev) => (prev === TERMS_CONSENT_REQUIRED_MSG ? null : prev));
+    } else if (termsModalSource === 'captain_register') {
+      setCaptainRegTermsAccepted(true);
+      setCaptainRegError((prev) => (prev === TERMS_CONSENT_REQUIRED_MSG ? null : prev));
+    }
+    setTermsModalSource(null);
+  };
+
+  // Forgot Password Modal state (3-step WhatsApp OTP flow)
   const [isForgotPwdOpen, setIsForgotPwdOpen] = useState(false);
+  const [forgotStep, setForgotStep] = useState<'phone' | 'otp' | 'new_password' | 'done'>('phone');
   const [forgotPhone, setForgotPhone] = useState('');
+  const [forgotOtpCode, setForgotOtpCode] = useState('');
+  const [forgotInfoMsg, setForgotInfoMsg] = useState<string | null>(null);
   const [forgotNewPwd, setForgotNewPwd] = useState('');
   const [forgotConfirmPwd, setForgotConfirmPwd] = useState('');
   const [showForgotNewPwd, setShowForgotNewPwd] = useState(false);
@@ -198,7 +243,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [isResettingPwd, setIsResettingPwd] = useState(false);
 
   const openForgotPasswordModal = (prefillPhone = '') => {
+    setForgotStep('phone');
     setForgotPhone(prefillPhone.trim());
+    setForgotOtpCode('');
+    setForgotInfoMsg(null);
     setForgotNewPwd('');
     setForgotConfirmPwd('');
     setShowForgotNewPwd(false);
@@ -208,13 +256,67 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     setIsForgotPwdOpen(true);
   };
 
-  const handleForgotPasswordSubmit = async (e: React.FormEvent) => {
+  const handleRequestOtpSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const normalizedPhone = normalizePhoneInput(forgotPhone);
     if (!isValidEgyptPhone(normalizedPhone)) {
       setForgotError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم يبدأ بـ 01.');
       return;
     }
+    if (!onRequestPasswordResetOtp) {
+      setForgotError('خدمة استعادة كلمة المرور غير متاحة حالياً.');
+      return;
+    }
+
+    setForgotError(null);
+    setIsResettingPwd(true);
+    const res = await onRequestPasswordResetOtp(normalizedPhone);
+    setIsResettingPwd(false);
+
+    if (!res.ok) {
+      setForgotError(res.error || 'هذا الرقم غير مسجل');
+      return;
+    }
+
+    setForgotPhone(normalizedPhone);
+    setForgotOtpCode('');
+    setForgotInfoMsg('تم إرسال طلب استعادة كلمة المرور للإدارة، ستصلك رسالة بالكود على واتساب');
+    setForgotStep('otp');
+  };
+
+  const handleVerifyOtpSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const cleanOtp = forgotOtpCode.trim().replace(/[٠-٩]/g, (d) =>
+      String('٠١٢٣٤٥٦٧٨٩'.indexOf(d))
+    );
+    if (!/^\d{4,8}$/.test(cleanOtp)) {
+      setForgotError('يرجى إدخال كود التأكيد الرقمي المرسل لك عبر واتساب.');
+      return;
+    }
+    if (!onVerifyPasswordResetOtp) {
+      setForgotError('خدمة التحقق من الكود غير متاحة حالياً.');
+      return;
+    }
+
+    setForgotError(null);
+    setIsResettingPwd(true);
+    const res = await onVerifyPasswordResetOtp(forgotPhone, cleanOtp);
+    setIsResettingPwd(false);
+
+    if (!res.ok) {
+      setForgotError(res.error || 'كود التأكيد غير صحيح أو منتهي الصلاحية.');
+      return;
+    }
+
+    setForgotOtpCode(cleanOtp);
+    setForgotNewPwd('');
+    setForgotConfirmPwd('');
+    setForgotStep('new_password');
+  };
+
+  const handleCompleteOtpPasswordSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const normalizedPhone = normalizePhoneInput(forgotPhone);
     if (forgotNewPwd.length < 6) {
       setForgotError('يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.');
       return;
@@ -223,26 +325,25 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       setForgotError('كلمة المرور الجديدة وتأكيدها غير متطابقتين.');
       return;
     }
-    if (!onResetPassword) {
+    if (!onCompletePasswordResetWithOtp) {
       setForgotError('خدمة استعادة كلمة المرور غير متاحة حالياً.');
       return;
     }
 
     setForgotError(null);
-    setForgotSuccessMsg(null);
     setIsResettingPwd(true);
-    const res = await onResetPassword({
+    const res = await onCompletePasswordResetWithOtp({
       phone: normalizedPhone,
+      otpCode: forgotOtpCode.trim(),
       newPassword: forgotNewPwd,
     });
     setIsResettingPwd(false);
 
     if (!res.ok) {
-      setForgotError(res.error || 'تعذر تحديث كلمة المرور، يرجى التحقق من رقم الهاتف.');
+      setForgotError(res.error || 'تعذر تحديث كلمة المرور، يرجى المحاولة مرة أخرى.');
       return;
     }
 
-    // Pre-fill login phone and align active tab with the account role
     if (res.role === 'captain') {
       setRoleTab('captain');
       setCaptainMode('login');
@@ -265,6 +366,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     setForgotSuccessMsg(
       'تم تعيين كلمة المرور الجديدة وحفظها بنجاح. يمكنك الآن تسجيل الدخول فوراً بكلمة المرور الجديدة.'
     );
+    setForgotStep('done');
   };
 
   const avatarGalleryInputRef = useRef<HTMLInputElement | null>(null);
@@ -272,6 +374,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
   const handleRiderLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!riderLoginTermsAccepted) {
+      setRiderError(TERMS_CONSENT_REQUIRED_MSG);
+      return;
+    }
     const normalizedPhone = normalizePhoneInput(riderLoginPhone);
     if (!isValidEgyptPhone(normalizedPhone)) {
       setRiderError('يرجى إدخال رقم موبايل مصري صحيح مكون من 11 رقم يبدأ بـ 01.');
@@ -286,6 +392,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     const res = await onRiderLogin({
       phone: normalizedPhone,
       password: riderLoginPwd,
+      termsAccepted: true,
     });
     setIsSubmittingRider(false);
     if (!res.ok) {
@@ -295,6 +402,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
   const handleRiderRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!riderRegTermsAccepted) {
+      setRiderError(TERMS_CONSENT_REQUIRED_MSG);
+      return;
+    }
     const cleanName = riderName.trim();
     const normalizedPhone = normalizePhoneInput(riderRegPhone);
     if (cleanName.length < 2) {
@@ -317,6 +428,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       phone: normalizedPhone,
       password: riderRegPwd,
       centerName: riderCenter,
+      termsAccepted: true,
     });
     setIsSubmittingRider(false);
     if (!res.ok) {
@@ -326,6 +438,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
   const handleCaptainLoginSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!captainLoginTermsAccepted) {
+      setCaptainLoginError(TERMS_CONSENT_REQUIRED_MSG);
+      return;
+    }
     const normalizedPhone = normalizePhoneInput(captainLoginPhone);
     if (!isValidEgyptPhone(normalizedPhone)) {
       setCaptainLoginError('يرجى إدخال رقم موبايل مصري صحيح (11 رقم يبدأ بـ 01).');
@@ -340,6 +456,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
     const res = await onCaptainLogin({
       phone: normalizedPhone,
       password: captainLoginPwd,
+      termsAccepted: true,
     });
     setIsCaptainLoggingIn(false);
     if (!res.ok) {
@@ -418,6 +535,10 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
 
   const handleCaptainRegisterSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!captainRegTermsAccepted) {
+      setCaptainRegError(TERMS_CONSENT_REQUIRED_MSG);
+      return;
+    }
     const cleanName = drvName.trim();
     const normalizedPhone = normalizePhoneInput(drvPhone);
 
@@ -523,6 +644,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       idBackFileName: finalIdBackName,
       licenseDocUrl: finalLicenseUrl || undefined,
       licenseFileName: finalLicenseName || undefined,
+      termsAccepted: true,
     });
     setIsSubmittingCaptain(false);
     if (!res.ok) {
@@ -1009,6 +1131,41 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         </div>
                       </div>
 
+                      <div className="p-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <input
+                            id="rider-login-terms-checkbox"
+                            type="checkbox"
+                            checked={riderLoginTermsAccepted}
+                            onChange={(e) => {
+                              setRiderLoginTermsAccepted(e.target.checked);
+                              if (e.target.checked) {
+                                setRiderError((prev) =>
+                                  prev === TERMS_CONSENT_REQUIRED_MSG ? null : prev
+                                );
+                              }
+                            }}
+                            className="mt-0.5 w-4 h-4 rounded accent-[#0F172A] cursor-pointer shrink-0"
+                          />
+                          <label
+                            htmlFor="rider-login-terms-checkbox"
+                            className="text-xs font-bold text-slate-700 leading-relaxed cursor-pointer select-none"
+                          >
+                            قرأت{' '}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                setTermsModalSource('rider_login');
+                              }}
+                              className="font-black text-[#0F172A] hover:text-[#4D7805] underline underline-offset-4 cursor-pointer"
+                            >
+                              الشروط والأحكام
+                            </button>
+                          </label>
+                        </div>
+                      </div>
+
                       {riderError && (
                         <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
                           {riderError}
@@ -1018,7 +1175,12 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       <button
                         type="submit"
                         disabled={isSubmittingRider}
-                        className="w-full min-h-[52px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-base shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                        aria-disabled={!riderLoginTermsAccepted}
+                        className={`w-full min-h-[52px] rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 ${
+                          !riderLoginTermsAccepted
+                            ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                            : 'bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] shadow-lg shadow-[#B5F329]/25 cursor-pointer'
+                        }`}
                       >
                         {isSubmittingRider ? (
                           <>
@@ -1147,6 +1309,41 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         </select>
                       </div>
 
+                      <div className="p-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <input
+                            id="rider-register-terms-checkbox"
+                            type="checkbox"
+                            checked={riderRegTermsAccepted}
+                            onChange={(e) => {
+                              setRiderRegTermsAccepted(e.target.checked);
+                              if (e.target.checked) {
+                                setRiderError((prev) =>
+                                  prev === TERMS_CONSENT_REQUIRED_MSG ? null : prev
+                                );
+                              }
+                            }}
+                            className="mt-0.5 w-4 h-4 rounded accent-[#0F172A] cursor-pointer shrink-0"
+                          />
+                          <label
+                            htmlFor="rider-register-terms-checkbox"
+                            className="text-xs font-bold text-slate-700 leading-relaxed cursor-pointer select-none"
+                          >
+                            قرأت{' '}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                setTermsModalSource('rider_register');
+                              }}
+                              className="font-black text-[#0F172A] hover:text-[#4D7805] underline underline-offset-4 cursor-pointer"
+                            >
+                              الشروط والأحكام
+                            </button>
+                          </label>
+                        </div>
+                      </div>
+
                       {riderError && (
                         <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
                           {riderError}
@@ -1156,7 +1353,12 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       <button
                         type="submit"
                         disabled={isSubmittingRider}
-                        className="w-full min-h-[52px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-base shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                        aria-disabled={!riderRegTermsAccepted}
+                        className={`w-full min-h-[52px] rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 ${
+                          !riderRegTermsAccepted
+                            ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                            : 'bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] shadow-lg shadow-[#B5F329]/25 cursor-pointer'
+                        }`}
                       >
                         {isSubmittingRider ? (
                           <>
@@ -1291,6 +1493,41 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         </div>
                       </div>
 
+                      <div className="p-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <input
+                            id="captain-login-terms-checkbox"
+                            type="checkbox"
+                            checked={captainLoginTermsAccepted}
+                            onChange={(e) => {
+                              setCaptainLoginTermsAccepted(e.target.checked);
+                              if (e.target.checked) {
+                                setCaptainLoginError((prev) =>
+                                  prev === TERMS_CONSENT_REQUIRED_MSG ? null : prev
+                                );
+                              }
+                            }}
+                            className="mt-0.5 w-4 h-4 rounded accent-[#0F172A] cursor-pointer shrink-0"
+                          />
+                          <label
+                            htmlFor="captain-login-terms-checkbox"
+                            className="text-xs font-bold text-slate-700 leading-relaxed cursor-pointer select-none"
+                          >
+                            قرأت{' '}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                setTermsModalSource('captain_login');
+                              }}
+                              className="font-black text-[#0F172A] hover:text-[#4D7805] underline underline-offset-4 cursor-pointer"
+                            >
+                              الشروط والأحكام
+                            </button>
+                          </label>
+                        </div>
+                      </div>
+
                       {captainLoginError && (
                         <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
                           {captainLoginError}
@@ -1300,7 +1537,12 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       <button
                         type="submit"
                         disabled={isCaptainLoggingIn}
-                        className="w-full min-h-[52px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-base shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                        aria-disabled={!captainLoginTermsAccepted}
+                        className={`w-full min-h-[52px] rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 ${
+                          !captainLoginTermsAccepted
+                            ? 'bg-slate-200 text-slate-500 cursor-not-allowed'
+                            : 'bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] shadow-lg shadow-[#B5F329]/25 cursor-pointer'
+                        }`}
                       >
                         {isCaptainLoggingIn ? (
                           <>
@@ -1775,6 +2017,41 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         )}
                       </div>
 
+                      <div className="p-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] space-y-2">
+                        <div className="flex items-start gap-2.5">
+                          <input
+                            id="captain-register-terms-checkbox"
+                            type="checkbox"
+                            checked={captainRegTermsAccepted}
+                            onChange={(e) => {
+                              setCaptainRegTermsAccepted(e.target.checked);
+                              if (e.target.checked) {
+                                setCaptainRegError((prev) =>
+                                  prev === TERMS_CONSENT_REQUIRED_MSG ? null : prev
+                                );
+                              }
+                            }}
+                            className="mt-0.5 w-4 h-4 rounded accent-[#0F172A] cursor-pointer shrink-0"
+                          />
+                          <label
+                            htmlFor="captain-register-terms-checkbox"
+                            className="text-xs font-bold text-slate-700 leading-relaxed cursor-pointer select-none"
+                          >
+                            قرأت{' '}
+                            <button
+                              type="button"
+                              onClick={(e) => {
+                                e.preventDefault();
+                                setTermsModalSource('captain_register');
+                              }}
+                              className="font-black text-[#0F172A] hover:text-[#4D7805] underline underline-offset-4 cursor-pointer"
+                            >
+                              الشروط والأحكام
+                            </button>
+                          </label>
+                        </div>
+                      </div>
+
                       {captainRegError && (
                         <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
                           {captainRegError}
@@ -1785,19 +2062,23 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                         type="submit"
                         disabled={
                           isSubmittingCaptain ||
-                          drvName.trim().length < 3 ||
-                          !isValidEgyptPhone(normalizePhoneInput(drvPhone)) ||
-                          drvPassword.length < 6 ||
-                          !avatarCompressed ||
-                          !idFrontPreviewUrl ||
-                          !idBackPreviewUrl ||
                           isProcessingAvatar ||
                           isReadingIdFront ||
                           isReadingIdBack ||
                           isReadingLicense
                         }
+                        aria-disabled={
+                          !captainRegTermsAccepted ||
+                          drvName.trim().length < 3 ||
+                          !isValidEgyptPhone(normalizePhoneInput(drvPhone)) ||
+                          drvPassword.length < 6 ||
+                          !avatarCompressed ||
+                          !idFrontPreviewUrl ||
+                          !idBackPreviewUrl
+                        }
                         className={`w-full min-h-[52px] rounded-2xl font-black text-base transition-all flex items-center justify-center gap-2 ${
                           isSubmittingCaptain ||
+                          !captainRegTermsAccepted ||
                           drvName.trim().length < 3 ||
                           !isValidEgyptPhone(normalizePhoneInput(drvPhone)) ||
                           drvPassword.length < 6 ||
@@ -1989,10 +2270,16 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                 </div>
                 <div>
                   <h3 id="forgot-password-title" className="text-sm sm:text-base font-black text-white">
-                    استعادة وتعيين كلمة المرور
+                    استعادة كلمة المرور عبر واتساب
                   </h3>
                   <p className="text-[11px] text-slate-300">
-                    أدخل رقم الموبايل المسجل لتعيين كلمة مرور جديدة
+                    {forgotStep === 'phone'
+                      ? 'الخطوة 1: أدخل رقم الموبايل المسجل لطلب كود التأكيد'
+                      : forgotStep === 'otp'
+                      ? 'الخطوة 2: أدخل كود التأكيد المرسل لك على واتساب'
+                      : forgotStep === 'new_password'
+                      ? 'الخطوة 3: تعيين كلمة المرور الجديدة لحسابك'
+                      : 'تم تحديث كلمة المرور بنجاح'}
                   </p>
                 </div>
               </div>
@@ -2008,7 +2295,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
             </div>
 
             <div className="p-5 sm:p-6">
-              {forgotSuccessMsg ? (
+              {forgotStep === 'done' && forgotSuccessMsg ? (
                 <div className="space-y-4">
                   <div className="p-4 rounded-2xl bg-lime-50 border border-[#B5F329] flex items-start gap-3">
                     <CheckCircle2 className="w-5 h-5 text-[#4D7805] shrink-0 mt-0.5" />
@@ -2025,8 +2312,8 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                     <ArrowLeft className="w-4 h-4" />
                   </button>
                 </div>
-              ) : (
-                <form onSubmit={handleForgotPasswordSubmit} className="space-y-3.5">
+              ) : forgotStep === 'phone' ? (
+                <form onSubmit={handleRequestOtpSubmit} className="space-y-4">
                   <div>
                     <label
                       htmlFor="forgot-phone-input"
@@ -2048,6 +2335,124 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                       autoComplete="tel"
                       className="w-full h-12 px-4 rounded-xl border border-slate-200 bg-[#F4F6F5] text-sm font-mono-num font-bold text-right focus:outline-none focus:border-[#0F172A] focus:bg-white"
                     />
+                  </div>
+
+                  {forgotError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                      {forgotError}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={isResettingPwd}
+                      className="flex-1 min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-sm shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      {isResettingPwd ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>جاري التحقق وإرسال الطلب...</span>
+                        </>
+                      ) : (
+                        <>
+                          <KeyRound className="w-4 h-4" />
+                          <span>إرسال طلب كود التأكيد</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isResettingPwd}
+                      onClick={() => setIsForgotPwdOpen(false)}
+                      className="px-4 min-h-[48px] rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs cursor-pointer"
+                    >
+                      إلغاء
+                    </button>
+                  </div>
+                </form>
+              ) : forgotStep === 'otp' ? (
+                <form onSubmit={handleVerifyOtpSubmit} className="space-y-4">
+                  <div className="p-3.5 rounded-2xl bg-emerald-50 border border-emerald-200 flex items-start gap-2.5">
+                    <CheckCircle2 className="w-5 h-5 text-emerald-700 shrink-0 mt-0.5" />
+                    <div className="space-y-1 text-xs font-bold text-emerald-950 leading-relaxed">
+                      <p>
+                        {forgotInfoMsg ||
+                          'تم إرسال طلب استعادة كلمة المرور للإدارة، ستصلك رسالة بالكود على واتساب'}
+                      </p>
+                      <p className="text-[11px] font-semibold text-emerald-800">
+                        الرقم المسجل: <span dir="ltr" className="font-mono-num font-black">{forgotPhone}</span> · صالح لمدة 10 دقائق
+                      </p>
+                    </div>
+                  </div>
+
+                  <div>
+                    <label
+                      htmlFor="forgot-otp-input"
+                      className="block text-xs font-extrabold text-slate-800 mb-1.5"
+                    >
+                      كود التأكيد (OTP)
+                    </label>
+                    <input
+                      id="forgot-otp-input"
+                      type="text"
+                      inputMode="numeric"
+                      required
+                      maxLength={8}
+                      value={forgotOtpCode}
+                      onChange={(e) => {
+                        setForgotOtpCode(e.target.value);
+                        setForgotError(null);
+                      }}
+                      placeholder="••••••"
+                      dir="ltr"
+                      autoComplete="one-time-code"
+                      className="w-full h-13 px-4 rounded-xl border-2 border-slate-200 bg-[#F4F6F5] text-lg tracking-[0.35em] font-mono-num font-black text-center focus:outline-none focus:border-[#0F172A] focus:bg-white"
+                    />
+                  </div>
+
+                  {forgotError && (
+                    <div className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-xs font-bold text-rose-700">
+                      {forgotError}
+                    </div>
+                  )}
+
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="submit"
+                      disabled={isResettingPwd}
+                      className="flex-1 min-h-[48px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-sm shadow-lg shadow-[#B5F329]/25 transition-all cursor-pointer flex items-center justify-center gap-2"
+                    >
+                      {isResettingPwd ? (
+                        <>
+                          <Loader2 className="w-4 h-4 animate-spin" />
+                          <span>جاري التحقق من الكود...</span>
+                        </>
+                      ) : (
+                        <>
+                          <ShieldCheck className="w-4 h-4" />
+                          <span>تأكيد الكود والمتابعة</span>
+                        </>
+                      )}
+                    </button>
+                    <button
+                      type="button"
+                      disabled={isResettingPwd}
+                      onClick={() => {
+                        setForgotStep('phone');
+                        setForgotError(null);
+                      }}
+                      className="px-3.5 min-h-[48px] rounded-2xl bg-slate-100 hover:bg-slate-200 text-slate-700 font-extrabold text-xs cursor-pointer"
+                    >
+                      تغيير الرقم
+                    </button>
+                  </div>
+                </form>
+              ) : (
+                <form onSubmit={handleCompleteOtpPasswordSubmit} className="space-y-3.5">
+                  <div className="p-3 rounded-xl bg-lime-50 border border-[#B5F329] flex items-center gap-2 text-xs font-black text-[#0F172A]">
+                    <ShieldCheck className="w-4 h-4 text-[#4D7805] shrink-0" />
+                    <span>تم تأكيد الكود بنجاح للرقم <span dir="ltr" className="font-mono-num">{forgotPhone}</span></span>
                   </div>
 
                   <div>
@@ -2161,6 +2566,106 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                   </div>
                 </form>
               )}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {termsModalSource !== null && (
+        <div
+          className="fixed inset-0 z-50 bg-[#0B1220]/75 backdrop-blur-sm flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-labelledby="terms-modal-title"
+          onClick={() => setTermsModalSource(null)}
+        >
+          <div
+            dir="rtl"
+            onClick={(e) => e.stopPropagation()}
+            className="w-full max-w-lg max-h-[90vh] flex flex-col rounded-3xl bg-white border border-slate-200 shadow-2xl overflow-hidden animate-in fade-in zoom-in-95 duration-150"
+          >
+            <div className="bg-[#0F172A] px-5 py-4 flex items-center justify-between gap-3 shrink-0">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0">
+                  <FileText className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 id="terms-modal-title" className="text-sm sm:text-base font-black text-white">
+                    الشروط والأحكام وإخلاء المسؤولية
+                  </h3>
+                  <p className="text-[11px] text-slate-300">
+                    منصة TAWSELA — يرجى القراءة بعناية قبل المتابعة
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setTermsModalSource(null)}
+                aria-label="إغلاق نافذة الشروط والأحكام"
+                className="p-2 rounded-xl text-slate-300 hover:text-white hover:bg-white/10 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <div className="p-5 sm:p-6 overflow-y-auto space-y-3.5 text-xs sm:text-sm text-slate-700 leading-relaxed">
+              <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-1">
+                <h4 className="font-black text-[#0F172A] flex items-center gap-1.5">
+                  <ShieldCheck className="w-4 h-4 text-[#4D7805] shrink-0" />
+                  <span>طبيعة المنصة:</span>
+                </h4>
+                <p>
+                  تطبيق TAWSELA هو منصة تقنية وسيطة لربط الركاب بالكباتن المستقلين لتسهيل المواصلات وتوفير الجهد والوقود، وليست شركة نقل ولا يتبع لها الكباتن وظيفياً.
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-amber-50/70 border border-amber-200 space-y-1">
+                <h4 className="font-black text-[#0F172A] flex items-center gap-1.5">
+                  <ShieldAlert className="w-4 h-4 text-amber-700 shrink-0" />
+                  <span>إخلاء المسؤولية:</span>
+                </h4>
+                <p>
+                  لا تتحمل إدارة TAWSELA أي مسؤولية قانونية أو مدنية أو جنائية أو مالية عن أي خلافات أو حوادث أو أضرار أو فقدان متعلقات أو تعاملات جانبية تقع بين الراكب والكابتن أثناء الرحلة أو خارج نطاق التطبيق، وتقع المسؤولية الكاملة على أطراف الرحلة.
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-[#F8FAFC] border border-slate-200 space-y-1">
+                <h4 className="font-black text-[#0F172A] flex items-center gap-1.5">
+                  <BadgeCheck className="w-4 h-4 text-[#4D7805] shrink-0" />
+                  <span>التزامات الكابتن والراكب:</span>
+                </h4>
+                <p>
+                  يلتزم الكابتن بصحة بياناته وسلامة مركبته والالتزام بقواعد المرور وعدم استخدام بيانات الراكب خارج نطاق الرحلة، ويلتزم الراكب بسداد قيمة الرحلة واحترام الكابتن والحفاظ على متعلقاته الشخصية.
+                </p>
+              </div>
+
+              <div className="p-3.5 rounded-2xl bg-rose-50/60 border border-rose-200 space-y-1">
+                <h4 className="font-black text-rose-950 flex items-center gap-1.5">
+                  <Lock className="w-4 h-4 text-rose-700 shrink-0" />
+                  <span>إيقاف الحسابات:</span>
+                </h4>
+                <p className="text-rose-950">
+                  يحق للإدارة حظر أي حساب يخالف هذه الشروط أو يسيء استخدام المنصة.
+                </p>
+              </div>
+            </div>
+
+            <div className="p-4 sm:px-6 border-t border-slate-200 bg-slate-50 flex items-center gap-2.5 shrink-0">
+              <button
+                type="button"
+                onClick={handleAcceptTermsFromModal}
+                className="flex-1 min-h-[46px] rounded-2xl bg-[#B5F329] hover:bg-[#a6e320] text-[#0F172A] font-black text-xs sm:text-sm shadow-sm cursor-pointer flex items-center justify-center gap-2"
+              >
+                <CheckCircle2 className="w-4 h-4 shrink-0" />
+                <span>أوافق على الشروط والأحكام</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setTermsModalSource(null)}
+                className="px-4 min-h-[46px] rounded-2xl bg-white hover:bg-slate-100 border border-slate-300 text-slate-700 font-extrabold text-xs cursor-pointer"
+              >
+                إغلاق
+              </button>
             </div>
           </div>
         </div>

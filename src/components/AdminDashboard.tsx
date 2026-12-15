@@ -25,6 +25,7 @@ import {
   LogOut,
   MapPin,
   Menu,
+  MessageCircle,
   Navigation,
   Package,
   Percent,
@@ -85,6 +86,7 @@ import {
 import {
   SUPABASE_PRODUCTION_RLS_SQL,
   SUPABASE_SETUP_SQL,
+  isPasswordResetExpired,
 } from '../lib/supabaseSync';
 import { QUEUE_TOPOLOGY_SPEC, SQL_SCHEMA_DDL } from '../notifications/schema';
 import {
@@ -97,6 +99,7 @@ import {
   CompletedTrip,
   Driver,
   DriverDocStatus,
+  PasswordResetRequest,
   PenaltyReasonType,
   PlatformSettings,
   PricingVehicleKey,
@@ -225,6 +228,7 @@ interface AdminDashboardProps {
   previewMode?: 'admin' | 'passenger' | 'driver';
   onChangePreviewMode?: (mode: 'admin' | 'passenger' | 'driver') => void;
   onSignOut?: () => void;
+  passwordResetRequests?: PasswordResetRequest[];
 }
 
 const PERMISSION_LABELS: Record<StaffPermission, string> = {
@@ -295,7 +299,48 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   previewMode = 'admin',
   onChangePreviewMode,
   onSignOut,
+  passwordResetRequests = [],
 }) => {
+  const [otpNowMs, setOtpNowMs] = useState<number>(() => Date.now());
+  const [copiedOtpPhone, setCopiedOtpPhone] = useState<string | null>(null);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => {
+      setOtpNowMs(Date.now());
+    }, 15000);
+    return () => window.clearInterval(timer);
+  }, []);
+
+  const activePasswordResetRequests = useMemo(
+    () =>
+      passwordResetRequests
+        .filter((req) => !isPasswordResetExpired(req, otpNowMs))
+        .sort((a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')),
+    [passwordResetRequests, otpNowMs]
+  );
+
+  const buildWhatsappOtpUrl = (phone: string, otpCode: string): string => {
+    const normalized = normalizePhoneInput(phone);
+    const waDigits = normalized.startsWith('20') ? normalized : `2${normalized}`;
+    const msg = `كود تأكيد استعادة كلمة المرور في تطبيق TAWSELA هو: ${otpCode}`;
+    return `https://wa.me/${waDigits}?text=${encodeURIComponent(msg)}`;
+  };
+
+  const getResetAccountRoleLabel = (role: PasswordResetRequest['role']): string => {
+    if (role === 'captain') return 'كابتن';
+    if (role === 'admin' || role === 'owner') return 'موظف / إدارة';
+    return 'راكب';
+  };
+
+  const handleCopyOtpCode = (phone: string, otpCode: string) => {
+    if (typeof navigator !== 'undefined' && navigator.clipboard) {
+      void navigator.clipboard.writeText(otpCode).catch(() => {});
+    }
+    setCopiedOtpPhone(phone);
+    window.setTimeout(() => {
+      setCopiedOtpPhone((prev) => (prev === phone ? null : prev));
+    }, 2000);
+  };
   const [draftSettings, setDraftSettings] = useState<PlatformSettings>(() => ({
     ...settings,
     vehiclePricing: settings.vehiclePricing || DEFAULT_VEHICLE_PRICING,
@@ -1388,7 +1433,32 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         </button>
       )}
 
-      {/* TAB 1: CURRENT ORDERS (الطلبات الحالية + السجل المكتمل + التنبيهات) */}
+      {activePasswordResetRequests.length > 0 && (
+        <button
+          type="button"
+          onClick={() => {
+            setAdminTab('orders');
+            window.setTimeout(() => {
+              document
+                .getElementById('admin-password-reset-requests-section')
+                ?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }, 60);
+          }}
+          className="w-full px-4 py-3 rounded-2xl bg-amber-50 hover:bg-amber-100 text-[#0B1220] border-2 border-amber-400 shadow-xs flex flex-col sm:flex-row sm:items-center justify-between gap-2 text-xs font-black cursor-pointer transition-colors"
+        >
+          <span className="flex items-center gap-2 min-w-0">
+            <KeyRound className="w-4 h-4 text-amber-700 shrink-0" />
+            <span className="truncate">
+              يوجد {activePasswordResetRequests.length} طلب استعادة كلمة مرور نشط بانتظار إرسال الكود عبر واتساب
+            </span>
+          </span>
+          <span className="px-3 py-1 rounded-xl bg-[#0B1220] text-[#B5F329] text-[11px] shrink-0 self-end sm:self-auto">
+            عرض الطلبات وإرسال الكود
+          </span>
+        </button>
+      )}
+
+      {/* TAB 1: CURRENT ORDERS (الطلبات الحالية + طلبات استعادة كلمة المرور + السجل المكتمل + التنبيهات) */}
       {adminTab === 'orders' && (
         <div className="space-y-5">
           {/* Live Supabase Rides & Orders Feed */}
@@ -1526,6 +1596,149 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                             {cancellingRideId === ride.id ? 'جاري الإلغاء...' : 'إلغاء إداري'}
                           </button>
                         )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
+          </section>
+
+          {/* Password Reset OTP Requests Section (WhatsApp Admin Dispatch) */}
+          <section
+            id="admin-password-reset-requests-section"
+            className={`w-full min-w-0 rounded-2xl border overflow-hidden ${
+              activePasswordResetRequests.length > 0
+                ? 'bg-amber-50/40 border-amber-300'
+                : 'bg-white border-slate-200'
+            }`}
+          >
+            <div className="p-4 sm:p-5 border-b border-slate-200/80 bg-white flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+              <div className="flex items-center gap-3 min-w-0">
+                <div className="w-10 h-10 rounded-2xl bg-[#0B1220] text-[#B5F329] flex items-center justify-center shrink-0">
+                  <KeyRound className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                    طلبات استعادة كلمة المرور ({activePasswordResetRequests.length})
+                  </h2>
+                  <p className="text-xs text-slate-500">
+                    أكواد التأكيد النشطة (صالحة 10 دقائق) لإرسالها للمستخدم عبر واتساب وتختفي فور الاستخدام
+                  </p>
+                </div>
+              </div>
+              {onRefreshData && (
+                <button
+                  type="button"
+                  onClick={onRefreshData}
+                  className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0B1220] text-xs font-extrabold cursor-pointer shrink-0"
+                >
+                  <RefreshCw className="w-3.5 h-3.5" />
+                  <span>تحديث</span>
+                </button>
+              )}
+            </div>
+
+            {activePasswordResetRequests.length === 0 ? (
+              <div className="p-6 text-center text-xs font-bold text-slate-500 bg-white">
+                لا توجد طلبات استعادة كلمة مرور نشطة حالياً.
+              </div>
+            ) : (
+              <div className="divide-y divide-amber-200/70 bg-white">
+                {activePasswordResetRequests.map((req) => {
+                  const expMs = Date.parse(req.expiresAt || '');
+                  const remainingMins = Math.max(
+                    1,
+                    Math.ceil((expMs - otpNowMs) / 60000)
+                  );
+                  const createdLabel = (() => {
+                    const ms = Date.parse(req.createdAt || '');
+                    if (!Number.isFinite(ms)) return req.createdAt;
+                    try {
+                      return new Date(ms).toLocaleTimeString('ar-EG', {
+                        hour: '2-digit',
+                        minute: '2-digit',
+                      });
+                    } catch {
+                      return req.createdAt;
+                    }
+                  })();
+                  const isCopied = copiedOtpPhone === req.phone;
+                  return (
+                    <div
+                      key={req.id}
+                      className="p-4 sm:px-5 flex flex-col lg:flex-row lg:items-center justify-between gap-3.5"
+                    >
+                      <div className="space-y-1.5 min-w-0">
+                        <div className="flex items-center gap-2 flex-wrap">
+                          <span className="text-sm font-black text-[#0B1220]">
+                            {req.fullName}
+                          </span>
+                          <span
+                            className={`px-2 py-0.5 rounded-lg text-[10px] font-black ${
+                              req.role === 'captain'
+                                ? 'bg-[#0B1220] text-[#B5F329]'
+                                : req.role === 'admin' || req.role === 'owner'
+                                ? 'bg-purple-100 text-purple-900 border border-purple-200'
+                                : 'bg-lime-100 text-[#0B1220] border border-[#B5F329]'
+                            }`}
+                          >
+                            {getResetAccountRoleLabel(req.role)}
+                          </span>
+                          <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-100 text-amber-900 text-[10px] font-bold font-mono-num">
+                            <Clock className="w-3 h-3" />
+                            <span>متبقي {remainingMins} د</span>
+                          </span>
+                        </div>
+
+                        <div className="flex items-center gap-3 flex-wrap text-xs text-slate-600">
+                          <span className="inline-flex items-center gap-1 font-mono-num font-bold text-[#0B1220]" dir="ltr">
+                            <Phone className="w-3.5 h-3.5 text-slate-500" />
+                            <span>{req.phone}</span>
+                          </span>
+                          <span className="text-slate-400">·</span>
+                          <span>وقت الطلب: <strong className="font-mono-num text-slate-700">{createdLabel}</strong></span>
+                        </div>
+                      </div>
+
+                      <div className="flex flex-wrap items-center gap-2 shrink-0">
+                        <div className="px-3.5 py-2 rounded-xl bg-[#0B1220] text-[#B5F329] border border-[#0B1220] flex items-center gap-2">
+                          <span className="text-[11px] font-bold text-slate-300">الكود:</span>
+                          <span
+                            dir="ltr"
+                            className="text-base font-black font-mono-num tracking-[0.2em]"
+                          >
+                            {req.otpCode}
+                          </span>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={() => handleCopyOtpCode(req.phone, req.otpCode)}
+                          className="min-h-[40px] px-3 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 text-[#0B1220] text-xs font-extrabold flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors"
+                        >
+                          {isCopied ? (
+                            <>
+                              <Check className="w-3.5 h-3.5 text-emerald-700" />
+                              <span className="text-emerald-700">تم النسخ</span>
+                            </>
+                          ) : (
+                            <>
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>نسخ الكود</span>
+                            </>
+                          )}
+                        </button>
+
+                        <a
+                          href={buildWhatsappOtpUrl(req.phone, req.otpCode)}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="min-h-[40px] px-3.5 py-2 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white text-xs font-black flex items-center gap-1.5 shrink-0 transition-colors shadow-xs"
+                        >
+                          <MessageCircle className="w-4 h-4 shrink-0" />
+                          <span>إرسال الكود عبر واتساب</span>
+                        </a>
                       </div>
                     </div>
                   );

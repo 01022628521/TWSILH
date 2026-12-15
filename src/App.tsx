@@ -67,6 +67,7 @@ import {
   SUPPORT_MSG_USER_PREFIX,
   SUPPORT_THREAD_PREFIX,
   SupabaseSchemaHints,
+  TAWSELA_TERMS_VERSION,
   authenticateStaffByPhoneFromSupabase,
   fetchAllSupabaseState,
   fetchChatAndSupportStateFromSupabase,
@@ -78,9 +79,12 @@ import {
   getRideCreatedAtMs,
   isCaptainDocsRowId,
   isCaptainLocationRowId,
+  isPasswordResetExpired,
+  isPasswordResetRowId,
   isPlatformChatRowId,
   isRideGeoRowId,
   isRideSearchExpired,
+  isTermsConsentRowId,
   isVehiclePricingRowId,
   mapRowToDriver,
   mapRowToComplaint,
@@ -99,18 +103,22 @@ import {
   mergeCaptainLocationIntoDriver,
   mergePlatformSettingsRows,
   mergeRideGeoIntoRide,
+  mergeTermsConsentIntoAccount,
   normalizeVehiclePricing,
   parseCaptainDocsFromSettingsRows,
   parseCaptainLocationsFromSettingsRows,
   parseOrderChatRowsFromSettings,
+  parsePasswordResetRequestsFromSettingsRows,
   parseRideGeoFromSettingsRows,
   parseSupportFromSettingsRows,
+  parseTermsConsentFromSettingsRows,
   parseVehiclePricingRow,
   seedEmptySupabaseTables,
   subscribeSupabaseSyncEvents,
   syncCancelExpiredPendingRideInSupabase,
   syncCheckRideStillPending,
   syncClaimRideAtomically,
+  syncCompletePasswordResetWithOtp,
   syncDeleteStaff,
   syncDeleteUserAccount,
   syncInsertOrderMessage,
@@ -118,8 +126,9 @@ import {
   syncInsertSupportMessage,
   syncMarkOrderMessagesRead,
   syncMarkSupportMessagesRead,
-  syncResetAccountPasswordByPhone,
+  syncRequestPasswordResetOtp,
   syncUpsertDriver,
+  syncVerifyPasswordResetOtp,
   syncUpsertDriverLocation,
   syncUpsertOffers,
   syncUpsertRegistrationRequest,
@@ -129,6 +138,7 @@ import {
   syncUpsertSettings,
   syncUpsertStaff,
   syncUpsertSupportThread,
+  syncUpsertTermsConsent,
   syncUpsertTransaction,
   syncUpsertUserAccount,
 } from './lib/supabaseSync';
@@ -164,6 +174,7 @@ import {
   FeePayer,
   OrderMessage,
   OrderPaymentMethod,
+  PasswordResetRequest,
   PenaltyReasonType,
   PlatformSettings,
   RegisteredAccount,
@@ -593,6 +604,7 @@ export default function App() {
   const [orderMessagesByOrderId, setOrderMessagesByOrderId] = useState<
     Record<string, OrderMessage[]>
   >({});
+  const [passwordResetRequests, setPasswordResetRequests] = useState<PasswordResetRequest[]>([]);
   const [supportThreads, setSupportThreads] = useState<SupportThread[]>(() => {
     try {
       const raw = localStorage.getItem(SUPPORT_THREADS_KEY);
@@ -1523,6 +1535,9 @@ export default function App() {
 
     mergeOrderMessagesState(res.orderMessages, { notifyNew: false });
     mergeSupportState(res.supportThreads, res.supportMessages, { notifyNew: false });
+    setPasswordResetRequests(
+      res.passwordResetRequests.filter((r) => !isPasswordResetExpired(r, Date.now()))
+    );
 
     const hasLegacyDemoRows =
       res.drivers.some((d) => LEGACY_DEMO_DRIVER_IDS.has(d.id)) ||
@@ -2164,8 +2179,44 @@ export default function App() {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'platform_settings' },
         (payload) => {
-          if (payload.eventType === 'DELETE') return;
+          if (payload.eventType === 'DELETE') {
+            const oldId = String((payload.old as RowRecord)?.id || '');
+            if (isPasswordResetRowId(oldId)) {
+              setPasswordResetRequests((prev) => prev.filter((r) => r.id !== oldId));
+            }
+            void fetchChatAndSupportStateFromSupabase().then((chatRes) => {
+              if (!chatRes.ok) return;
+              setPasswordResetRequests(
+                chatRes.passwordResetRequests.filter(
+                  (r) => !isPasswordResetExpired(r, Date.now())
+                )
+              );
+            });
+            return;
+          }
           const row = payload.new as RowRecord;
+          if (isPasswordResetRowId(row.id)) {
+            const parsedList = parsePasswordResetRequestsFromSettingsRows([row], Date.now());
+            const rowId = String(row.id || '');
+            if (parsedList.length > 0) {
+              const incoming = parsedList[0];
+              setPasswordResetRequests((prev) => {
+                const filtered = prev.filter(
+                  (r) =>
+                    r.id !== incoming.id &&
+                    r.phone !== incoming.phone &&
+                    !isPasswordResetExpired(r, Date.now())
+                );
+                return [incoming, ...filtered];
+              });
+              if (captainProximityRef.current.activeRole === 'admin') {
+                showToast(`طلب استعادة كلمة مرور جديد من ${incoming.fullName}`);
+              }
+            } else {
+              setPasswordResetRequests((prev) => prev.filter((r) => r.id !== rowId));
+            }
+            return;
+          }
           if (isPlatformChatRowId(row.id)) {
             const rowId = String(row.id || '');
             if (
@@ -2190,6 +2241,11 @@ export default function App() {
               mergeSupportState(chatRes.supportThreads, chatRes.supportMessages, {
                 notifyNew: true,
               });
+              setPasswordResetRequests(
+                chatRes.passwordResetRequests.filter(
+                  (r) => !isPasswordResetExpired(r, Date.now())
+                )
+              );
             });
             return;
           }
@@ -2228,6 +2284,18 @@ export default function App() {
                 passengerActiveRequest: prev.passengerActiveRequest
                   ? mergeRideGeoIntoRide(prev.passengerActiveRequest, geoMap)
                   : null,
+              }));
+            }
+            return;
+          }
+          if (isTermsConsentRowId(row.id)) {
+            const consentMap = parseTermsConsentFromSettingsRows([row]);
+            if (consentMap.size > 0) {
+              setState((prev) => ({
+                ...prev,
+                accounts: prev.accounts.map((acc) =>
+                  mergeTermsConsentIntoAccount(acc, consentMap)
+                ),
               }));
             }
             return;
@@ -2620,6 +2688,9 @@ export default function App() {
         mergeSupportState(chatRes.supportThreads, chatRes.supportMessages, {
           notifyNew: true,
         });
+        setPasswordResetRequests(
+          chatRes.passwordResetRequests.filter((r) => !isPasswordResetExpired(r, Date.now()))
+        );
       }
 
       const vctx = viewerChatContextRef.current;
@@ -3810,7 +3881,14 @@ export default function App() {
   const handleRiderLogin = async (payload: {
     phone: string;
     password: string;
+    termsAccepted?: boolean;
   }): Promise<{ ok: boolean; error?: string }> => {
+    if (!payload.termsAccepted) {
+      return {
+        ok: false,
+        error: 'يجب الموافقة على الشروط والأحكام وإخلاء المسؤولية للمتابعة',
+      };
+    }
     const normalizedPhone = normalizePhoneInput(payload.phone);
     if (!isValidEgyptPhone(normalizedPhone)) {
       return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
@@ -3919,19 +3997,34 @@ export default function App() {
       phone: riderRecord.phone,
       loggedInAt: getFormattedNow(),
     };
+    const consentIso = new Date().toISOString();
+    void syncUpsertTermsConsent({
+      phone: normalizedPhone,
+      role: 'rider',
+      fullName: riderRecord.name,
+      acceptedAt: consentIso,
+    });
+    const accountWithConsent = upgradedAcc
+      ? {
+          ...upgradedAcc,
+          termsAccepted: true,
+          termsAcceptedAt: upgradedAcc.termsAcceptedAt || consentIso,
+          termsVersion: TAWSELA_TERMS_VERSION,
+        }
+      : undefined;
 
     setBlockedAccount(null);
     setPendingCaptainId(null);
     setState((prev) => ({
       ...prev,
       riders: upsertById(prev.riders, riderRecord, true),
-      accounts: upgradedAcc
-        ? ensureOwnerAccountPresent(upsertById(prev.accounts, upgradedAcc, true))
+      accounts: accountWithConsent
+        ? ensureOwnerAccountPresent(upsertById(prev.accounts, accountWithConsent, true))
         : prev.accounts,
       authSession: {
         isAuthenticated: true,
         role: 'passenger',
-        accountId: upgradedAcc?.id || riderRecord.id,
+        accountId: accountWithConsent?.id || riderRecord.id,
         accountStatus: 'approved',
         passenger: profile,
         pendingApprovalRequestId: undefined,
@@ -3947,7 +4040,14 @@ export default function App() {
     phone: string;
     password: string;
     centerName?: string;
+    termsAccepted?: boolean;
   }): Promise<{ ok: boolean; error?: string }> => {
+    if (!payload.termsAccepted) {
+      return {
+        ok: false,
+        error: 'يجب الموافقة على الشروط والأحكام وإخلاء المسؤولية للمتابعة',
+      };
+    }
     const cleanName = payload.name.trim();
     const normalizedPhone = normalizePhoneInput(payload.phone);
     if (cleanName.length < 2) {
@@ -4012,6 +4112,9 @@ export default function App() {
       centerName: riderRecord.centerName,
       passwordSalt: saltedHash.salt,
       passwordHash: saltedHash.hash,
+      termsAccepted: true,
+      termsAcceptedAt: nowIso,
+      termsVersion: TAWSELA_TERMS_VERSION,
       createdAt: nowStr,
       updatedAt: nowStr,
     };
@@ -4029,11 +4132,24 @@ export default function App() {
       return { ok: false, error: errMsg };
     }
 
+    void syncUpsertTermsConsent({
+      phone: normalizedPhone,
+      role: 'rider',
+      fullName: cleanName,
+      acceptedAt: nowIso,
+    });
+
     const savedRider = riderSyncRes.rider
       ? { ...riderRecord, id: riderSyncRes.rider.id }
       : riderRecord;
     const savedAccount = accSyncRes.account
-      ? { ...riderAccount, id: accSyncRes.account.id }
+      ? {
+          ...riderAccount,
+          id: accSyncRes.account.id,
+          termsAccepted: true,
+          termsAcceptedAt: nowIso,
+          termsVersion: TAWSELA_TERMS_VERSION,
+        }
       : riderAccount;
 
     const profile = {
@@ -4079,7 +4195,14 @@ export default function App() {
   const handleCaptainLogin = async (payload: {
     phone: string;
     password: string;
+    termsAccepted?: boolean;
   }): Promise<{ ok: boolean; error?: string }> => {
+    if (!payload.termsAccepted) {
+      return {
+        ok: false,
+        error: 'يجب الموافقة على الشروط والأحكام وإخلاء المسؤولية للمتابعة',
+      };
+    }
     const normalizedPhone = normalizePhoneInput(payload.phone);
     if (!isValidEgyptPhone(normalizedPhone)) {
       return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
@@ -4240,20 +4363,41 @@ export default function App() {
       return { ok: true };
     }
 
+    const consentIso = new Date().toISOString();
+    void syncUpsertTermsConsent({
+      phone: normalizedPhone,
+      role: 'captain',
+      fullName: upgradedDrv.name,
+      acceptedAt: consentIso,
+    });
+
     setPendingCaptainId(null);
     setBlockedAccount(null);
-    setState((prev) => ({
-      ...prev,
-      selectedDriverId: upgradedDrv.id,
-      authSession: {
-        isAuthenticated: true,
-        role: 'driver',
-        accountId: upgradedAcc?.id || upgradedDrv.id,
-        accountStatus: 'approved',
-        driverId: upgradedDrv.id,
-        pendingApprovalRequestId: undefined,
-      },
-    }));
+    setState((prev) => {
+      const consentedAcc = upgradedAcc
+        ? {
+            ...upgradedAcc,
+            termsAccepted: true,
+            termsAcceptedAt: upgradedAcc.termsAcceptedAt || consentIso,
+            termsVersion: TAWSELA_TERMS_VERSION,
+          }
+        : undefined;
+      return {
+        ...prev,
+        selectedDriverId: upgradedDrv.id,
+        accounts: consentedAcc
+          ? ensureOwnerAccountPresent(upsertById(prev.accounts, consentedAcc, true))
+          : prev.accounts,
+        authSession: {
+          isAuthenticated: true,
+          role: 'driver',
+          accountId: consentedAcc?.id || upgradedDrv.id,
+          accountStatus: 'approved',
+          driverId: upgradedDrv.id,
+          pendingApprovalRequestId: undefined,
+        },
+      };
+    });
     setActiveRole('driver');
     void refreshDriverRides(false);
     showToast(`أهلاً كابتن ${upgradedDrv.name}`);
@@ -4276,7 +4420,14 @@ export default function App() {
     idBackFileName?: string;
     licenseDocUrl?: string;
     licenseFileName?: string;
+    termsAccepted?: boolean;
   }): Promise<{ ok: boolean; error?: string }> => {
+    if (!payload.termsAccepted) {
+      return {
+        ok: false,
+        error: 'يجب الموافقة على الشروط والأحكام وإخلاء المسؤولية للمتابعة',
+      };
+    }
     const cleanName = payload.name.trim();
     const normalizedPhone = normalizePhoneInput(payload.phone);
     if (cleanName.length < 3) {
@@ -4368,6 +4519,14 @@ export default function App() {
       passwordHash: saltedHash.hash,
     };
 
+    const consentIso = new Date().toISOString();
+    void syncUpsertTermsConsent({
+      phone: normalizedPhone,
+      role: 'captain',
+      fullName: cleanName,
+      acceptedAt: consentIso,
+    });
+
     const newCaptainAcc: RegisteredAccount = {
       id: `ACC-${driverId}`,
       role: 'captain',
@@ -4378,6 +4537,9 @@ export default function App() {
       passwordSalt: saltedHash.salt,
       passwordHash: saltedHash.hash,
       driverId,
+      termsAccepted: true,
+      termsAcceptedAt: consentIso,
+      termsVersion: TAWSELA_TERMS_VERSION,
       createdAt: nowStr,
       updatedAt: nowStr,
     };
@@ -4716,8 +4878,53 @@ export default function App() {
     return { ok: true };
   };
 
-  const handleResetPassword = async (payload: {
+  const handleRequestPasswordResetOtp = async (
+    phone: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const normalizedPhone = normalizePhoneInput(phone);
+    if (!isValidEgyptPhone(normalizedPhone)) {
+      return { ok: false, error: 'يرجى إدخال رقم موبايل مصري صحيح (11 رقم).' };
+    }
+    const res = await syncRequestPasswordResetOtp(normalizedPhone);
+    if (!res.ok || !res.request) {
+      return {
+        ok: false,
+        error: res.error || 'هذا الرقم غير مسجل',
+      };
+    }
+    const createdReq = res.request;
+    setPasswordResetRequests((prev) => {
+      const filtered = prev.filter(
+        (r) =>
+          r.id !== createdReq.id &&
+          r.phone !== createdReq.phone &&
+          !isPasswordResetExpired(r, Date.now())
+      );
+      return [createdReq, ...filtered];
+    });
+    return { ok: true };
+  };
+
+  const handleVerifyPasswordResetOtp = async (
+    phone: string,
+    otpCode: string
+  ): Promise<{ ok: boolean; error?: string }> => {
+    const normalizedPhone = normalizePhoneInput(phone);
+    const res = await syncVerifyPasswordResetOtp(normalizedPhone, otpCode);
+    if (!res.ok) {
+      if (res.error && res.error.includes('انتهت صلاحية')) {
+        setPasswordResetRequests((prev) =>
+          prev.filter((r) => r.phone !== normalizedPhone)
+        );
+      }
+      return { ok: false, error: res.error || 'كود التأكيد غير صحيح.' };
+    }
+    return { ok: true };
+  };
+
+  const handleCompletePasswordResetWithOtp = async (payload: {
     phone: string;
+    otpCode: string;
     newPassword: string;
   }): Promise<{ ok: boolean; error?: string; role?: UserAccountRole }> => {
     const normalizedPhone = normalizePhoneInput(payload.phone);
@@ -4728,13 +4935,15 @@ export default function App() {
       return { ok: false, error: 'يجب أن تتكون كلمة المرور الجديدة من 6 أحرف على الأقل.' };
     }
 
-    const res = await syncResetAccountPasswordByPhone(normalizedPhone, payload.newPassword);
+    const res = await syncCompletePasswordResetWithOtp(
+      normalizedPhone,
+      payload.otpCode,
+      payload.newPassword
+    );
     if (!res.ok || !res.account || !res.salted) {
       return {
         ok: false,
-        error:
-          res.error ||
-          'رقم الهاتف غير مسجل في جدول الحسابات أو تعذر تحديث كلمة المرور.',
+        error: res.error || 'تعذر تحديث كلمة المرور، يرجى التحقق من كود التأكيد.',
       };
     }
 
@@ -4743,6 +4952,8 @@ export default function App() {
     if (updatedAcc.role === 'owner') {
       syncStoredOwnerCredentialFromAccount(updatedAcc);
     }
+
+    setPasswordResetRequests((prev) => prev.filter((r) => r.phone !== normalizedPhone));
 
     setState((prev) => ({
       ...prev,
@@ -9364,7 +9575,9 @@ export default function App() {
           onCaptainLogin={handleCaptainLogin}
           onCaptainRegister={handleCaptainQuickRegister}
           onStaffLogin={handleStaffLogin}
-          onResetPassword={handleResetPassword}
+          onRequestPasswordResetOtp={handleRequestPasswordResetOtp}
+          onVerifyPasswordResetOtp={handleVerifyPasswordResetOtp}
+          onCompletePasswordResetWithOtp={handleCompletePasswordResetWithOtp}
           onClearPendingView={handleClearPendingView}
           onRefreshApprovalStatus={async () => {
             await hydrateFromSupabase(true);
@@ -9881,6 +10094,9 @@ export default function App() {
             }
             onResolveSupportThread={handleResolveSupportThread}
             onReopenSupportThread={handleReopenSupportThread}
+            passwordResetRequests={passwordResetRequests.filter(
+              (r) => !isPasswordResetExpired(r)
+            )}
           />
         )}
       </main>

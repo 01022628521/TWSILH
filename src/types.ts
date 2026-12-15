@@ -80,6 +80,9 @@ export interface RegisteredAccount {
   approvalRequestId?: string;
   rejectionReason?: string;
   suspensionReason?: string;
+  termsAccepted?: boolean;
+  termsAcceptedAt?: string;
+  termsVersion?: string;
   createdAt: string;
   updatedAt: string;
 }
@@ -515,4 +518,15 @@ export interface TripReceipt {
   newWalletBalance: number;
   pickupLabel: string;
   dropoffLabel: string;
+}
+
+export interface PasswordResetRequest {
+  id: string;
+  phone: string;
+  fullName: string;
+  role: UserAccountRole;
+  otpCode: string;
+  createdAt: string;
+  expiresAt: string;
+  consumed?: boolean;
 }

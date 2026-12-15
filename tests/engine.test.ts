@@ -1380,3 +1380,166 @@ test('Forgot password: PBKDF2 patch updates password only, preserves role/status
   assert.equal(shortPwdRes.ok, false);
   assert.match(shortPwdRes.error || '', /6/);
 });
+
+test('WhatsApp OTP password recovery: 6-digit OTP generation, 10-min expiry, platform_settings isolation, and validation', async () => {
+  const {
+    PASSWORD_RESET_OTP_TTL_MS,
+    generateNumericOtpCode,
+    isPasswordResetExpired,
+    isPasswordResetRowId,
+    mapSettingsToRow,
+    mergePlatformSettingsRows,
+    parsePasswordResetRequestsFromSettingsRows,
+    syncRequestPasswordResetOtp,
+    syncVerifyPasswordResetOtp,
+    syncCompletePasswordResetWithOtp,
+  } = await import('../src/lib/supabaseSync.ts');
+
+  assert.equal(PASSWORD_RESET_OTP_TTL_MS, 10 * 60 * 1000);
+  const otp = generateNumericOtpCode(6);
+  assert.match(otp, /^\d{6}$/);
+
+  assert.equal(isPasswordResetRowId('pwd_reset:01012345678'), true);
+  assert.equal(isPasswordResetRowId('default'), false);
+
+  const nowMs = Date.parse('2026-06-01T12:00:00.000Z');
+  const validExpiresAt = new Date(nowMs + 10 * 60 * 1000).toISOString();
+  const expiredAt = new Date(nowMs - 1000).toISOString();
+
+  const rows = [
+    { id: 'default', revenue_model: 'commission', commission_percent: 10 },
+    {
+      id: 'pwd_reset:01012345678',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'pwd_reset',
+        phone: '01012345678',
+        fullName: 'محمود الراكب',
+        role: 'rider',
+        otpCode: '482910',
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt: validExpiresAt,
+        consumed: false,
+      }),
+    },
+    {
+      id: 'pwd_reset:01099998888',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'pwd_reset',
+        phone: '01099998888',
+        fullName: 'كابتن منتهي الصلاحية',
+        role: 'captain',
+        otpCode: '112233',
+        createdAt: new Date(nowMs - 20 * 60 * 1000).toISOString(),
+        expiresAt: expiredAt,
+        consumed: false,
+      }),
+    },
+    {
+      id: 'pwd_reset:01077776666',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'pwd_reset',
+        phone: '01077776666',
+        fullName: 'مستخدم مستخدم الكود',
+        role: 'rider',
+        otpCode: '554433',
+        createdAt: new Date(nowMs).toISOString(),
+        expiresAt: validExpiresAt,
+        consumed: true,
+      }),
+    },
+  ];
+
+  const merged = mergePlatformSettingsRows(rows);
+  assert.equal(merged.settings?.commissionRate, 10);
+  const safeRow = mapSettingsToRow(merged.settings!, 'pwd_reset:01012345678');
+  assert.equal(safeRow.id, 'default');
+
+  const activeRequests = parsePasswordResetRequestsFromSettingsRows(rows, nowMs);
+  assert.equal(activeRequests.length, 1);
+  assert.equal(activeRequests[0].phone, '01012345678');
+  assert.equal(activeRequests[0].otpCode, '482910');
+  assert.equal(activeRequests[0].role, 'rider');
+
+  // At 10 minutes + 1ms it must be treated as expired
+  assert.equal(isPasswordResetExpired(activeRequests[0], nowMs + 10 * 60 * 1000 + 1), true);
+  assert.equal(parsePasswordResetRequestsFromSettingsRows(rows, nowMs + 10 * 60 * 1000 + 1).length, 0);
+
+  // Validation guards
+  const badPhoneReq = await syncRequestPasswordResetOtp('1234');
+  assert.equal(badPhoneReq.ok, false);
+  const badOtpVerify = await syncVerifyPasswordResetOtp('01012345678', 'abc');
+  assert.equal(badOtpVerify.ok, false);
+  const shortPwdComplete = await syncCompletePasswordResetWithOtp('01012345678', '482910', '123');
+  assert.equal(shortPwdComplete.ok, false);
+});
+
+test('Terms & Conditions consent persists via platform_settings without schema changes and merges onto RegisteredAccount', async () => {
+  const {
+    TAWSELA_TERMS_VERSION,
+    isTermsConsentRowId,
+    mapSettingsToRow,
+    mergePlatformSettingsRows,
+    mergeTermsConsentIntoAccount,
+    parseTermsConsentFromSettingsRows,
+    syncUpsertTermsConsent,
+  } = await import('../src/lib/supabaseSync.ts');
+
+  assert.equal(isTermsConsentRowId('terms_consent:01012345678'), true);
+  assert.equal(isTermsConsentRowId('default'), false);
+
+  const acceptedAt = '2026-06-01T14:30:00.000Z';
+  const rows = [
+    { id: 'default', revenue_model: 'commission', commission_percent: 10 },
+    {
+      id: 'terms_consent:01012345678',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'terms_consent',
+        phone: '01012345678',
+        role: 'captain',
+        fullName: 'كابتن كريم',
+        termsAccepted: true,
+        termsAcceptedAt: acceptedAt,
+        termsVersion: TAWSELA_TERMS_VERSION,
+      }),
+    },
+  ];
+
+  const mergedSettings = mergePlatformSettingsRows(rows);
+  assert.equal(mergedSettings.settings?.commissionRate, 10);
+  const safeRow = mapSettingsToRow(mergedSettings.settings!, 'terms_consent:01012345678');
+  assert.equal(safeRow.id, 'default');
+
+  const consentMap = parseTermsConsentFromSettingsRows(rows);
+  assert.equal(consentMap.size, 1);
+
+  const baseAcc = {
+    id: 'ACC-1',
+    role: 'captain' as const,
+    status: 'approved' as const,
+    fullName: 'كابتن كريم',
+    phone: '01012345678',
+    passwordSalt: 's',
+    passwordHash: 'h',
+    createdAt: '2026-06-01',
+    updatedAt: '2026-06-01',
+  };
+  const hydratedAcc = mergeTermsConsentIntoAccount(baseAcc, consentMap);
+  assert.equal(hydratedAcc.termsAccepted, true);
+  assert.equal(hydratedAcc.termsAcceptedAt, acceptedAt);
+  assert.equal(hydratedAcc.termsVersion, TAWSELA_TERMS_VERSION);
+
+  const localRes = await syncUpsertTermsConsent({
+    phone: '01012345678',
+    role: 'captain',
+    fullName: 'كابتن كريم',
+    acceptedAt,
+  });
+  assert.equal(localRes.acceptedAt, acceptedAt);
+  assert.equal(localRes.version, TAWSELA_TERMS_VERSION);
+});
+
+
