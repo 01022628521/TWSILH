@@ -145,31 +145,41 @@ export function isTransientSupabaseError(err: unknown): boolean {
 
 export function formatSupabaseErrorReason(err: unknown): string {
   if (!err) return 'خطأ غير معروف';
-  const rec = err as { code?: string; message?: string; details?: string; status?: number };
+  const rec = err as {
+    code?: string;
+    message?: string;
+    details?: string;
+    hint?: string;
+    status?: number;
+  };
   const code = rec.code ? String(rec.code) : '';
   const msg = rec.message ? String(rec.message) : String(err);
+  const details = rec.details ? String(rec.details).trim() : '';
+  const hint = rec.hint ? String(rec.hint).trim() : '';
+  const extraParts = [details, hint].filter(Boolean);
+  const extraText = extraParts.length > 0 ? ` — ${extraParts.join(' | ')}` : '';
   if (code === '42501' || /permission denied/i.test(msg)) {
-    return 'رفض صلاحيات الوصول لقاعدة البيانات (RLS 42501)';
+    return `رفض صلاحيات الوصول لقاعدة البيانات (RLS 42501): ${msg}${extraText}`;
   }
   if (rec.status === 401 || rec.status === 403 || /invalid api key|jwt/i.test(msg)) {
-    return 'مفتاح Supabase غير صالح أو منتهي الصلاحية';
+    return `مفتاح Supabase غير صالح أو منتهي الصلاحية: ${msg}${extraText}`;
   }
   if (code === '23514') {
-    return `قيمة غير مطابقة لقيود قاعدة البيانات (${msg})`;
+    return `قيمة غير مطابقة لقيود قاعدة البيانات (${msg})${extraText}`;
   }
   if (code === '23503') {
-    return `بيانات مرتبطة غير موجودة في الجدول المرجعي (${msg})`;
+    return `بيانات مرتبطة غير موجودة في الجدول المرجعي (${msg})${extraText}`;
   }
   if (code === '23505') {
-    return 'البيانات مسجلة مسبقاً (تكرار مفتاح فريد 23505)';
+    return `البيانات مسجلة مسبقاً (تكرار مفتاح فريد 23505): ${msg}${extraText}`;
   }
   if (code === '22P02') {
-    return `صيغة معرّف أو حقل غير متوافقة (${msg})`;
+    return `صيغة معرّف أو حقل غير متوافقة (${msg})${extraText}`;
   }
   if (/failed to fetch|networkerror|load failed/i.test(msg)) {
-    return 'تعذر الاتصال بخادم Supabase (فشل الشبكة)';
+    return `تعذر الاتصال بخادم Supabase (فشل الشبكة): ${msg}${extraText}`;
   }
-  return code ? `${msg} (${code})` : msg;
+  return `${code ? `${msg} (${code})` : msg}${extraText}`;
 }
 
 function notifySupabaseSyncSuccess(operation: string): void {
@@ -1535,8 +1545,13 @@ export const PWD_RESET_PREFIX = 'pwd_reset:';
 export const TERMS_CONSENT_PREFIX = 'terms_consent:';
 export const TRIP_REVIEW_PREFIX = 'trip_rev:';
 export const RIDER_COMPLAINT_FB_PREFIX = 'cmp_fb:';
+export const PLATFORM_EXTENDED_CONFIG_ROW_ID = 'app_config_ext';
 export const TAWSELA_TERMS_VERSION = '2026-v1';
 export const PASSWORD_RESET_OTP_TTL_MS = 10 * 60 * 1000;
+
+export function isPlatformExtendedConfigRowId(id: unknown): boolean {
+  return id === PLATFORM_EXTENDED_CONFIG_ROW_ID;
+}
 
 export function isCaptainDocsRowId(id: unknown): boolean {
   return typeof id === 'string' && id.startsWith(CAPTAIN_DOCS_PREFIX);
@@ -2196,6 +2211,106 @@ export function parseVehiclePricingRow(
   return { key, rule: { ...DEFAULT_VEHICLE_PRICING[key] } };
 }
 
+export interface PlatformExtendedConfigPayload {
+  v: 1;
+  kind: 'platform_ext_config';
+  revenueModel: RevenueModel;
+  commissionRate: number;
+  minWalletLimit: number;
+  welcomeBonus: number;
+  subscriptionCadence: SubscriptionCadence;
+  subscriptionDailyFee: number;
+  subscriptionMonthlyFee: number;
+  captainMatchRadiusKm: number;
+  vodafoneCashNumber: string;
+  instapayNumber: string;
+  unjustifiedCancelPenaltyPoints: number;
+  complaintPenaltyPoints: number;
+  penaltySuspendThreshold: number;
+  complaintSuspendCountThreshold: number;
+  brandLogoUrl?: string;
+  gsheetWebhookUrl?: string;
+  vehiclePricing?: VehiclePricingConfig;
+  updatedAt: string;
+}
+
+export function parseExtendedConfigFromSettingsRows(
+  rows: RowRecord[]
+): (Partial<PlatformSettings> & { updatedAt?: string }) | null {
+  const extRow = rows.find((r) => isPlatformExtendedConfigRowId(r.id));
+  if (!extRow) return null;
+  const parsed = safeParseCollectionJson<PlatformExtendedConfigPayload>(extRow);
+  if (!parsed || parsed.kind !== 'platform_ext_config') return null;
+
+  const out: Partial<PlatformSettings> & { updatedAt?: string } = {
+    updatedAt: typeof parsed.updatedAt === 'string' ? parsed.updatedAt : undefined,
+  };
+  if (parsed.revenueModel === 'subscription' || parsed.revenueModel === 'percentage') {
+    out.revenueModel = parsed.revenueModel;
+  }
+  if (Number.isFinite(Number(parsed.commissionRate))) {
+    out.commissionRate = Math.min(100, Math.max(0, Number(parsed.commissionRate)));
+  }
+  if (Number.isFinite(Number(parsed.minWalletLimit))) {
+    out.minWalletLimit = Number(parsed.minWalletLimit);
+  }
+  if (Number.isFinite(Number(parsed.welcomeBonus))) {
+    out.welcomeBonus = Math.max(0, Number(parsed.welcomeBonus));
+  }
+  if (parsed.subscriptionCadence === 'monthly' || parsed.subscriptionCadence === 'daily') {
+    out.subscriptionCadence = parsed.subscriptionCadence;
+  }
+  if (Number.isFinite(Number(parsed.subscriptionDailyFee))) {
+    out.subscriptionDailyFee = Math.max(0, Number(parsed.subscriptionDailyFee));
+  }
+  if (Number.isFinite(Number(parsed.subscriptionMonthlyFee))) {
+    out.subscriptionMonthlyFee = Math.max(0, Number(parsed.subscriptionMonthlyFee));
+  }
+  if (Number.isFinite(Number(parsed.captainMatchRadiusKm)) && Number(parsed.captainMatchRadiusKm) > 0) {
+    out.captainMatchRadiusKm = Number(parsed.captainMatchRadiusKm);
+  }
+  if (typeof parsed.vodafoneCashNumber === 'string' && parsed.vodafoneCashNumber.trim()) {
+    out.vodafoneCashNumber = parsed.vodafoneCashNumber.trim();
+  }
+  if (typeof parsed.instapayNumber === 'string' && parsed.instapayNumber.trim()) {
+    out.instapayNumber = parsed.instapayNumber.trim();
+  }
+  if (Number.isFinite(Number(parsed.unjustifiedCancelPenaltyPoints))) {
+    out.unjustifiedCancelPenaltyPoints = Math.max(
+      1,
+      Math.round(Number(parsed.unjustifiedCancelPenaltyPoints))
+    );
+  }
+  if (Number.isFinite(Number(parsed.complaintPenaltyPoints))) {
+    out.complaintPenaltyPoints = Math.max(
+      1,
+      Math.round(Number(parsed.complaintPenaltyPoints))
+    );
+  }
+  if (Number.isFinite(Number(parsed.penaltySuspendThreshold))) {
+    out.penaltySuspendThreshold = Math.max(
+      10,
+      Math.round(Number(parsed.penaltySuspendThreshold))
+    );
+  }
+  if (Number.isFinite(Number(parsed.complaintSuspendCountThreshold))) {
+    out.complaintSuspendCountThreshold = Math.max(
+      1,
+      Math.round(Number(parsed.complaintSuspendCountThreshold))
+    );
+  }
+  if (typeof parsed.brandLogoUrl === 'string') {
+    out.brandLogoUrl = sanitizeBrandLogoUrl(parsed.brandLogoUrl) || undefined;
+  }
+  if (typeof parsed.gsheetWebhookUrl === 'string') {
+    out.gsheetWebhookUrl = parsed.gsheetWebhookUrl.trim() || undefined;
+  }
+  if (parsed.vehiclePricing) {
+    out.vehiclePricing = normalizeVehiclePricing(parsed.vehiclePricing);
+  }
+  return out;
+}
+
 export function mergePlatformSettingsRows(rows: RowRecord[]): {
   settings: PlatformSettings | null;
   mainRow: RowRecord | null;
@@ -2208,6 +2323,7 @@ export function mergePlatformSettingsRows(rows: RowRecord[]): {
     rows.find(
       (r) =>
         !isVehiclePricingRowId(r.id) &&
+        !isPlatformExtendedConfigRowId(r.id) &&
         !isPlatformChatRowId(r.id) &&
         !isCaptainDocsRowId(r.id) &&
         !isCaptainLocationRowId(r.id) &&
@@ -2219,9 +2335,77 @@ export function mergePlatformSettingsRows(rows: RowRecord[]): {
     ) ||
     null;
 
+  const extConfig = parseExtendedConfigFromSettingsRows(rows);
+  if (!mainRow && !extConfig && !rows.some((r) => isVehiclePricingRowId(r.id))) {
+    return { settings: null, mainRow: null };
+  }
+
   const baseSettings: PlatformSettings = mainRow
     ? mapRowToSettings(mainRow)
     : { ...INITIAL_SETTINGS, vehiclePricing: normalizeVehiclePricing() };
+
+  let mergedSettings: PlatformSettings = { ...baseSettings };
+  if (extConfig) {
+    const mainUpdatedMs = mainRow
+      ? Date.parse(pickStr(mainRow, ['updated_at', 'updatedAt'], '')) || 0
+      : 0;
+    const extUpdatedMs = Date.parse(extConfig.updatedAt || '') || 0;
+    const extIsCurrent = !mainRow || extUpdatedMs === 0 || mainUpdatedMs <= extUpdatedMs + 2000;
+
+    mergedSettings = {
+      ...baseSettings,
+      revenueModel: extIsCurrent
+        ? extConfig.revenueModel ?? baseSettings.revenueModel
+        : baseSettings.revenueModel,
+      commissionRate: extIsCurrent
+        ? extConfig.commissionRate ?? baseSettings.commissionRate
+        : baseSettings.commissionRate,
+      minWalletLimit: extIsCurrent
+        ? extConfig.minWalletLimit ?? baseSettings.minWalletLimit
+        : baseSettings.minWalletLimit,
+      welcomeBonus: extIsCurrent
+        ? extConfig.welcomeBonus ?? baseSettings.welcomeBonus
+        : baseSettings.welcomeBonus,
+      vodafoneCashNumber: extIsCurrent
+        ? extConfig.vodafoneCashNumber ?? baseSettings.vodafoneCashNumber
+        : baseSettings.vodafoneCashNumber,
+      instapayNumber:
+        mainRow && ('instapay_number' in mainRow || 'instapayNumber' in mainRow) && !extIsCurrent
+          ? baseSettings.instapayNumber
+          : extConfig.instapayNumber ?? baseSettings.instapayNumber,
+      subscriptionCadence:
+        extConfig.subscriptionCadence ?? baseSettings.subscriptionCadence,
+      subscriptionDailyFee:
+        extConfig.subscriptionDailyFee ?? baseSettings.subscriptionDailyFee,
+      subscriptionMonthlyFee:
+        extConfig.subscriptionMonthlyFee ?? baseSettings.subscriptionMonthlyFee,
+      captainMatchRadiusKm:
+        mainRow &&
+        ('captain_match_radius_km' in mainRow || 'captainMatchRadiusKm' in mainRow) &&
+        !extIsCurrent
+          ? baseSettings.captainMatchRadiusKm
+          : extConfig.captainMatchRadiusKm ?? baseSettings.captainMatchRadiusKm,
+      unjustifiedCancelPenaltyPoints:
+        extConfig.unjustifiedCancelPenaltyPoints ??
+        baseSettings.unjustifiedCancelPenaltyPoints,
+      complaintPenaltyPoints:
+        extConfig.complaintPenaltyPoints ?? baseSettings.complaintPenaltyPoints,
+      penaltySuspendThreshold:
+        extConfig.penaltySuspendThreshold ?? baseSettings.penaltySuspendThreshold,
+      complaintSuspendCountThreshold:
+        extConfig.complaintSuspendCountThreshold ??
+        baseSettings.complaintSuspendCountThreshold,
+      brandLogoUrl:
+        extConfig.brandLogoUrl !== undefined
+          ? extConfig.brandLogoUrl
+          : baseSettings.brandLogoUrl,
+      gsheetWebhookUrl:
+        extConfig.gsheetWebhookUrl !== undefined
+          ? extConfig.gsheetWebhookUrl
+          : baseSettings.gsheetWebhookUrl,
+      vehiclePricing: extConfig.vehiclePricing ?? baseSettings.vehiclePricing,
+    };
+  }
 
   const pricingOverrides: Partial<VehiclePricingConfig> = {};
   for (const row of rows) {
@@ -2233,9 +2417,9 @@ export function mergePlatformSettingsRows(rows: RowRecord[]): {
 
   return {
     settings: {
-      ...baseSettings,
+      ...mergedSettings,
       vehiclePricing: normalizeVehiclePricing({
-        ...baseSettings.vehiclePricing,
+        ...mergedSettings.vehiclePricing,
         ...pricingOverrides,
       }),
     },
@@ -2253,6 +2437,7 @@ export function mapSettingsToRow(
     !id ||
     id === 'platform_config' ||
     isVehiclePricingRowId(id) ||
+    isPlatformExtendedConfigRowId(id) ||
     isPlatformChatRowId(id) ||
     isCaptainDocsRowId(id) ||
     isCaptainLocationRowId(id) ||
@@ -3801,7 +3986,13 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
 
     const { settings, mainRow } = mergePlatformSettingsRows(settingsRows);
     if (mainRow) {
-      if ('commissionRate' in mainRow) hints.settingsCamel = true;
+      if (
+        'commissionRate' in mainRow ||
+        'commissionPercent' in mainRow ||
+        'revenueModel' in mainRow
+      ) {
+        hints.settingsCamel = true;
+      }
       if (mainRow.id !== undefined && mainRow.id !== null) {
         hints.settingsRowId = mainRow.id as string | number;
       }
@@ -3949,14 +4140,9 @@ export async function seedEmptySupabaseTables(hints: SupabaseSchemaHints): Promi
   if (!supabase) return;
   try {
     const row = mapSettingsToRow(INITIAL_SETTINGS, hints.settingsRowId || 'default', hints.settingsCamel);
-    const { data: existing } = await supabase
+    await supabase
       .from('platform_settings')
-      .select('id')
-      .eq('id', row.id)
-      .maybeSingle();
-    if (!existing) {
-      await supabase.from('platform_settings').insert(row);
-    }
+      .upsert(row, { onConflict: 'id', ignoreDuplicates: true });
   } catch {
     // non-fatal background sync guard
   }
@@ -4408,38 +4594,12 @@ export async function syncUpsertOffers(
 }
 
 export async function syncUpsertRegistrationRequest(
-  req: RegistrationApprovalRequest
+  _req: RegistrationApprovalRequest
 ): Promise<void> {
-  if (!supabase) return;
-  try {
-    const resolvedAvatar =
-      sanitizeAvatarUrl(
-        req.avatar_url || req.submitted_documents_or_details.avatarUrl || ''
-      ) || null;
-    const { error } = await supabase.from('registration_requests').upsert({
-      approval_request_id: req.approval_request_id,
-      applicant_id: req.applicant_id,
-      requested_role: req.requested_role,
-      full_name: req.full_name,
-      phone_or_email: req.phone_or_email,
-      avatar_url: resolvedAvatar,
-      submitted_details: req.submitted_documents_or_details,
-      device_info: req.device_info,
-      ip_address: req.ip_address,
-      status: req.status,
-      is_active: req.is_active,
-      privileges: req.privileges,
-      submitted_at: req.submitted_at,
-      reviewed_at: req.reviewed_at ?? null,
-      reviewed_by: req.reviewed_by ?? null,
-      rejection_reason: req.rejection_reason ?? null,
-    });
-    if (error && !isMissingTableSupabaseError(error)) {
-      notifySupabaseSyncFailure('حفظ طلب التسجيل', error);
-    }
-  } catch {
-    // non-fatal if optional registration_requests table is not provisioned yet
-  }
+  // Registration requests are persisted across the 13 core Supabase tables
+  // (`accounts`, `drivers`, and `cap_docs:`/`terms_consent:` rows in `platform_settings`).
+  // Never query non-existent `registration_requests` so browser Console stays free of 404s.
+  return;
 }
 
 export async function syncUpsertTransaction(
@@ -4463,71 +4623,372 @@ export async function syncUpsertTransaction(
   }
 }
 
+type SettingsColumnVariant =
+  | 'snake_percent'
+  | 'snake_rate'
+  | 'camel_rate'
+  | 'camel_percent';
+
+let cachedSettingsColumnVariant: SettingsColumnVariant = 'snake_percent';
+
+function isMissingColumnSupabaseError(err: unknown): boolean {
+  if (!err) return false;
+  const rec = err as { code?: string; message?: string };
+  const code = rec.code ? String(rec.code) : '';
+  const msg = rec.message ? String(rec.message) : '';
+  return (
+    code === '42703' ||
+    code === 'PGRST204' ||
+    /Could not find the .* column|column .* does not exist/i.test(msg)
+  );
+}
+
+function logPlatformSettingsSupabaseError(stage: string, err: unknown): void {
+  const rec = (err || {}) as {
+    code?: unknown;
+    message?: unknown;
+    details?: unknown;
+    hint?: unknown;
+  };
+  console.error(`[Supabase][platform_settings] ${stage} failed:`, {
+    code: rec.code,
+    message: rec.message,
+    details: rec.details,
+    hint: rec.hint,
+    error: err,
+  });
+}
+
+function buildSettingsBasePayload(
+  variant: SettingsColumnVariant,
+  params: {
+    id: string;
+    revenueModel: 'commission' | 'subscription';
+    commissionValue: number;
+    welcomeBonus: number;
+    minWalletLimit: number;
+    collectionPhone: string;
+    updatedAt: string;
+  }
+): RowRecord {
+  if (variant === 'camel_rate' || variant === 'camel_percent') {
+    const row: RowRecord = {
+      id: params.id,
+      revenueModel: params.revenueModel,
+      welcomeBonus: params.welcomeBonus,
+      minWalletLimit: params.minWalletLimit,
+      collectionPhone: params.collectionPhone,
+      updatedAt: params.updatedAt,
+    };
+    if (variant === 'camel_rate') {
+      row.commissionRate = params.commissionValue;
+    } else {
+      row.commissionPercent = params.commissionValue;
+    }
+    return row;
+  }
+  const row: RowRecord = {
+    id: params.id,
+    revenue_model: params.revenueModel,
+    welcome_bonus: params.welcomeBonus,
+    min_wallet_limit: params.minWalletLimit,
+    collection_phone: params.collectionPhone,
+    updated_at: params.updatedAt,
+  };
+  if (variant === 'snake_rate') {
+    row.commission_rate = params.commissionValue;
+  } else {
+    row.commission_percent = params.commissionValue;
+  }
+  return row;
+}
+
 export async function syncUpsertSettings(
   settings: PlatformSettings,
   rowId: string | number = 'default',
   camel = false
-): Promise<{ ok: boolean; error?: string }> {
+): Promise<{ ok: boolean; error?: string; settings?: PlatformSettings }> {
   if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
   try {
-    const row = mapSettingsToRow(settings, rowId, camel, true);
-    const { data: existing, error: lookupErr } = await supabase
+    const baseMapped = mapSettingsToRow(settings, rowId, camel, true);
+    const resolvedId = String(baseMapped.id || 'default');
+    const nowIso = new Date().toISOString();
+    const normalizedPricing = normalizeVehiclePricing(settings.vehiclePricing);
+    const vodafoneCashNumber =
+      (settings.vodafoneCashNumber || '').trim() || '01022628521';
+    const instapayNumber =
+      (settings.instapayNumber || '').trim() || vodafoneCashNumber;
+    const dbModel: 'commission' | 'subscription' =
+      settings.revenueModel === 'subscription' ? 'subscription' : 'commission';
+    const commissionValue = Math.min(
+      100,
+      Math.max(0, Number(settings.commissionRate) || 0)
+    );
+    const welcomeBonus = Math.max(0, Number(settings.welcomeBonus) || 0);
+    const minWalletLimit = Number.isFinite(Number(settings.minWalletLimit))
+      ? Number(settings.minWalletLimit)
+      : 0;
+    const captainMatchRadiusKm = [5, 10, 15].includes(
+      Number(settings.captainMatchRadiusKm)
+    )
+      ? Number(settings.captainMatchRadiusKm)
+      : 10;
+    const subscriptionCadence: SubscriptionCadence =
+      settings.subscriptionCadence === 'monthly' ? 'monthly' : 'daily';
+    const subscriptionDailyFee = Math.max(
+      0,
+      Number(settings.subscriptionDailyFee) || 0
+    );
+    const subscriptionMonthlyFee = Math.max(
+      0,
+      Number(settings.subscriptionMonthlyFee) || 0
+    );
+    const unjustifiedCancelPenaltyPoints = Math.max(
+      1,
+      Math.round(Number(settings.unjustifiedCancelPenaltyPoints ?? 10) || 10)
+    );
+    const complaintPenaltyPoints = Math.max(
+      1,
+      Math.round(Number(settings.complaintPenaltyPoints ?? 15) || 15)
+    );
+    const penaltySuspendThreshold = Math.max(
+      10,
+      Math.round(Number(settings.penaltySuspendThreshold ?? 50) || 50)
+    );
+    const complaintSuspendCountThreshold = Math.max(
+      1,
+      Math.round(Number(settings.complaintSuspendCountThreshold ?? 3) || 3)
+    );
+    const cleanBrandLogo = sanitizeBrandLogoUrl(settings.brandLogoUrl) || undefined;
+    const cleanGsheetUrl = (settings.gsheetWebhookUrl || '').trim() || undefined;
+
+    // Detect live column layout from existing row if present
+    const { data: existingRowRaw, error: lookupErr } = await supabase
       .from('platform_settings')
-      .select('id')
-      .eq('id', row.id)
+      .select('*')
+      .eq('id', resolvedId)
       .maybeSingle();
+
     if (lookupErr) {
-      notifySupabaseSyncFailure('حفظ إعدادات المنصة', lookupErr);
+      logPlatformSettingsSupabaseError('lookup main row', lookupErr);
+      notifySupabaseSyncFailure('قراءة إعدادات المنصة', lookupErr);
       return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
     }
 
-    const result = existing?.id
-      ? await supabase
-          .from('platform_settings')
-          .update({
-            revenue_model: row.revenue_model,
-            commission_percent: row.commission_percent,
-            welcome_bonus: row.welcome_bonus,
-            min_wallet_limit: row.min_wallet_limit,
-            collection_phone: row.collection_phone,
-            updated_at: row.updated_at,
-          })
-          .eq('id', row.id)
-      : await supabase.from('platform_settings').insert(row);
+    const existingRow = (existingRowRaw || null) as RowRecord | null;
+    const initialVariant: SettingsColumnVariant = existingRow
+      ? 'commissionRate' in existingRow
+        ? 'camel_rate'
+        : 'commissionPercent' in existingRow
+        ? 'camel_percent'
+        : 'commission_rate' in existingRow && !('commission_percent' in existingRow)
+        ? 'snake_rate'
+        : 'snake_percent'
+      : camel
+      ? 'camel_rate'
+      : 'snake_percent';
 
-    if (result.error) {
-      notifySupabaseSyncFailure('حفظ إعدادات المنصة', result.error);
-      return { ok: false, error: formatSupabaseErrorReason(result.error) };
-    }
+    const variantOrder: SettingsColumnVariant[] = Array.from(
+      new Set<SettingsColumnVariant>([
+        initialVariant,
+        'snake_percent',
+        'snake_rate',
+        'camel_rate',
+        'camel_percent',
+      ])
+    );
 
-    if (settings.vehiclePricing) {
-      const normalizedPricing = normalizeVehiclePricing(settings.vehiclePricing);
-      const nowIso = new Date().toISOString();
-      const pricingKeys: PricingVehicleKey[] = ['toktok', 'motorcycle', 'car', 'delivery'];
-      const pricingRows = pricingKeys.map((key) => {
-        const rule = normalizedPricing[key];
-        return {
-          id: VEHICLE_PRICING_ROW_IDS[key],
-          revenue_model: 'commission',
-          commission_percent: 0,
-          welcome_bonus: 0,
-          min_wallet_limit: 0,
-          collection_phone: `${rule.baseFare}|${rule.perKm}`,
-          updated_at: nowIso,
-        };
-      });
-      const pricingRes = await supabase
+    const buildOptionalExistingCols = (existing: RowRecord | null): RowRecord => {
+      if (!existing) return {};
+      const extra: RowRecord = {};
+      if ('vodafone_cash_number' in existing) extra.vodafone_cash_number = vodafoneCashNumber;
+      if ('vodafoneCashNumber' in existing) extra.vodafoneCashNumber = vodafoneCashNumber;
+      if ('instapay_number' in existing) extra.instapay_number = instapayNumber;
+      if ('instapayNumber' in existing) extra.instapayNumber = instapayNumber;
+      if ('logo_url' in existing) extra.logo_url = cleanBrandLogo ?? null;
+      if ('logoUrl' in existing) extra.logoUrl = cleanBrandLogo ?? null;
+      if ('captain_match_radius_km' in existing) {
+        extra.captain_match_radius_km = captainMatchRadiusKm;
+      }
+      if ('captainMatchRadiusKm' in existing) {
+        extra.captainMatchRadiusKm = captainMatchRadiusKm;
+      }
+      if ('subscription_cadence' in existing) extra.subscription_cadence = subscriptionCadence;
+      if ('subscription_daily_fee' in existing) extra.subscription_daily_fee = subscriptionDailyFee;
+      if ('subscription_monthly_fee' in existing) {
+        extra.subscription_monthly_fee = subscriptionMonthlyFee;
+      }
+      if ('unjustified_cancel_penalty_points' in existing) {
+        extra.unjustified_cancel_penalty_points = unjustifiedCancelPenaltyPoints;
+      }
+      if ('complaint_penalty_points' in existing) {
+        extra.complaint_penalty_points = complaintPenaltyPoints;
+      }
+      if ('penalty_suspend_threshold' in existing) {
+        extra.penalty_suspend_threshold = penaltySuspendThreshold;
+      }
+      if ('complaint_suspend_count_threshold' in existing) {
+        extra.complaint_suspend_count_threshold = complaintSuspendCountThreshold;
+      }
+      return extra;
+    };
+
+    const optionalCols = buildOptionalExistingCols(existingRow);
+
+    let workingVariant: SettingsColumnVariant = initialVariant;
+    let mainUpsertError: unknown = null;
+    let mainUpsertData: RowRecord[] | null = null;
+
+    for (const candidateVariant of variantOrder) {
+      const payload: RowRecord = {
+        ...buildSettingsBasePayload(candidateVariant, {
+          id: resolvedId,
+          revenueModel: dbModel,
+          commissionValue,
+          welcomeBonus,
+          minWalletLimit,
+          collectionPhone: vodafoneCashNumber,
+          updatedAt: nowIso,
+        }),
+        ...optionalCols,
+      };
+      const res = await supabase
         .from('platform_settings')
-        .upsert(pricingRows, { onConflict: 'id' });
-      if (pricingRes.error) {
-        notifySupabaseSyncFailure('حفظ أسعار المركبات', pricingRes.error);
-        return { ok: false, error: formatSupabaseErrorReason(pricingRes.error) };
+        .upsert(payload, { onConflict: 'id' })
+        .select('*');
+      if (!res.error) {
+        workingVariant = candidateVariant;
+        cachedSettingsColumnVariant = candidateVariant;
+        mainUpsertError = null;
+        mainUpsertData = (res.data || []) as RowRecord[];
+        break;
+      }
+      mainUpsertError = res.error;
+      if (!isMissingColumnSupabaseError(res.error)) {
+        break;
       }
     }
 
+    if (mainUpsertError) {
+      logPlatformSettingsSupabaseError('upsert main row', mainUpsertError);
+      notifySupabaseSyncFailure('حفظ إعدادات المنصة', mainUpsertError);
+      return { ok: false, error: formatSupabaseErrorReason(mainUpsertError) };
+    }
+    if (!mainUpsertData || mainUpsertData.length === 0) {
+      const noRowsErr = {
+        code: 'RLS_NO_ROWS',
+        message: 'لم يتم إرجاع أي صف بعد الحفظ في platform_settings',
+        details: 'تأكد من صلاحيات التحديث (UPDATE/INSERT RLS) على جدول platform_settings.',
+      };
+      logPlatformSettingsSupabaseError('upsert main row returned 0 rows', noRowsErr);
+      notifySupabaseSyncFailure('حفظ إعدادات المنصة', noRowsErr);
+      return { ok: false, error: formatSupabaseErrorReason(noRowsErr) };
+    }
+
+    // Persist full extended configuration inside app_config_ext using guaranteed base columns
+    const extPayload: PlatformExtendedConfigPayload = {
+      v: 1,
+      kind: 'platform_ext_config',
+      revenueModel: settings.revenueModel,
+      commissionRate: commissionValue,
+      minWalletLimit,
+      welcomeBonus,
+      subscriptionCadence,
+      subscriptionDailyFee,
+      subscriptionMonthlyFee,
+      captainMatchRadiusKm,
+      vodafoneCashNumber,
+      instapayNumber,
+      unjustifiedCancelPenaltyPoints,
+      complaintPenaltyPoints,
+      penaltySuspendThreshold,
+      complaintSuspendCountThreshold,
+      brandLogoUrl: cleanBrandLogo,
+      gsheetWebhookUrl: cleanGsheetUrl,
+      vehiclePricing: normalizedPricing,
+      updatedAt: nowIso,
+    };
+
+    const extRow = buildSettingsBasePayload(workingVariant, {
+      id: PLATFORM_EXTENDED_CONFIG_ROW_ID,
+      revenueModel: 'commission',
+      commissionValue: 0,
+      welcomeBonus: 0,
+      minWalletLimit: 0,
+      collectionPhone: JSON.stringify(extPayload),
+      updatedAt: nowIso,
+    });
+
+    const extRes = await supabase
+      .from('platform_settings')
+      .upsert(extRow, { onConflict: 'id' })
+      .select('*');
+    if (extRes.error) {
+      logPlatformSettingsSupabaseError('upsert extended config row', extRes.error);
+      notifySupabaseSyncFailure('حفظ الإعدادات الموسعة', extRes.error);
+      return { ok: false, error: formatSupabaseErrorReason(extRes.error) };
+    }
+
+    // Persist per-vehicle pricing rows
+    const pricingKeys: PricingVehicleKey[] = ['toktok', 'motorcycle', 'car', 'delivery'];
+    const pricingRows = pricingKeys.map((key) => {
+      const rule = normalizedPricing[key];
+      return buildSettingsBasePayload(workingVariant, {
+        id: VEHICLE_PRICING_ROW_IDS[key],
+        revenueModel: 'commission',
+        commissionValue: 0,
+        welcomeBonus: 0,
+        minWalletLimit: 0,
+        collectionPhone: `${rule.baseFare}|${rule.perKm}`,
+        updatedAt: nowIso,
+      });
+    });
+
+    const pricingRes = await supabase
+      .from('platform_settings')
+      .upsert(pricingRows, { onConflict: 'id' })
+      .select('*');
+    if (pricingRes.error) {
+      logPlatformSettingsSupabaseError('upsert vehicle pricing rows', pricingRes.error);
+      notifySupabaseSyncFailure('حفظ أسعار المركبات', pricingRes.error);
+      return { ok: false, error: formatSupabaseErrorReason(pricingRes.error) };
+    }
+
+    // Re-fetch immediately from platform_settings to guarantee authoritative persisted state
+    const targetIds = [
+      resolvedId,
+      PLATFORM_EXTENDED_CONFIG_ROW_ID,
+      ...Object.values(VEHICLE_PRICING_ROW_IDS),
+    ];
+    const { data: refetchedRows, error: refetchErr } = await supabase
+      .from('platform_settings')
+      .select('*')
+      .in('id', targetIds);
+
+    if (refetchErr) {
+      logPlatformSettingsSupabaseError('re-fetch after save', refetchErr);
+      notifySupabaseSyncFailure('إعادة قراءة الإعدادات بعد الحفظ', refetchErr);
+      return { ok: false, error: formatSupabaseErrorReason(refetchErr) };
+    }
+
+    const { settings: mergedPersisted } = mergePlatformSettingsRows(
+      (refetchedRows || []) as RowRecord[]
+    );
+    if (!mergedPersisted) {
+      const emptyRefetchErr = {
+        code: 'EMPTY_REFETCH',
+        message: 'تعذر قراءة الصف المحفوظ من platform_settings بعد التحديث',
+        details: 'تحقق من سياسات القراءة (SELECT RLS) على جدول platform_settings.',
+      };
+      logPlatformSettingsSupabaseError('empty re-fetch after save', emptyRefetchErr);
+      notifySupabaseSyncFailure('إعادة قراءة الإعدادات بعد الحفظ', emptyRefetchErr);
+      return { ok: false, error: formatSupabaseErrorReason(emptyRefetchErr) };
+    }
+
     notifySupabaseSyncSuccess('حفظ إعدادات المنصة');
-    return { ok: true };
+    return { ok: true, settings: mergedPersisted };
   } catch (err) {
+    logPlatformSettingsSupabaseError('unexpected exception', err);
     notifySupabaseSyncFailure('حفظ إعدادات المنصة', err);
     return { ok: false, error: formatSupabaseErrorReason(err) };
   }
@@ -4539,11 +5000,13 @@ export async function syncInsertPenaltyLog(log: CaptainPenaltyLog): Promise<void
     const { error } = await supabase
       .from('captain_penalty_logs')
       .upsert(mapPenaltyLogToRow(log));
-    if (error && !isMissingTableSupabaseError(error)) {
+    if (error && !markTableMissingIfApplicable('captain_penalty_logs', error)) {
       notifySupabaseSyncFailure('حفظ سجل الجزاء', error);
     }
-  } catch {
-    // non-fatal if optional table is not provisioned yet
+  } catch (err) {
+    if (!markTableMissingIfApplicable('captain_penalty_logs', err)) {
+      notifySupabaseSyncFailure('حفظ سجل الجزاء', err);
+    }
   }
 }
 
@@ -4631,10 +5094,12 @@ export async function syncUpsertRiderComplaint(complaint: RiderComplaint): Promi
         .from('rider_complaints')
         .upsert(mapComplaintToRow(complaint));
       if (error && !markTableMissingIfApplicable('rider_complaints', error)) {
-        // non-fatal since fallback in platform_settings already persisted
+        notifySupabaseSyncFailure('حفظ الشكوى في سجل الشكاوى', error);
       }
-    } catch {
-      // non-fatal if optional table is not provisioned yet
+    } catch (err) {
+      if (!markTableMissingIfApplicable('rider_complaints', err)) {
+        notifySupabaseSyncFailure('حفظ الشكوى في سجل الشكاوى', err);
+      }
     }
   }
 }
@@ -4664,24 +5129,44 @@ async function upsertPlatformSettingsJsonRow(
 ): Promise<boolean> {
   if (!supabase) return false;
   const nowIso = new Date().toISOString();
-  const { error } = await supabase.from('platform_settings').upsert(
-    {
-      id: rowId,
-      revenue_model: 'commission',
-      commission_percent: 0,
-      welcome_bonus: 0,
-      min_wallet_limit: 0,
-      collection_phone: JSON.stringify(payload),
-      updated_at: nowIso,
-    },
-    { onConflict: 'id' }
+  const serialized = JSON.stringify(payload);
+  const variants: SettingsColumnVariant[] = Array.from(
+    new Set<SettingsColumnVariant>([
+      cachedSettingsColumnVariant,
+      'snake_percent',
+      'snake_rate',
+      'camel_rate',
+      'camel_percent',
+    ])
   );
-  if (error) {
-    notifySupabaseSyncFailure(operationLabel, error);
-    return false;
+
+  let lastError: unknown = null;
+  for (const variant of variants) {
+    const row = buildSettingsBasePayload(variant, {
+      id: rowId,
+      revenueModel: 'commission',
+      commissionValue: 0,
+      welcomeBonus: 0,
+      minWalletLimit: 0,
+      collectionPhone: serialized,
+      updatedAt: nowIso,
+    });
+    const { error } = await supabase
+      .from('platform_settings')
+      .upsert(row, { onConflict: 'id' });
+    if (!error) {
+      cachedSettingsColumnVariant = variant;
+      notifySupabaseSyncSuccess(operationLabel);
+      return true;
+    }
+    lastError = error;
+    if (!isMissingColumnSupabaseError(error)) {
+      break;
+    }
   }
-  notifySupabaseSyncSuccess(operationLabel);
-  return true;
+
+  notifySupabaseSyncFailure(operationLabel, lastError);
+  return false;
 }
 
 async function readExistingOrderChatSide(

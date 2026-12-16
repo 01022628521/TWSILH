@@ -1653,5 +1653,95 @@ test('Mutual trip reviews (trip_rev:), complaint fallback (cmp_fb:), and ride ph
   assert.equal(withGeo.hidePhoneNumber, true);
 });
 
+test('Extended platform_settings (app_config_ext) preserves InstaPay, radius, subscription, and pricing without schema changes, and formats Supabase error details', async () => {
+  const {
+    PLATFORM_EXTENDED_CONFIG_ROW_ID,
+    formatSupabaseErrorReason,
+    isPlatformExtendedConfigRowId,
+    mapSettingsToRow,
+    mergePlatformSettingsRows,
+  } = await import('../src/lib/supabaseSync.ts');
+
+  assert.equal(isPlatformExtendedConfigRowId(PLATFORM_EXTENDED_CONFIG_ROW_ID), true);
+  assert.equal(isPlatformExtendedConfigRowId('default'), false);
+
+  const nowIso = '2026-06-01T16:00:00.000Z';
+  const rows = [
+    {
+      id: 'default',
+      revenue_model: 'subscription',
+      commission_percent: 15,
+      welcome_bonus: 35,
+      min_wallet_limit: -25,
+      collection_phone: '01011112222',
+      updated_at: nowIso,
+    },
+    {
+      id: PLATFORM_EXTENDED_CONFIG_ROW_ID,
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'platform_ext_config',
+        revenueModel: 'subscription',
+        commissionRate: 15,
+        minWalletLimit: -25,
+        welcomeBonus: 35,
+        subscriptionCadence: 'monthly',
+        subscriptionDailyFee: 30,
+        subscriptionMonthlyFee: 450,
+        captainMatchRadiusKm: 15,
+        vodafoneCashNumber: '01011112222',
+        instapayNumber: 'ahmed.tawseela@instapay',
+        unjustifiedCancelPenaltyPoints: 12,
+        complaintPenaltyPoints: 20,
+        penaltySuspendThreshold: 60,
+        complaintSuspendCountThreshold: 4,
+        brandLogoUrl: 'https://example.com/logo.png',
+        gsheetWebhookUrl: 'https://script.google.com/macros/s/test/exec',
+        updatedAt: nowIso,
+      }),
+    },
+    { id: 'pricing_toktok', collection_phone: '22|4.5' },
+    { id: 'pricing_car', collection_phone: '45|7' },
+  ];
+
+  const merged = mergePlatformSettingsRows(rows);
+  assert.ok(merged.settings);
+  assert.equal(merged.settings?.revenueModel, 'subscription');
+  assert.equal(merged.settings?.commissionRate, 15);
+  assert.equal(merged.settings?.welcomeBonus, 35);
+  assert.equal(merged.settings?.minWalletLimit, -25);
+  assert.equal(merged.settings?.vodafoneCashNumber, '01011112222');
+  assert.equal(merged.settings?.instapayNumber, 'ahmed.tawseela@instapay');
+  assert.equal(merged.settings?.captainMatchRadiusKm, 15);
+  assert.equal(merged.settings?.subscriptionCadence, 'monthly');
+  assert.equal(merged.settings?.subscriptionDailyFee, 30);
+  assert.equal(merged.settings?.subscriptionMonthlyFee, 450);
+  assert.equal(merged.settings?.unjustifiedCancelPenaltyPoints, 12);
+  assert.equal(merged.settings?.complaintPenaltyPoints, 20);
+  assert.equal(merged.settings?.penaltySuspendThreshold, 60);
+  assert.equal(merged.settings?.complaintSuspendCountThreshold, 4);
+  assert.equal(merged.settings?.brandLogoUrl, 'https://example.com/logo.png');
+  assert.equal(
+    merged.settings?.gsheetWebhookUrl,
+    'https://script.google.com/macros/s/test/exec'
+  );
+  assert.deepEqual(merged.settings?.vehiclePricing?.toktok, { baseFare: 22, perKm: 4.5 });
+  assert.deepEqual(merged.settings?.vehiclePricing?.car, { baseFare: 45, perKm: 7 });
+
+  assert.equal(
+    mapSettingsToRow(merged.settings!, PLATFORM_EXTENDED_CONFIG_ROW_ID).id,
+    'default'
+  );
+
+  const formattedErr = formatSupabaseErrorReason({
+    code: 'PGRST204',
+    message: "Could not find the 'instapay_number' column",
+    details: 'Schema cache mismatch on platform_settings',
+  });
+  assert.match(formattedErr, /instapay_number/);
+  assert.match(formattedErr, /Schema cache mismatch/);
+});
+
+
 
 

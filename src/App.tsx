@@ -82,6 +82,7 @@ import {
   isPasswordResetExpired,
   isPasswordResetRowId,
   isPlatformChatRowId,
+  isPlatformExtendedConfigRowId,
   isRideGeoRowId,
   isRiderComplaintFallbackRowId,
   isRideSearchExpired,
@@ -109,6 +110,7 @@ import {
   normalizeVehiclePricing,
   parseCaptainDocsFromSettingsRows,
   parseCaptainLocationsFromSettingsRows,
+  parseExtendedConfigFromSettingsRows,
   parseOrderChatRowsFromSettings,
   parsePasswordResetRequestsFromSettingsRows,
   parseRideGeoFromSettingsRows,
@@ -2445,11 +2447,58 @@ export default function App() {
             }
             return;
           }
+          if (isPlatformExtendedConfigRowId(row.id)) {
+            const ext = parseExtendedConfigFromSettingsRows([row]);
+            if (ext) {
+              setState((prev) => ({
+                ...prev,
+                settings: {
+                  ...prev.settings,
+                  ...ext,
+                  vehiclePricing: normalizeVehiclePricing(
+                    ext.vehiclePricing || prev.settings.vehiclePricing
+                  ),
+                },
+              }));
+            }
+            return;
+          }
+          const rawSettingsRowId = String(row.id || '');
+          if (rawSettingsRowId.includes(':') || rawSettingsRowId.startsWith('pricing_')) {
+            return;
+          }
           const incoming = mapRowToSettings(row);
           setState((prev) => ({
             ...prev,
             settings: {
-              ...incoming,
+              ...prev.settings,
+              revenueModel: incoming.revenueModel,
+              commissionRate: incoming.commissionRate,
+              minWalletLimit: incoming.minWalletLimit,
+              welcomeBonus: incoming.welcomeBonus,
+              vodafoneCashNumber:
+                'vodafone_cash_number' in row ||
+                'vodafoneCashNumber' in row ||
+                'collection_phone' in row ||
+                'collectionPhone' in row ||
+                !prev.settings.vodafoneCashNumber
+                  ? incoming.vodafoneCashNumber
+                  : prev.settings.vodafoneCashNumber,
+              instapayNumber:
+                'instapay_number' in row || 'instapayNumber' in row
+                  ? incoming.instapayNumber
+                  : prev.settings.instapayNumber,
+              brandLogoUrl:
+                'logo_url' in row ||
+                'logoUrl' in row ||
+                'brand_logo_url' in row ||
+                'brandLogoUrl' in row
+                  ? incoming.brandLogoUrl
+                  : prev.settings.brandLogoUrl,
+              captainMatchRadiusKm:
+                'captain_match_radius_km' in row || 'captainMatchRadiusKm' in row
+                  ? incoming.captainMatchRadiusKm
+                  : prev.settings.captainMatchRadiusKm,
               vehiclePricing: normalizeVehiclePricing(prev.settings.vehiclePricing),
             },
           }));
@@ -8745,18 +8794,28 @@ export default function App() {
     );
     if (!res.ok) {
       const errMsg = res.error || 'خطأ غير معروف';
+      console.error('[App] Failed to save platform_settings:', errMsg);
       showToast(`فشل حفظ الإعدادات في Supabase: ${errMsg}`);
       return { ok: false, error: errMsg };
     }
+    const persistedSettings: PlatformSettings = res.settings
+      ? {
+          ...normalizedNext,
+          ...res.settings,
+          vehiclePricing: normalizeVehiclePricing(
+            res.settings.vehiclePricing || normalizedNext.vehiclePricing
+          ),
+        }
+      : normalizedNext;
     setState((prev) => ({
       ...prev,
-      settings: normalizedNext,
+      settings: persistedSettings,
     }));
-    setGoogleSheetsWebhookOverride(normalizedNext.gsheetWebhookUrl);
+    setGoogleSheetsWebhookOverride(persistedSettings.gsheetWebhookUrl);
     syncSheetAuditOrFinance({
       eventType: 'تحديث إعدادات المنصة',
       actor: state.authSession.staff?.name || 'الإدارة',
-      details: `نموذج الربح: ${normalizedNext.revenueModel} · العمولة: ${normalizedNext.commissionRate}% · نطاق الكابتن: ${normalizedNext.captainMatchRadiusKm ?? 10} كم`,
+      details: `نموذج الربح: ${persistedSettings.revenueModel} · العمولة: ${persistedSettings.commissionRate}% · نطاق الكابتن: ${persistedSettings.captainMatchRadiusKm ?? 10} كم · إنستاباي: ${persistedSettings.instapayNumber || '-'}`,
     });
     showToast('تم حفظ الإعدادات والأسعار في Supabase بنجاح');
     return { ok: true };

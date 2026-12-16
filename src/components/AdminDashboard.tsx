@@ -353,6 +353,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     vehiclePricing: settings.vehiclePricing || DEFAULT_VEHICLE_PRICING,
   }));
   const [settingsSavedMsg, setSettingsSavedMsg] = useState(false);
+  const [settingsErrorMsg, setSettingsErrorMsg] = useState<string | null>(null);
+  const [isSavingSettings, setIsSavingSettings] = useState(false);
   const [pricingSavedMsg, setPricingSavedMsg] = useState<{
     ok: boolean;
     message: string;
@@ -379,7 +381,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   // Brand Logo & Google Sheets customization state
   const [logoUrlInput, setLogoUrlInput] = useState(settings.brandLogoUrl || '');
-  const [logoStatusMsg, setLogoStatusMsg] = useState<string | null>(null);
+  const [logoStatusMsg, setLogoStatusMsg] = useState<{
+    ok: boolean;
+    text: string;
+  } | null>(null);
   const [isUploadingLogo, setIsUploadingLogo] = useState(false);
   const [staffCodeMsg, setStaffCodeMsg] = useState<string | null>(null);
   const [cancellingRideId, setCancellingRideId] = useState<string | null>(null);
@@ -810,6 +815,10 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const handleSaveSettingsSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!canEditSettings || isSavingSettings) return;
+    setSettingsErrorMsg(null);
+    setSettingsSavedMsg(false);
+    setIsSavingSettings(true);
     const sanitized: PlatformSettings = {
       ...draftSettings,
       vehiclePricing: sanitizeVehiclePricingDraft(draftSettings.vehiclePricing),
@@ -852,10 +861,18 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         '01022628521',
     };
     setDraftSettings(sanitized);
-    const res = await onSaveSettings(sanitized);
-    if (!res || res.ok !== false) {
-      setSettingsSavedMsg(true);
-      setTimeout(() => setSettingsSavedMsg(false), 3000);
+    try {
+      const res = await onSaveSettings(sanitized);
+      if (res && res.ok === false) {
+        const msg = res.error || 'تعذر حفظ الإعدادات في Supabase.';
+        console.error('[AdminDashboard] Save settings error:', msg);
+        setSettingsErrorMsg(msg);
+      } else {
+        setSettingsSavedMsg(true);
+        setTimeout(() => setSettingsSavedMsg(false), 4000);
+      }
+    } finally {
+      setIsSavingSettings(false);
     }
   };
 
@@ -930,35 +947,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     e.target.value = '';
     if (!file) return;
     setIsUploadingLogo(true);
-    setLogoStatusMsg('جاري رفع الشعار إلى باكت twsilh-assets...');
+    setLogoStatusMsg({
+      ok: true,
+      text: 'جاري رفع الشعار إلى باكت twsilh-assets...',
+    });
     const res = await uploadBrandLogoToStorage(file);
     setIsUploadingLogo(false);
     if (!res.ok) {
-      setLogoStatusMsg(res.error);
+      setLogoStatusMsg({ ok: false, text: res.error });
       return;
     }
     const next = { ...settings, brandLogoUrl: res.publicUrl };
     setLogoUrlInput(res.publicUrl);
-    onSaveSettings(next);
-    setLogoStatusMsg(
-      res.storageMode === 'supabase_storage'
-        ? `تم رفع شعار TAWSELA (${res.fileName}) إلى Supabase Storage ومزامنته لحظياً.`
-        : `تم تحديث شعار TAWSELA من الملف (${res.fileName}) وحفظه محلياً.`
-    );
+    const saveRes = await onSaveSettings(next);
+    if (saveRes && saveRes.ok === false) {
+      setLogoStatusMsg({
+        ok: false,
+        text: `فشل حفظ رابط الشعار في Supabase: ${saveRes.error || 'خطأ غير معروف'}`,
+      });
+      return;
+    }
+    setLogoStatusMsg({
+      ok: true,
+      text:
+        res.storageMode === 'supabase_storage'
+          ? `تم رفع شعار TAWSELA (${res.fileName}) إلى Supabase Storage ومزامنته لحظياً.`
+          : `تم تحديث شعار TAWSELA من الملف (${res.fileName}) وحفظه في قاعدة البيانات.`,
+    });
     setTimeout(() => setLogoStatusMsg(null), 4500);
   };
 
-  const handleSaveLogoUrl = (e: React.FormEvent) => {
+  const handleSaveLogoUrl = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = sanitizeBrandLogoUrl(logoUrlInput);
     if (logoUrlInput.trim() && !cleaned) {
-      setLogoStatusMsg('يرجى إدخال رابط صورة يبدأ بـ https:// أو رفع ملف صورة.');
+      setLogoStatusMsg({
+        ok: false,
+        text: 'يرجى إدخال رابط صورة يبدأ بـ https:// أو رفع ملف صورة.',
+      });
       return;
     }
-    onSaveSettings({ ...settings, brandLogoUrl: cleaned });
-    setLogoStatusMsg(
-      cleaned ? 'تم تحديث شعار TAWSELA بالرابط الجديد بنجاح.' : 'تمت استعادة الشعار الافتراضي لـ TAWSELA.'
-    );
+    const saveRes = await onSaveSettings({ ...settings, brandLogoUrl: cleaned });
+    if (saveRes && saveRes.ok === false) {
+      setLogoStatusMsg({
+        ok: false,
+        text: `فشل حفظ الشعار في Supabase: ${saveRes.error || 'خطأ غير معروف'}`,
+      });
+      return;
+    }
+    setLogoStatusMsg({
+      ok: true,
+      text: cleaned
+        ? 'تم تحديث شعار TAWSELA بالرابط الجديد بنجاح.'
+        : 'تمت استعادة الشعار الافتراضي لـ TAWSELA.',
+    });
     setTimeout(() => setLogoStatusMsg(null), 4000);
   };
 
@@ -970,7 +1012,11 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
     const nextSettings = { ...settings, gsheetWebhookUrl: trimmed };
-    onSaveSettings(nextSettings);
+    const saveRes = await onSaveSettings(nextSettings);
+    if (saveRes && saveRes.ok === false) {
+      setGsheetStatusMsg(`فشل حفظ رابط Google Sheets في Supabase: ${saveRes.error || 'خطأ غير معروف'}`);
+      return;
+    }
 
     const targetToTest = resolveGoogleSheetsWebhookUrl(trimmed);
     if (!targetToTest) {
@@ -4653,20 +4699,39 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
             <button
               type="submit"
-              disabled={!canEditSettings}
+              disabled={!canEditSettings || isSavingSettings}
               className={`w-full h-11 rounded-2xl text-sm font-black transition-colors ${
-                canEditSettings
+                canEditSettings && !isSavingSettings
                   ? 'bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] cursor-pointer'
                   : 'bg-slate-200 text-slate-500 cursor-not-allowed'
               }`}
             >
-              {canEditSettings ? 'حفظ الإعدادات' : 'حفظ الإعدادات (يتطلب صلاحية إدارة شاملة)'}
+              {isSavingSettings
+                ? 'جاري حفظ الإعدادات في Supabase...'
+                : canEditSettings
+                ? 'حفظ الإعدادات'
+                : 'حفظ الإعدادات (يتطلب صلاحية إدارة شاملة)'}
             </button>
+
+            {settingsErrorMsg && (
+              <div
+                role="alert"
+                className="p-3 rounded-xl bg-rose-50 border border-rose-300 text-rose-900 text-xs font-bold flex items-start gap-2"
+              >
+                <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                <div className="space-y-0.5">
+                  <div>فشل حفظ الإعدادات في Supabase:</div>
+                  <div className="font-mono text-[11px] break-all text-rose-800">
+                    {settingsErrorMsg}
+                  </div>
+                </div>
+              </div>
+            )}
 
             {settingsSavedMsg && (
               <div className="p-2.5 rounded-xl bg-[#B5F329]/15 border border-[#B5F329]/50 text-[#0B1220] text-xs font-bold flex items-center gap-1.5">
                 <CheckCircle2 className="w-4 h-4 text-emerald-700 shrink-0" />
-                <span>تم حفظ الإعدادات وتطبيقها فوراً على كافة المشاوير والمحافظ.</span>
+                <span>تم حفظ الإعدادات في Supabase وتطبيقها فوراً على كافة المشاوير والمحافظ.</span>
               </div>
             )}
           </form>
@@ -4817,10 +4882,20 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {settings.brandLogoUrl && canEditSettings && (
               <button
                 type="button"
-                onClick={() => {
+                onClick={async () => {
+                  const saveRes = await onSaveSettings({ ...settings, brandLogoUrl: '' });
+                  if (saveRes && saveRes.ok === false) {
+                    setLogoStatusMsg({
+                      ok: false,
+                      text: `فشل استعادة الشعار الافتراضي في Supabase: ${saveRes.error || 'خطأ غير معروف'}`,
+                    });
+                    return;
+                  }
                   setLogoUrlInput('');
-                  onSaveSettings({ ...settings, brandLogoUrl: '' });
-                  setLogoStatusMsg('تمت استعادة الشعار الافتراضي بنجاح.');
+                  setLogoStatusMsg({
+                    ok: true,
+                    text: 'تمت استعادة الشعار الافتراضي لـ TAWSELA وحفظه في قاعدة البيانات.',
+                  });
                 }}
                 className="inline-flex items-center gap-1 text-xs font-bold text-slate-600 hover:text-slate-950 cursor-pointer shrink-0"
               >
@@ -4872,8 +4947,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             </form>
 
             {logoStatusMsg && (
-              <p className="text-xs font-bold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 break-words">
-                {logoStatusMsg}
+              <p
+                className={`text-xs font-bold rounded-xl px-3 py-2 break-words border ${
+                  logoStatusMsg.ok
+                    ? 'text-emerald-700 bg-emerald-50 border-emerald-200'
+                    : 'text-rose-800 bg-rose-50 border-rose-200'
+                }`}
+              >
+                {logoStatusMsg.text}
               </p>
             )}
           </div>
