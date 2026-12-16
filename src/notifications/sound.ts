@@ -50,10 +50,10 @@ export function playIncomingRideRingtone(): void {
     const pulses = [
       { offset: 0.0, freq: 880, dur: 0.14 },
       { offset: 0.14, freq: 1174.66, dur: 0.14 },
-      { offset: 0.28, freq: 1318.51, dur: 0.16 },
+      { offset: 0.28, freq: 1318.51, dur: 0.18 },
       { offset: 0.56, freq: 880, dur: 0.14 },
       { offset: 0.7, freq: 1174.66, dur: 0.14 },
-      { offset: 0.84, freq: 1567.98, dur: 0.22 },
+      { offset: 0.84, freq: 1567.98, dur: 0.24 },
     ];
 
     for (const p of pulses) {
@@ -63,7 +63,7 @@ export function playIncomingRideRingtone(): void {
       osc.frequency.setValueAtTime(p.freq, now + p.offset);
 
       gain.gain.setValueAtTime(0.001, now + p.offset);
-      gain.gain.exponentialRampToValueAtTime(0.16, now + p.offset + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.24, now + p.offset + 0.025);
       gain.gain.exponentialRampToValueAtTime(0.0001, now + p.offset + p.dur);
 
       osc.connect(gain);

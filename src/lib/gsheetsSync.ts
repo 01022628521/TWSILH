@@ -133,7 +133,7 @@ export async function sendToGoogleSheets(
 
   const body = JSON.stringify({
     app: 'TAWSELA',
-    management: 'إدارة أحمد عبدالحميد',
+    management: 'TAWSELA',
     region: 'كفر الشيخ',
     eventType,
     timestamp: new Date().toISOString(),

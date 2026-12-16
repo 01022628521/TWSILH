@@ -84,7 +84,7 @@ export const BrandLogo: React.FC<BrandLogoProps> = ({
                 : 'text-slate-600'
             }`}
           >
-            إدارة أحمد عبدالحميد
+            مشاوير وتوصيل طرود كفر الشيخ
           </span>
         )}
       </div>

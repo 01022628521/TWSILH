@@ -1881,7 +1881,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                         )}
                       </div>
                       <div className="text-[11px] text-slate-300 truncate mt-0.5">
-                        {activeRequest.hidePhoneNumber ?? true
+                        {activeRequest.hidePhoneNumber ?? false
                           ? 'رقمك مخفي — التواصل مع الكابتن عبر الشات فقط'
                           : 'رقمك مرئي للكابتن بعد القبول'}
                       </div>
@@ -1892,12 +1892,12 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                     onClick={() => onTogglePhonePrivacy?.(activeRequest.id)}
                     className="min-h-[36px] px-2.5 rounded-xl bg-slate-800 hover:bg-slate-700 border border-slate-700 text-[11px] font-bold text-[#B5F329] flex items-center gap-1 shrink-0 cursor-pointer"
                   >
-                    {(activeRequest.hidePhoneNumber ?? true) ? (
+                    {(activeRequest.hidePhoneNumber ?? false) ? (
                       <EyeOff className="w-3.5 h-3.5" />
                     ) : (
                       <Eye className="w-3.5 h-3.5" />
                     )}
-                    <span>{(activeRequest.hidePhoneNumber ?? true) ? 'مخفي' : 'مرئي'}</span>
+                    <span>{(activeRequest.hidePhoneNumber ?? false) ? 'مخفي' : 'مرئي'}</span>
                   </button>
                 </div>
 
@@ -3460,7 +3460,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                   </div>
                 </div>
                 <div className="flex items-center justify-between text-[11px] pt-2 border-t border-slate-800 text-slate-300">
-                  <span>إدارة أحمد عبدالحميد</span>
+                  <span>TAWSELA</span>
                   <span className="font-bold text-[#B5F329]">كفر الشيخ</span>
                 </div>
               </div>
@@ -3525,7 +3525,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                   className="w-full px-3 py-2.5 rounded-xl bg-slate-50 hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A] cursor-pointer"
                 >
                   <span className="flex items-center gap-2">
-                    {(activeRequest ? activeRequest.hidePhoneNumber ?? true : hidePhoneNumber) ? (
+                    {(activeRequest ? activeRequest.hidePhoneNumber ?? false : hidePhoneNumber) ? (
                       <EyeOff className="w-4 h-4 text-[#4D7805]" />
                     ) : (
                       <Eye className="w-4 h-4 text-slate-600" />
@@ -3533,7 +3533,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                     <span>إخفاء رقم الهاتف عن الكابتن</span>
                   </span>
                   <span className="px-2 py-0.5 rounded-md bg-[#B5F329] text-[#0F172A] text-[10px] font-black">
-                    {(activeRequest ? activeRequest.hidePhoneNumber ?? true : hidePhoneNumber)
+                    {(activeRequest ? activeRequest.hidePhoneNumber ?? false : hidePhoneNumber)
                       ? 'مفعل'
                       : 'معطل'}
                   </span>
@@ -3768,7 +3768,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
           orderId={activeRequest.id}
           viewerRole="rider"
           counterpartName={assignedCaptainInfo.driverName}
-          hidePhoneNumber={activeRequest.hidePhoneNumber ?? true}
+          hidePhoneNumber={activeRequest.hidePhoneNumber ?? false}
           orderMessages={orderMessages}
           legacyChatMessages={activeRequest.chatMessages}
           onSendMessage={(text, quickTag) =>

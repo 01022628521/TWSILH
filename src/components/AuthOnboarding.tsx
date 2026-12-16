@@ -2245,7 +2245,7 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       </main>
 
       <footer className="py-5 px-4 text-center text-xs font-bold text-[#0B1220]/80">
-        إدارة أحمد عبدالحميد
+        TAWSELA — مشاوير وتوصيل طرود كفر الشيخ
       </footer>
 
       {isForgotPwdOpen && (

@@ -814,7 +814,7 @@ export const DriverMode: React.FC<DriverModeProps> = ({
       : captainPickupFallbackEst?.estimatedMinutes ?? null;
 
   const whatsappMessage = [
-    `مرحباً إدارة TAWSELA (أحمد عبدالحميد)، أرغب في تأكيد شحن محفظتي:`,
+    `مرحباً إدارة TAWSELA، أرغب في تأكيد شحن محفظتي:`,
     `• اسم الكابتن: ${currentDriver.name}`,
     `• كود الكابتن: ${currentDriver.id}`,
     `• نوع المركبة: ${currentVehicleOpt.name}`,
@@ -875,19 +875,21 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     void unlockNotificationAudio();
                     onToggleSound();
                   }}
-                  title={soundEnabled ? 'كتم صوت التنبيهات' : 'تشغيل رنين الطلبات'}
-                  aria-label={soundEnabled ? 'كتم صوت التنبيهات' : 'تشغيل رنين الطلبات'}
-                  className={`w-10 h-10 rounded-2xl border flex items-center justify-center cursor-pointer transition-colors ${
+                  title={soundEnabled ? 'كتم صوت التنبيهات' : 'تفعيل رنين الطلبات'}
+                  aria-label={soundEnabled ? 'كتم صوت التنبيهات' : 'تفعيل رنين الطلبات'}
+                  aria-pressed={soundEnabled}
+                  className={`min-h-[40px] px-2.5 py-1.5 rounded-2xl border text-[11px] font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
                     soundEnabled
                       ? 'bg-[#B5F329]/25 hover:bg-[#B5F329]/40 border-[#9FE01E] text-[#0F172A]'
                       : 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-500'
                   }`}
                 >
                   {soundEnabled ? (
-                    <Volume2 className="w-4 h-4" />
+                    <Volume2 className="w-4 h-4 shrink-0" />
                   ) : (
-                    <VolumeX className="w-4 h-4" />
+                    <VolumeX className="w-4 h-4 shrink-0" />
                   )}
+                  <span>{soundEnabled ? 'الصوت' : 'مكتوم'}</span>
                 </button>
               )}
               <button
@@ -1329,8 +1331,11 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     <BellRing className="w-5 h-5" />
                   </span>
                   <div>
-                    <div className="text-xs font-black text-[#B5F329]">
-                      طلب جديد وارد الآن!
+                    <div className="text-xs font-black text-[#B5F329] flex items-center gap-1.5">
+                      <span>طلب جديد وارد الآن!</span>
+                      <span className="px-1.5 py-0.5 rounded bg-white/10 text-[10px] font-bold text-slate-200">
+                        {soundEnabled ? 'رنين مفعل' : 'مكتوم'}
+                      </span>
                     </div>
                     <div className="text-sm font-black text-white">
                       {incomingOrderAlert.request.passengerName} · يبعد {incomingOrderAlert.distanceKm} كم
@@ -2039,20 +2044,24 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                 </button>
               )}
 
-              {/* Rider Quick Contact (Call / WhatsApp / In-App Chat) */}
-              {(() => {
-                const isRiderPhoneHidden =
-                  activeDriverTrip.hidePhoneNumber === true ||
-                  !activeDriverTrip.passengerPhone;
-                const totalMsgs = Math.max(
-                  orderMessages.length,
-                  activeDriverTrip.chatMessages.length
-                );
-                const riderNormPhone = normalizePhoneInput(activeDriverTrip.passengerPhone || '');
-                const riderTelDigits = riderNormPhone || (activeDriverTrip.passengerPhone || '').replace(/\D/g, '');
-                const riderWa = riderTelDigits.startsWith('0')
-                  ? `2${riderTelDigits}`
-                  : riderTelDigits;
+              {/* Rider Quick Contact (Call / WhatsApp / In-App Chat) — automatically hidden when finished or cancelled */}
+              {!['completed', 'delivered', 'returned', 'cancelled', 'failed_delivery'].includes(
+                activeDriverTrip.status
+              ) &&
+                (() => {
+                  const riderNormPhone = normalizePhoneInput(activeDriverTrip.passengerPhone || '');
+                  const riderTelDigits =
+                    riderNormPhone || (activeDriverTrip.passengerPhone || '').replace(/\D/g, '');
+                  const hasValidRiderPhone = riderTelDigits.length >= 8;
+                  const isRiderPhoneHidden =
+                    activeDriverTrip.hidePhoneNumber === true || !hasValidRiderPhone;
+                  const totalMsgs = Math.max(
+                    orderMessages.length,
+                    activeDriverTrip.chatMessages.length
+                  );
+                  const riderWa = riderTelDigits.startsWith('0')
+                    ? `2${riderTelDigits}`
+                    : riderTelDigits;
 
                 return (
                   <div className="pt-2.5 border-t border-slate-100 space-y-2.5">

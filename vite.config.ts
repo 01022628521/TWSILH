@@ -64,7 +64,7 @@ self.addEventListener('activate', async () => {
           name: 'TAWSELA',
           short_name: 'TAWSELA',
           description:
-            'منصة TAWSELA (إدارة أحمد عبدالحميد) لحجز التوكتوك والموتوسيكل والسيارة الملاكي بالتفاوض المباشر في محافظة كفر الشيخ.',
+            'منصة TAWSELA لحجز التوكتوك والموتوسيكل والسيارة الملاكي بالتفاوض المباشر وتوصيل الطرود في محافظة كفر الشيخ.',
           theme_color: '#B5F329',
           background_color: '#0F172A',
           display: 'standalone',

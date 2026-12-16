@@ -643,7 +643,13 @@ export default function App() {
   const [adminAlerts, setAdminAlerts] = useState<AdminAlertItem[]>([]);
   const [fallbackLogs, setFallbackLogs] = useState<FallbackLogEntry[]>([]);
   const [showNotifCenter, setShowNotifCenter] = useState(false);
-  const [soundEnabled, setSoundEnabled] = useState(true);
+  const [soundEnabled, setSoundEnabled] = useState<boolean>(() => {
+    try {
+      return localStorage.getItem('twsilh_sound_enabled_v1') !== 'false';
+    } catch {
+      return true;
+    }
+  });
   const [incomingCaptainOrder, setIncomingCaptainOrder] = useState<{
     request: RideRequest;
     distanceKm: number;
@@ -1209,8 +1215,15 @@ export default function App() {
   const handleToggleSound = useCallback(() => {
     setSoundEnabled((prev) => {
       const next = !prev;
+      try {
+        localStorage.setItem('twsilh_sound_enabled_v1', next ? 'true' : 'false');
+      } catch {
+        // ignore storage errors
+      }
       if (next) {
-        void unlockNotificationAudio();
+        void unlockNotificationAudio().then(() => {
+          playNotificationChime('P2');
+        });
       }
       return next;
     });
@@ -1237,10 +1250,6 @@ export default function App() {
         return;
       }
       const prox = evaluateCaptainProximity(drv, ride, ctx.radiusKm);
-      const hasExplicitGps = drv.currentLat != null && drv.currentLng != null;
-      if (!prox.eligible && hasExplicitGps) {
-        return;
-      }
       alertedRealtimeRideIdsRef.current.add(ride.id);
       const isDeliveryOrder = ride.serviceType === 'delivery';
       const pickupSum = `${getCenterById(ride.pickupCenterId).name} - ${ride.pickupDistrict}`;
@@ -5349,7 +5358,7 @@ export default function App() {
     const hidePhoneNumber =
       payload.hidePhoneNumber ??
       state.authSession.passenger?.defaultHidePhoneNumber ??
-      true;
+      false;
     const isDelivery = payload.serviceType === 'delivery';
     const orderId = `${isDelivery ? 'PKG' : 'REQ'}-${Date.now().toString().slice(-5)}${Math.floor(10 + Math.random() * 89)}`;
     const otpCode = isDelivery ? String(Math.floor(1000 + Math.random() * 9000)) : undefined;
@@ -7441,6 +7450,18 @@ export default function App() {
         d.id === driverId ? { ...d, isOnline: nextOnline } : d
       ),
     }));
+    if (nextOnline) {
+      if (captainProximityRef.current.selectedDriver?.id === driverId) {
+        captainProximityRef.current = {
+          ...captainProximityRef.current,
+          selectedDriver: {
+            ...captainProximityRef.current.selectedDriver,
+            isOnline: true,
+          },
+        };
+      }
+      void refreshDriverRides(false);
+    }
   };
 
   const handleUpdateDriverLocation = (

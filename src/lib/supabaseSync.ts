@@ -901,6 +901,8 @@ export function mapRowToOffer(row: RowRecord): DriverOffer {
     requestId: pickStr(row, ['ride_id', 'request_id', 'requestId'], ''),
     driverId: pickStr(row, ['driver_id', 'driverId'], ''),
     driverName: pickStr(row, ['driver_name', 'driverName'], 'كابتن'),
+    driverPhone:
+      normalizePhoneInput(pickStr(row, ['driver_phone', 'driverPhone'], '')) || undefined,
     avatarUrl:
       sanitizeAvatarUrl(pickStr(row, ['avatar_url', 'avatarUrl'], '')) || undefined,
     carModel: pickStr(row, ['car_model', 'carModel'], ''),
@@ -4785,7 +4787,12 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
     };
   }
   try {
-    const { data, error } = await supabase.from('platform_settings').select('*');
+    const { data, error } = await supabase
+      .from('platform_settings')
+      .select('id,collection_phone')
+      .or(
+        `id.like.${ORDER_CHAT_RIDER_PREFIX}%,id.like.${ORDER_CHAT_CAPTAIN_PREFIX}%,id.like.${SUPPORT_THREAD_PREFIX}%,id.like.${SUPPORT_MSG_USER_PREFIX}%,id.like.${SUPPORT_MSG_ADMIN_PREFIX}%,id.like.${PWD_RESET_PREFIX}%,id.like.${TRIP_REVIEW_PREFIX}%,id.like.${RIDER_COMPLAINT_FB_PREFIX}%`
+      );
     if (error) {
       return {
         ok: false,
@@ -4878,14 +4885,59 @@ export async function fetchPassengerActiveRideAndOffersFromSupabase(
       !geoRes.error && geoRes.data
         ? parseRideGeoFromSettingsRows([geoRes.data as RowRecord])
         : new Map<string, RideGeoPayload>();
-    const ride = mergeRideGeoIntoRide(mappedRide, rideGeoMap);
+    let ride = mergeRideGeoIntoRide(mappedRide, rideGeoMap);
 
-    const offers =
+    let offers =
       !offersRes.error && Array.isArray(offersRes.data)
         ? (offersRes.data as RowRecord[])
             .map(mapRowToOffer)
             .filter((o) => o.source !== 'simulated' && !o.driverId.startsWith('sim-'))
         : [];
+
+    const assignedDrvId = ride.assignedDriverId || ride.assignedOffer?.driverId || '';
+    if (assignedDrvId && !ride.assignedOffer?.driverPhone) {
+      let resolvedPhone = '';
+      const [accRes, drvRes] = await Promise.all([
+        supabase
+          .from('accounts')
+          .select('phone,driver_id')
+          .eq('driver_id', assignedDrvId)
+          .limit(1)
+          .maybeSingle(),
+        supabase
+          .from('drivers')
+          .select('phone,id')
+          .eq('id', assignedDrvId)
+          .limit(1)
+          .maybeSingle(),
+      ]);
+      if (!drvRes.error && drvRes.data) {
+        resolvedPhone = normalizePhoneInput(
+          pickStr(drvRes.data as RowRecord, ['phone'], '')
+        );
+      }
+      if (!resolvedPhone && !accRes.error && accRes.data) {
+        resolvedPhone = normalizePhoneInput(
+          pickStr(accRes.data as RowRecord, ['phone'], '')
+        );
+      }
+      if (resolvedPhone) {
+        if (ride.assignedOffer) {
+          ride = {
+            ...ride,
+            assignedOffer: {
+              ...ride.assignedOffer,
+              driverPhone: resolvedPhone,
+            },
+          };
+        }
+        offers = offers.map((o) =>
+          o.driverId === assignedDrvId && !o.driverPhone
+            ? { ...o, driverPhone: resolvedPhone }
+            : o
+        );
+      }
+    }
 
     return { ok: true, activeRide: ride, offers };
   } catch {
