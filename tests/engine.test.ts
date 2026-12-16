@@ -1742,6 +1742,211 @@ test('Extended platform_settings (app_config_ext) preserves InstaPay, radius, su
   assert.match(formattedErr, /Schema cache mismatch/);
 });
 
+test('Admin RPC platform_settings payload builder merges existing row columns without nullifying and sessionStorage secret helpers work', async () => {
+  const {
+    ADMIN_SETTINGS_SECRET_STORAGE_KEY,
+    PLATFORM_EXTENDED_CONFIG_ROW_ID,
+    buildAdminPlatformSettingsPayloadRows,
+    clearStoredAdminSettingsSecret,
+    getStoredAdminSettingsSecret,
+    mergePlatformSettingsRows,
+    setStoredAdminSettingsSecret,
+  } = await import('../src/lib/supabaseSync.ts');
+  const { DEFAULT_VEHICLE_PRICING } = await import('../src/data/seedData.ts');
 
+  const existingRows = [
+    {
+      id: 'default',
+      revenue_model: 'commission',
+      commission_percent: 10,
+      welcome_bonus: 25,
+      min_wallet_limit: 0,
+      collection_phone: '01022628521',
+      vodafone_cash_number: '01022628521',
+      instapay_number: '01022628521',
+      created_at: '2026-01-01T00:00:00.000Z',
+      custom_meta_col: 'keep-me',
+    },
+    {
+      id: PLATFORM_EXTENDED_CONFIG_ROW_ID,
+      revenue_model: 'commission',
+      commission_percent: 0,
+      welcome_bonus: 0,
+      min_wallet_limit: 0,
+      collection_phone: '{}',
+      created_at: '2026-01-01T00:00:00.000Z',
+      extra_ext_flag: true,
+    },
+    {
+      id: 'pricing_car',
+      revenue_model: 'commission',
+      commission_percent: 0,
+      welcome_bonus: 0,
+      min_wallet_limit: 0,
+      collection_phone: '35|6',
+      created_at: '2026-01-01T00:00:00.000Z',
+    },
+  ];
 
+  const built = buildAdminPlatformSettingsPayloadRows(
+    {
+      revenueModel: 'percentage',
+      commissionRate: 14,
+      minWalletLimit: -30,
+      welcomeBonus: 40,
+      subscriptionCadence: 'daily',
+      subscriptionDailyFee: 30,
+      subscriptionMonthlyFee: 450,
+      captainMatchRadiusKm: 15,
+      vodafoneCashNumber: '01099998888',
+      instapayNumber: 'taw@instapay',
+      vehiclePricing: {
+        ...DEFAULT_VEHICLE_PRICING,
+        car: { baseFare: 50, perKm: 8 },
+      },
+    },
+    existingRows,
+    { rowId: 'default', nowIso: '2026-12-16T12:00:00.000Z' }
+  );
+
+  assert.equal(built.rowsToSave.length, 6);
+  const ids = built.rowsToSave.map((r) => r.id);
+  assert.deepEqual(ids, [
+    'default',
+    'app_config_ext',
+    'pricing_toktok',
+    'pricing_motorcycle',
+    'pricing_car',
+    'pricing_delivery',
+  ]);
+
+  const mainRow = built.rowsToSave.find((r) => r.id === 'default')!;
+  assert.equal(mainRow.created_at, '2026-01-01T00:00:00.000Z');
+  assert.equal(mainRow.custom_meta_col, 'keep-me');
+  assert.equal(mainRow.commission_percent, 14);
+  assert.equal(mainRow.instapay_number, 'taw@instapay');
+  assert.equal(mainRow.vodafone_cash_number, '01099998888');
+
+  const extRow = built.rowsToSave.find((r) => r.id === 'app_config_ext')!;
+  assert.equal(extRow.created_at, '2026-01-01T00:00:00.000Z');
+  assert.equal(extRow.extra_ext_flag, true);
+
+  const carRow = built.rowsToSave.find((r) => r.id === 'pricing_car')!;
+  assert.equal(carRow.created_at, '2026-01-01T00:00:00.000Z');
+  assert.equal(carRow.collection_phone, '50|8');
+
+  const remerged = mergePlatformSettingsRows(built.rowsToSave);
+  assert.equal(remerged.settings?.commissionRate, 14);
+  assert.equal(remerged.settings?.instapayNumber, 'taw@instapay');
+  assert.equal(remerged.settings?.captainMatchRadiusKm, 15);
+  assert.deepEqual(remerged.settings?.vehiclePricing?.car, { baseFare: 50, perKm: 8 });
+
+  const mem = new Map<string, string>();
+  (globalThis as unknown as { window?: unknown }).window = {
+    sessionStorage: {
+      getItem: (k: string) => mem.get(k) ?? null,
+      setItem: (k: string, v: string) => {
+        mem.set(k, v);
+      },
+      removeItem: (k: string) => {
+        mem.delete(k);
+      },
+    },
+  };
+  setStoredAdminSettingsSecret('  secret-123  ');
+  assert.equal(mem.get(ADMIN_SETTINGS_SECRET_STORAGE_KEY), 'secret-123');
+  assert.equal(getStoredAdminSettingsSecret(), 'secret-123');
+  clearStoredAdminSettingsSecret();
+  assert.equal(getStoredAdminSettingsSecret(), '');
+});
+
+test('Security invariants: zero direct browser writes/deletes on platform_settings and wallet_transactions, zero DELETE on protected tables, and strict 13-table usage', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+
+  const srcRoot = path.resolve(process.cwd(), 'src');
+  const files: string[] = [];
+  const walk = (dir: string) => {
+    for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        walk(full);
+      } else if (/\.(ts|tsx)$/.test(entry.name)) {
+        files.push(full);
+      }
+    }
+  };
+  walk(srcRoot);
+
+  const allowedTables = new Set([
+    'accounts',
+    'drivers',
+    'riders',
+    'staff',
+    'rides',
+    'ride_offers',
+    'wallet_transactions',
+    'platform_settings',
+    'support_threads',
+    'support_messages',
+    'order_messages',
+    'captain_penalty_logs',
+    'rider_complaints',
+  ]);
+
+  const discoveredTables = new Set<string>();
+  const directProtectedWrites: string[] = [];
+  const directDeletes: string[] = [];
+
+  for (const file of files) {
+    const raw = fs.readFileSync(file, 'utf8');
+    // Ignore SQL migration reference string constant at bottom of supabaseSync.ts
+    const sqlBoundary = raw.indexOf('export const SUPABASE_PRODUCTION_RLS_SQL');
+    const code = sqlBoundary >= 0 ? raw.slice(0, sqlBoundary) : raw;
+
+    for (const match of code.matchAll(/\.from\(\s*['"]([a-z0-9_]+)['"]\s*\)/g)) {
+      discoveredTables.add(match[1]);
+    }
+
+    const protectedWriteRe =
+      /\.from\(\s*['"](platform_settings|wallet_transactions)['"]\s*\)\s*\.(insert|update|upsert|delete)\s*\(/g;
+    for (const match of code.matchAll(protectedWriteRe)) {
+      directProtectedWrites.push(`${path.basename(file)}: ${match[1]}.${match[2]}()`);
+    }
+
+    const anyTableDeleteRe = /\.from\(\s*['"]([a-z0-9_]+)['"]\s*\)[\s\S]{0,160}?\.delete\s*\(/g;
+    for (const match of code.matchAll(anyTableDeleteRe)) {
+      directDeletes.push(`${path.basename(file)}: ${match[1]}.delete()`);
+    }
+
+    assert.equal(
+      /sb_secret_|service_role/.test(code.replace(/isForbiddenSecretKey|VITE_SUPABASE_PUBLISHABLE_KEY|service_role|sb_secret_/g, '')),
+      false
+    );
+  }
+
+  assert.deepEqual(directProtectedWrites, [], 'No direct client writes allowed on platform_settings or wallet_transactions');
+  assert.deepEqual(directDeletes, [], 'No direct DELETE calls allowed against Supabase tables from browser');
+
+  for (const tbl of discoveredTables) {
+    assert.equal(
+      allowedTables.has(tbl),
+      true,
+      `Unexpected Supabase table queried in src: ${tbl}`
+    );
+  }
+
+  const { syncUpsertTransaction } = await import('../src/lib/supabaseSync.ts');
+  const txSaveRes = await syncUpsertTransaction({
+    id: 'TX-TEST-1',
+    driverId: 'DRV-1',
+    driverName: 'كابتن تجريبي',
+    type: 'topup',
+    amount: 50,
+    balanceAfter: 100,
+    description: 'اختبار أمان المحفظة',
+    createdAt: '2026-12-16 12:00',
+  });
+  assert.equal(txSaveRes.ok, true);
+});
 

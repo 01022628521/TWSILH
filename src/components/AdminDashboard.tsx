@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertTriangle,
   ArrowDownUp,
@@ -88,7 +88,10 @@ import {
 import {
   SUPABASE_PRODUCTION_RLS_SQL,
   SUPABASE_SETUP_SQL,
+  clearStoredAdminSettingsSecret,
+  getStoredAdminSettingsSecret,
   isPasswordResetExpired,
+  setStoredAdminSettingsSecret,
 } from '../lib/supabaseSync';
 import { QUEUE_TOPOLOGY_SPEC, SQL_SCHEMA_DDL } from '../notifications/schema';
 import {
@@ -154,8 +157,14 @@ interface AdminDashboardProps {
   onTriggerDailyDigest: () => void;
   onSettleDriverCod: (driverId: string) => void;
   onSaveSettings: (
-    next: PlatformSettings
-  ) => Promise<{ ok: boolean; error?: string } | void> | void;
+    next: PlatformSettings,
+    adminSecret?: string
+  ) => Promise<{
+    ok: boolean;
+    error?: string;
+    invalidSecret?: boolean;
+    missingSecret?: boolean;
+  } | void> | void;
   onTopUpDriver: (
     driverId: string,
     amount: number,
@@ -360,6 +369,15 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     message: string;
   } | null>(null);
   const [isSavingPricing, setIsSavingPricing] = useState(false);
+  const [hasSessionAdminSecret, setHasSessionAdminSecret] = useState<boolean>(() =>
+    Boolean(getStoredAdminSettingsSecret())
+  );
+  const [showAdminSecretModal, setShowAdminSecretModal] = useState(false);
+  const [adminSecretInput, setAdminSecretInput] = useState('');
+  const [showAdminSecretChars, setShowAdminSecretChars] = useState(false);
+  const [adminSecretModalError, setAdminSecretModalError] = useState<string | null>(null);
+  const [isSubmittingSecretModal, setIsSubmittingSecretModal] = useState(false);
+  const pendingSettingsSaveRef = useRef<((secret: string) => Promise<void>) | null>(null);
   const [driverStatusFilter, setDriverStatusFilter] = useState<
     'all' | 'pending_approval' | 'approved' | 'rejected_suspended'
   >('all');
@@ -781,11 +799,71 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     };
   }, [trackedPickupPin, trackedDropoffPin, trackedRouteKey, trackedOsrmRoute?.key]);
 
+  const runWithAdminSettingsSecret = useCallback(
+    async (task: (secret: string) => Promise<void>) => {
+      const existing = getStoredAdminSettingsSecret();
+      if (existing) {
+        setHasSessionAdminSecret(true);
+        await task(existing);
+        return;
+      }
+      pendingSettingsSaveRef.current = task;
+      setAdminSecretInput('');
+      setAdminSecretModalError(null);
+      setShowAdminSecretChars(false);
+      setShowAdminSecretModal(true);
+    },
+    []
+  );
+
+  const promptForInvalidAdminSecret = useCallback(
+    (errorMsg: string, retryTask: (secret: string) => Promise<void>) => {
+      clearStoredAdminSettingsSecret();
+      setHasSessionAdminSecret(false);
+      pendingSettingsSaveRef.current = retryTask;
+      setAdminSecretInput('');
+      setAdminSecretModalError(errorMsg);
+      setShowAdminSecretChars(false);
+      setShowAdminSecretModal(true);
+    },
+    []
+  );
+
+  const handleSubmitAdminSecretModal = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = adminSecretInput.trim();
+    if (!trimmed) {
+      setAdminSecretModalError('يرجى إدخال رمز أمان الإدارة السري.');
+      return;
+    }
+    setStoredAdminSettingsSecret(trimmed);
+    setHasSessionAdminSecret(true);
+    setAdminSecretModalError(null);
+    const pendingTask = pendingSettingsSaveRef.current;
+    pendingSettingsSaveRef.current = null;
+    setShowAdminSecretModal(false);
+    setAdminSecretInput('');
+    if (pendingTask) {
+      setIsSubmittingSecretModal(true);
+      try {
+        await pendingTask(trimmed);
+      } finally {
+        setIsSubmittingSecretModal(false);
+      }
+    }
+  };
+
+  const handleCancelAdminSecretModal = () => {
+    pendingSettingsSaveRef.current = null;
+    setShowAdminSecretModal(false);
+    setAdminSecretInput('');
+    setAdminSecretModalError(null);
+  };
+
   const handleSavePricingOnly = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!canEditSettings) return;
+    if (!canEditSettings || isSavingPricing) return;
     setPricingSavedMsg(null);
-    setIsSavingPricing(true);
     const sanitizedPricing = sanitizeVehiclePricingDraft(draftSettings.vehiclePricing);
     const nextSettings: PlatformSettings = {
       ...settings,
@@ -793,24 +871,34 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       vehiclePricing: sanitizedPricing,
     };
     setDraftSettings(nextSettings);
-    try {
-      const res = await onSaveSettings(nextSettings);
-      if (res && res.ok === false) {
-        setPricingSavedMsg({
-          ok: false,
-          message: `تعذر حفظ الأسعار في قاعدة البيانات: ${res.error || 'خطأ غير معروف'}`,
-        });
-      } else {
-        setPricingSavedMsg({
-          ok: true,
-          message:
-            'تم حفظ أسعار المركبات وسعر الكيلو في قاعدة البيانات وتطبيقها فوراً على الطلبات الجديدة.',
-        });
-        setTimeout(() => setPricingSavedMsg(null), 5000);
+
+    const executeSavePricing = async (secret: string) => {
+      setIsSavingPricing(true);
+      try {
+        const res = await onSaveSettings(nextSettings, secret);
+        if (res && res.ok === false) {
+          const msg = res.error || 'خطأ غير معروف';
+          setPricingSavedMsg({
+            ok: false,
+            message: `تعذر حفظ الأسعار في قاعدة البيانات: ${msg}`,
+          });
+          if (res.invalidSecret || res.missingSecret) {
+            promptForInvalidAdminSecret(msg, executeSavePricing);
+          }
+        } else {
+          setPricingSavedMsg({
+            ok: true,
+            message:
+              'تم حفظ أسعار المركبات وسعر الكيلو في قاعدة البيانات وتطبيقها فوراً على الطلبات الجديدة.',
+          });
+          setTimeout(() => setPricingSavedMsg(null), 5000);
+        }
+      } finally {
+        setIsSavingPricing(false);
       }
-    } finally {
-      setIsSavingPricing(false);
-    }
+    };
+
+    await runWithAdminSettingsSecret(executeSavePricing);
   };
 
   const handleSaveSettingsSubmit = async (e: React.FormEvent) => {
@@ -818,7 +906,6 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     if (!canEditSettings || isSavingSettings) return;
     setSettingsErrorMsg(null);
     setSettingsSavedMsg(false);
-    setIsSavingSettings(true);
     const sanitized: PlatformSettings = {
       ...draftSettings,
       vehiclePricing: sanitizeVehiclePricingDraft(draftSettings.vehiclePricing),
@@ -861,19 +948,28 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
         '01022628521',
     };
     setDraftSettings(sanitized);
-    try {
-      const res = await onSaveSettings(sanitized);
-      if (res && res.ok === false) {
-        const msg = res.error || 'تعذر حفظ الإعدادات في Supabase.';
-        console.error('[AdminDashboard] Save settings error:', msg);
-        setSettingsErrorMsg(msg);
-      } else {
-        setSettingsSavedMsg(true);
-        setTimeout(() => setSettingsSavedMsg(false), 4000);
+
+    const executeSaveSettings = async (secret: string) => {
+      setIsSavingSettings(true);
+      try {
+        const res = await onSaveSettings(sanitized, secret);
+        if (res && res.ok === false) {
+          const msg = res.error || 'تعذر حفظ الإعدادات في Supabase.';
+          console.error('[AdminDashboard] Save settings error:', msg);
+          setSettingsErrorMsg(msg);
+          if (res.invalidSecret || res.missingSecret) {
+            promptForInvalidAdminSecret(msg, executeSaveSettings);
+          }
+        } else {
+          setSettingsSavedMsg(true);
+          setTimeout(() => setSettingsSavedMsg(false), 4000);
+        }
+      } finally {
+        setIsSavingSettings(false);
       }
-    } finally {
-      setIsSavingSettings(false);
-    }
+    };
+
+    await runWithAdminSettingsSecret(executeSaveSettings);
   };
 
   const handleConfirmTopUp = (e: React.FormEvent) => {
@@ -959,22 +1055,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
     }
     const next = { ...settings, brandLogoUrl: res.publicUrl };
     setLogoUrlInput(res.publicUrl);
-    const saveRes = await onSaveSettings(next);
-    if (saveRes && saveRes.ok === false) {
+
+    const executeSaveLogoUpload = async (secret: string) => {
+      const saveRes = await onSaveSettings(next, secret);
+      if (saveRes && saveRes.ok === false) {
+        const errText = saveRes.error || 'خطأ غير معروف';
+        setLogoStatusMsg({
+          ok: false,
+          text: `فشل حفظ رابط الشعار في Supabase: ${errText}`,
+        });
+        if (saveRes.invalidSecret || saveRes.missingSecret) {
+          promptForInvalidAdminSecret(errText, executeSaveLogoUpload);
+        }
+        return;
+      }
       setLogoStatusMsg({
-        ok: false,
-        text: `فشل حفظ رابط الشعار في Supabase: ${saveRes.error || 'خطأ غير معروف'}`,
+        ok: true,
+        text:
+          res.storageMode === 'supabase_storage'
+            ? `تم رفع شعار TAWSELA (${res.fileName}) إلى Supabase Storage ومزامنته لحظياً.`
+            : `تم تحديث شعار TAWSELA من الملف (${res.fileName}) وحفظه في قاعدة البيانات.`,
       });
-      return;
-    }
-    setLogoStatusMsg({
-      ok: true,
-      text:
-        res.storageMode === 'supabase_storage'
-          ? `تم رفع شعار TAWSELA (${res.fileName}) إلى Supabase Storage ومزامنته لحظياً.`
-          : `تم تحديث شعار TAWSELA من الملف (${res.fileName}) وحفظه في قاعدة البيانات.`,
-    });
-    setTimeout(() => setLogoStatusMsg(null), 4500);
+      setTimeout(() => setLogoStatusMsg(null), 4500);
+    };
+
+    await runWithAdminSettingsSecret(executeSaveLogoUpload);
   };
 
   const handleSaveLogoUrl = async (e: React.FormEvent) => {
@@ -987,21 +1092,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       });
       return;
     }
-    const saveRes = await onSaveSettings({ ...settings, brandLogoUrl: cleaned });
-    if (saveRes && saveRes.ok === false) {
+
+    const executeSaveLogoUrl = async (secret: string) => {
+      const saveRes = await onSaveSettings({ ...settings, brandLogoUrl: cleaned }, secret);
+      if (saveRes && saveRes.ok === false) {
+        const errText = saveRes.error || 'خطأ غير معروف';
+        setLogoStatusMsg({
+          ok: false,
+          text: `فشل حفظ الشعار في Supabase: ${errText}`,
+        });
+        if (saveRes.invalidSecret || saveRes.missingSecret) {
+          promptForInvalidAdminSecret(errText, executeSaveLogoUrl);
+        }
+        return;
+      }
       setLogoStatusMsg({
-        ok: false,
-        text: `فشل حفظ الشعار في Supabase: ${saveRes.error || 'خطأ غير معروف'}`,
+        ok: true,
+        text: cleaned
+          ? 'تم تحديث شعار TAWSELA بالرابط الجديد بنجاح.'
+          : 'تمت استعادة الشعار الافتراضي لـ TAWSELA.',
       });
-      return;
-    }
-    setLogoStatusMsg({
-      ok: true,
-      text: cleaned
-        ? 'تم تحديث شعار TAWSELA بالرابط الجديد بنجاح.'
-        : 'تمت استعادة الشعار الافتراضي لـ TAWSELA.',
-    });
-    setTimeout(() => setLogoStatusMsg(null), 4000);
+      setTimeout(() => setLogoStatusMsg(null), 4000);
+    };
+
+    await runWithAdminSettingsSecret(executeSaveLogoUrl);
   };
 
   const handleSaveAndTestGsheets = async (e: React.FormEvent) => {
@@ -1012,22 +1126,31 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       return;
     }
     const nextSettings = { ...settings, gsheetWebhookUrl: trimmed };
-    const saveRes = await onSaveSettings(nextSettings);
-    if (saveRes && saveRes.ok === false) {
-      setGsheetStatusMsg(`فشل حفظ رابط Google Sheets في Supabase: ${saveRes.error || 'خطأ غير معروف'}`);
-      return;
-    }
 
-    const targetToTest = resolveGoogleSheetsWebhookUrl(trimmed);
-    if (!targetToTest) {
-      setGsheetStatusMsg('تم حفظ الوضع المحلي الاحتياطي (يمكنك تفعيل الربط بإضافة رابط Web App أو متغير البيئة).');
-      return;
-    }
+    const executeSaveGsheets = async (secret: string) => {
+      const saveRes = await onSaveSettings(nextSettings, secret);
+      if (saveRes && saveRes.ok === false) {
+        const errText = saveRes.error || 'خطأ غير معروف';
+        setGsheetStatusMsg(`فشل حفظ رابط Google Sheets في Supabase: ${errText}`);
+        if (saveRes.invalidSecret || saveRes.missingSecret) {
+          promptForInvalidAdminSecret(errText, executeSaveGsheets);
+        }
+        return;
+      }
 
-    setTestingGsheet(true);
-    const res = await testGoogleSheetsSync(targetToTest);
-    setTestingGsheet(false);
-    setGsheetStatusMsg(res.message);
+      const targetToTest = resolveGoogleSheetsWebhookUrl(trimmed);
+      if (!targetToTest) {
+        setGsheetStatusMsg('تم حفظ الوضع المحلي الاحتياطي (يمكنك تفعيل الربط بإضافة رابط Web App أو متغير البيئة).');
+        return;
+      }
+
+      setTestingGsheet(true);
+      const res = await testGoogleSheetsSync(targetToTest);
+      setTestingGsheet(false);
+      setGsheetStatusMsg(res.message);
+    };
+
+    await runWithAdminSettingsSecret(executeSaveGsheets);
   };
 
   const handleQuickTestGsheetsNow = async () => {
@@ -4123,6 +4246,65 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
       {/* TAB 5: SETTINGS (الإعدادات) */}
       {adminTab === 'settings' && canEditSettings && (
         <div className="space-y-5">
+          {/* Admin Security Secret Session Status Bar */}
+          <div className="w-full bg-[#0B1220] text-white rounded-2xl border border-white/10 p-3.5 sm:p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+            <div className="flex items-center gap-2.5 min-w-0">
+              <div
+                className={`w-9 h-9 rounded-xl flex items-center justify-center shrink-0 ${
+                  hasSessionAdminSecret
+                    ? 'bg-[#B5F329] text-[#0B1220]'
+                    : 'bg-amber-400/20 text-amber-300 border border-amber-400/40'
+                }`}
+              >
+                <Lock className="w-4 h-4" />
+              </div>
+              <div className="min-w-0">
+                <div className="text-xs sm:text-sm font-black flex items-center gap-2 flex-wrap">
+                  <span>رمز أمان الإدارة السري</span>
+                  <span
+                    className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                      hasSessionAdminSecret
+                        ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-400/30'
+                        : 'bg-amber-500/20 text-amber-200 border border-amber-400/30'
+                    }`}
+                  >
+                    {hasSessionAdminSecret ? 'مُفعّل لهذه الجلسة' : 'غير مُدخل بعد'}
+                  </span>
+                </div>
+                <p className="text-[11px] text-slate-300 mt-0.5">
+                  يُحفظ في sessionStorage طوال جلستك لتوثيق التحديثات المحمية عبر دالة admin_update_platform_settings.
+                </p>
+              </div>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => {
+                  pendingSettingsSaveRef.current = null;
+                  setAdminSecretInput('');
+                  setAdminSecretModalError(null);
+                  setShowAdminSecretChars(false);
+                  setShowAdminSecretModal(true);
+                }}
+                className="px-3 py-2 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer"
+              >
+                {hasSessionAdminSecret ? 'تغيير الرمز' : 'إدخال الرمز للجلسة'}
+              </button>
+              {hasSessionAdminSecret && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    clearStoredAdminSettingsSecret();
+                    setHasSessionAdminSecret(false);
+                  }}
+                  className="px-3 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-white text-xs font-bold cursor-pointer"
+                >
+                  مسح
+                </button>
+              )}
+            </div>
+          </div>
+
           {/* TOP CARD: Vehicle & Per-KM Pricing ("تسعير المركبات وسعر الكيلو") */}
           <section
             id="admin-vehicle-pricing-card"
@@ -4882,20 +5064,30 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
             {settings.brandLogoUrl && canEditSettings && (
               <button
                 type="button"
-                onClick={async () => {
-                  const saveRes = await onSaveSettings({ ...settings, brandLogoUrl: '' });
-                  if (saveRes && saveRes.ok === false) {
+                onClick={() => {
+                  const executeResetLogo = async (secret: string) => {
+                    const saveRes = await onSaveSettings(
+                      { ...settings, brandLogoUrl: '' },
+                      secret
+                    );
+                    if (saveRes && saveRes.ok === false) {
+                      const errText = saveRes.error || 'خطأ غير معروف';
+                      setLogoStatusMsg({
+                        ok: false,
+                        text: `فشل استعادة الشعار الافتراضي في Supabase: ${errText}`,
+                      });
+                      if (saveRes.invalidSecret || saveRes.missingSecret) {
+                        promptForInvalidAdminSecret(errText, executeResetLogo);
+                      }
+                      return;
+                    }
+                    setLogoUrlInput('');
                     setLogoStatusMsg({
-                      ok: false,
-                      text: `فشل استعادة الشعار الافتراضي في Supabase: ${saveRes.error || 'خطأ غير معروف'}`,
+                      ok: true,
+                      text: 'تمت استعادة الشعار الافتراضي لـ TAWSELA وحفظه في قاعدة البيانات.',
                     });
-                    return;
-                  }
-                  setLogoUrlInput('');
-                  setLogoStatusMsg({
-                    ok: true,
-                    text: 'تمت استعادة الشعار الافتراضي لـ TAWSELA وحفظه في قاعدة البيانات.',
-                  });
+                  };
+                  void runWithAdminSettingsSecret(executeResetLogo);
                 }}
                 className="inline-flex items-center gap-1 text-xs font-bold text-slate-600 hover:text-slate-950 cursor-pointer shrink-0"
               >
@@ -6732,6 +6924,107 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </div>
               );
             })()}
+          </div>
+        </div>
+      )}
+      {/* Admin Security Secret Prompt Modal */}
+      {showAdminSecretModal && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-md bg-white rounded-3xl border border-slate-200 shadow-2xl overflow-hidden">
+            <div className="px-5 py-4 bg-[#0B1220] text-white flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2.5">
+                <div className="w-9 h-9 rounded-xl bg-[#B5F329] text-[#0B1220] flex items-center justify-center shrink-0">
+                  <Lock className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black">رمز أمان الإدارة السري</h3>
+                  <p className="text-[11px] text-slate-300">
+                    مطلوب لتحديث إعدادات المنصة عبر الخادم الآمن
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={handleCancelAdminSecretModal}
+                className="w-8 h-8 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <form onSubmit={handleSubmitAdminSecretModal} className="p-5 space-y-4">
+              <p className="text-xs text-slate-600 leading-relaxed">
+                أدخل رمز أمان الإدارة السري لتمريره إلى دالة{' '}
+                <span className="font-mono font-bold text-[#0B1220]">
+                  admin_update_platform_settings
+                </span>
+                . سيُحفظ الرمز في جلسة المتصفح الحالية (<span className="font-mono">sessionStorage</span>) ولن يُطلب مع كل حفظ.
+              </p>
+
+              <div className="space-y-1.5">
+                <label
+                  htmlFor="admin-security-secret-input"
+                  className="block text-xs font-bold text-slate-800"
+                >
+                  رمز أمان الإدارة السري
+                </label>
+                <div className="relative">
+                  <input
+                    id="admin-security-secret-input"
+                    type={showAdminSecretChars ? 'text' : 'password'}
+                    autoFocus
+                    required
+                    dir="ltr"
+                    value={adminSecretInput}
+                    onChange={(e) => {
+                      setAdminSecretInput(e.target.value);
+                      if (adminSecretModalError) setAdminSecretModalError(null);
+                    }}
+                    placeholder="••••••••"
+                    className="w-full h-11 pl-10 pr-3 rounded-xl border border-slate-300 bg-slate-50 font-mono text-sm font-bold text-right focus:bg-white focus:outline-none focus:border-[#0B1220]"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowAdminSecretChars((v) => !v)}
+                    className="absolute left-3 top-1/2 -translate-y-1/2 text-slate-500 cursor-pointer"
+                    aria-label="إظهار أو إخفاء الرمز"
+                  >
+                    {showAdminSecretChars ? (
+                      <EyeOff className="w-4 h-4" />
+                    ) : (
+                      <Eye className="w-4 h-4" />
+                    )}
+                  </button>
+                </div>
+              </div>
+
+              {adminSecretModalError && (
+                <div
+                  role="alert"
+                  className="p-3 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-xs font-bold flex items-start gap-2"
+                >
+                  <AlertTriangle className="w-4 h-4 text-rose-600 shrink-0 mt-0.5" />
+                  <span className="break-words">{adminSecretModalError}</span>
+                </div>
+              )}
+
+              <div className="flex items-center gap-2 pt-1">
+                <button
+                  type="submit"
+                  disabled={isSubmittingSecretModal}
+                  className="flex-1 h-11 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220] text-xs font-black cursor-pointer disabled:opacity-60"
+                >
+                  {isSubmittingSecretModal ? 'جاري التحقق والحفظ...' : 'تأكيد وحفظ'}
+                </button>
+                <button
+                  type="button"
+                  onClick={handleCancelAdminSecretModal}
+                  className="px-4 h-11 rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  إلغاء
+                </button>
+              </div>
+            </form>
           </div>
         </div>
       )}

@@ -69,6 +69,7 @@ import {
   SupabaseSchemaHints,
   TAWSELA_TERMS_VERSION,
   authenticateStaffByPhoneFromSupabase,
+  clearStoredAdminSettingsSecret,
   fetchAllSupabaseState,
   fetchChatAndSupportStateFromSupabase,
   fetchDriverByPhoneFromSupabase,
@@ -77,6 +78,7 @@ import {
   fetchRiderByPhoneFromSupabase,
   fetchUserAccountByPhoneFromSupabase,
   getRideCreatedAtMs,
+  getStoredAdminSettingsSecret,
   isCaptainDocsRowId,
   isCaptainLocationRowId,
   isPasswordResetExpired,
@@ -1683,33 +1685,6 @@ export default function App() {
     setPasswordResetRequests(
       res.passwordResetRequests.filter((r) => !isPasswordResetExpired(r, Date.now()))
     );
-
-    const hasLegacyDemoRows =
-      res.drivers.some((d) => LEGACY_DEMO_DRIVER_IDS.has(d.id)) ||
-      res.openRequests.some((r) => LEGACY_DEMO_REQUEST_IDS.has(r.id)) ||
-      res.completedTrips.some((t) => LEGACY_DEMO_TRIP_IDS.has(t.id)) ||
-      res.transactions.some((tx) => LEGACY_DEMO_TX_IDS.has(tx.id));
-
-    if (hasLegacyDemoRows && supabase) {
-      const clientForCleanup = supabase;
-      void Promise.allSettled([
-        clientForCleanup
-          .from('drivers')
-          .delete()
-          .in('id', Array.from(LEGACY_DEMO_DRIVER_IDS)),
-        clientForCleanup
-          .from('rides')
-          .delete()
-          .in('id', [
-            ...Array.from(LEGACY_DEMO_REQUEST_IDS),
-            ...Array.from(LEGACY_DEMO_TRIP_IDS),
-          ]),
-        clientForCleanup
-          .from('wallet_transactions')
-          .delete()
-          .in('id', Array.from(LEGACY_DEMO_TX_IDS)),
-      ]);
-    }
 
     const nowMs = Date.now();
     const remoteDrivers = res.drivers.filter((d) => !LEGACY_DEMO_DRIVER_IDS.has(d.id));
@@ -4794,7 +4769,10 @@ export default function App() {
     });
     if (!accSyncRes.ok) {
       if (supabase) {
-        await supabase.from('drivers').delete().eq('id', savedDriver.id);
+        await supabase
+          .from('drivers')
+          .update({ status: 'rejected', is_online: false })
+          .eq('id', savedDriver.id);
       }
       const errMsg = accSyncRes.error || 'تعذر حفظ حساب الكابتن في جدول الحسابات (Supabase).';
       showToast(`فشل تسجيل الكابتن: ${errMsg}`);
@@ -5330,6 +5308,7 @@ export default function App() {
 
   const handleSignOut = () => {
     clearAuthSessionStorage();
+    clearStoredAdminSettingsSecret();
     setAdminPreviewMode('admin');
     setBlockedAccount(null);
     setPendingCaptainId(null);
@@ -8781,22 +8760,35 @@ export default function App() {
 
   // ADMIN ACTIONS
   const handleSaveSettings = async (
-    next: PlatformSettings
-  ): Promise<{ ok: boolean; error?: string }> => {
+    next: PlatformSettings,
+    adminSecret?: string
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    invalidSecret?: boolean;
+    missingSecret?: boolean;
+  }> => {
     const normalizedNext: PlatformSettings = {
       ...next,
       vehiclePricing: normalizeVehiclePricing(next.vehiclePricing),
     };
+    const resolvedSecret = (adminSecret ?? getStoredAdminSettingsSecret()).trim();
     const res = await syncUpsertSettings(
       normalizedNext,
       schemaHintsRef.current.settingsRowId,
-      schemaHintsRef.current.settingsCamel
+      schemaHintsRef.current.settingsCamel,
+      resolvedSecret
     );
     if (!res.ok) {
       const errMsg = res.error || 'خطأ غير معروف';
       console.error('[App] Failed to save platform_settings:', errMsg);
       showToast(`فشل حفظ الإعدادات في Supabase: ${errMsg}`);
-      return { ok: false, error: errMsg };
+      return {
+        ok: false,
+        error: errMsg,
+        invalidSecret: res.invalidSecret,
+        missingSecret: res.missingSecret,
+      };
     }
     const persistedSettings: PlatformSettings = res.settings
       ? {

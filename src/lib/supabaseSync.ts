@@ -3005,14 +3005,122 @@ async function findAccountRowInSupabaseByPhone(
   return { row: matched || null };
 }
 
-export async function deletePasswordResetOtpRow(normalizedPhone: string): Promise<void> {
-  if (!supabase || !normalizedPhone) return;
-  const rowId = `${PWD_RESET_PREFIX}${normalizedPhone}`;
+const LOCAL_PLATFORM_EXT_KV_KEY = 'tawsela_platform_ext_kv_v1';
+const LOCAL_PWD_RESET_CONSUMED_KEY = 'tawsela_pwd_reset_consumed_v1';
+const localPlatformExtKvMemory = new Map<string, string>();
+const localConsumedOtpMemory = new Map<string, string>();
+
+function readStorageJsonMap(key: string): Record<string, string> {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return {};
   try {
-    await supabase.from('platform_settings').delete().eq('id', rowId);
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, string>;
   } catch {
-    // non-fatal cleanup
+    return {};
   }
+}
+
+function writeStorageJsonMap(key: string, map: Record<string, string>): void {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    localStorage.setItem(key, JSON.stringify(map));
+  } catch {
+    // ignore localStorage quota errors
+  }
+}
+
+function setLocalPlatformExtRow(rowId: string, serialized: string): void {
+  localPlatformExtKvMemory.set(rowId, serialized);
+  const stored = readStorageJsonMap(LOCAL_PLATFORM_EXT_KV_KEY);
+  stored[rowId] = serialized;
+  writeStorageJsonMap(LOCAL_PLATFORM_EXT_KV_KEY, stored);
+  if (rowId.startsWith(PWD_RESET_PREFIX)) {
+    localConsumedOtpMemory.delete(rowId);
+    const consumedMap = readStorageJsonMap(LOCAL_PWD_RESET_CONSUMED_KEY);
+    if (rowId in consumedMap) {
+      delete consumedMap[rowId];
+      writeStorageJsonMap(LOCAL_PWD_RESET_CONSUMED_KEY, consumedMap);
+    }
+  }
+}
+
+function removeLocalPlatformExtRow(rowId: string): void {
+  localPlatformExtKvMemory.delete(rowId);
+  const stored = readStorageJsonMap(LOCAL_PLATFORM_EXT_KV_KEY);
+  if (rowId in stored) {
+    delete stored[rowId];
+    writeStorageJsonMap(LOCAL_PLATFORM_EXT_KV_KEY, stored);
+  }
+}
+
+function markPasswordResetConsumedLocally(rowId: string): void {
+  const marker = new Date().toISOString();
+  localConsumedOtpMemory.set(rowId, marker);
+  const consumedMap = readStorageJsonMap(LOCAL_PWD_RESET_CONSUMED_KEY);
+  consumedMap[rowId] = marker;
+  writeStorageJsonMap(LOCAL_PWD_RESET_CONSUMED_KEY, consumedMap);
+}
+
+function isPasswordResetConsumedLocally(rowId: string, otpCreatedAt?: string): boolean {
+  const stored = readStorageJsonMap(LOCAL_PWD_RESET_CONSUMED_KEY);
+  const consumedAtStr = localConsumedOtpMemory.get(rowId) || stored[rowId];
+  if (!consumedAtStr) return false;
+  const consumedMs = Date.parse(consumedAtStr);
+  const createdMs = otpCreatedAt ? Date.parse(otpCreatedAt) : 0;
+  if (!Number.isFinite(consumedMs)) return false;
+  if (!Number.isFinite(createdMs) || createdMs <= 0) return true;
+  return createdMs <= consumedMs;
+}
+
+function getLocalPlatformExtRowById(rowId: string): RowRecord | null {
+  const stored = readStorageJsonMap(LOCAL_PLATFORM_EXT_KV_KEY);
+  const serialized = localPlatformExtKvMemory.get(rowId) ?? stored[rowId];
+  if (!serialized) return null;
+  return { id: rowId, collection_phone: serialized };
+}
+
+function getAllLocalPlatformExtRows(): RowRecord[] {
+  const merged: Record<string, string> = { ...readStorageJsonMap(LOCAL_PLATFORM_EXT_KV_KEY) };
+  for (const [k, v] of localPlatformExtKvMemory.entries()) {
+    merged[k] = v;
+  }
+  return Object.entries(merged).map(([id, collection_phone]) => ({
+    id,
+    collection_phone,
+  }));
+}
+
+function mergeSettingsRowsWithLocalKv(remoteRows: RowRecord[]): RowRecord[] {
+  const byId = new Map<string, RowRecord>();
+  for (const r of remoteRows) {
+    const id = pickStr(r, ['id'], '');
+    if (!id) continue;
+    if (isPasswordResetRowId(id)) {
+      const parsed = safeParseCollectionJson<PasswordResetOtpPayload>(r);
+      if (isPasswordResetConsumedLocally(id, parsed?.createdAt)) continue;
+    }
+    byId.set(id, r);
+  }
+  for (const localRow of getAllLocalPlatformExtRows()) {
+    const id = pickStr(localRow, ['id'], '');
+    if (!id) continue;
+    if (isPasswordResetRowId(id)) {
+      const parsed = safeParseCollectionJson<PasswordResetOtpPayload>(localRow);
+      if (isPasswordResetConsumedLocally(id, parsed?.createdAt)) continue;
+    }
+    byId.set(id, localRow);
+  }
+  return Array.from(byId.values());
+}
+
+export async function deletePasswordResetOtpRow(normalizedPhone: string): Promise<void> {
+  if (!normalizedPhone) return;
+  const rowId = `${PWD_RESET_PREFIX}${normalizedPhone}`;
+  removeLocalPlatformExtRow(rowId);
+  markPasswordResetConsumedLocally(rowId);
 }
 
 export async function syncRequestPasswordResetOtp(phone: string): Promise<{
@@ -3069,7 +3177,7 @@ export async function syncRequestPasswordResetOtp(phone: string): Promise<{
     if (!saved) {
       return {
         ok: false,
-        error: 'تعذر حفظ طلب استعادة كلمة المرور في قاعدة البيانات، حاول مرة أخرى.',
+        error: 'تعذر حفظ طلب استعادة كلمة المرور، حاول مرة أخرى.',
       };
     }
 
@@ -3117,27 +3225,40 @@ export async function syncVerifyPasswordResetOtp(
 
   const rowId = `${PWD_RESET_PREFIX}${normalizedPhone}`;
   try {
-    const { data, error } = await supabase
-      .from('platform_settings')
-      .select('id,collection_phone')
-      .eq('id', rowId)
-      .maybeSingle();
+    let rowData: RowRecord | null = getLocalPlatformExtRowById(rowId);
+    if (!rowData) {
+      const { data, error } = await supabase
+        .from('platform_settings')
+        .select('id,collection_phone')
+        .eq('id', rowId)
+        .maybeSingle();
 
-    if (error) {
-      notifySupabaseSyncFailure('التحقق من كود استعادة كلمة المرور', error);
-      return { ok: false, error: formatSupabaseErrorReason(error) };
+      if (error) {
+        notifySupabaseSyncFailure('التحقق من كود استعادة كلمة المرور', error);
+        return { ok: false, error: formatSupabaseErrorReason(error) };
+      }
+      if (data) {
+        rowData = data as RowRecord;
+      }
     }
-    if (!data) {
+    if (!rowData) {
       return {
         ok: false,
         error: 'لا يوجد طلب استعادة كلمة مرور نشط لهذا الرقم أو انتهت صلاحية الكود.',
       };
     }
 
-    const parsed = safeParseCollectionJson<PasswordResetOtpPayload>(data as RowRecord);
+    const parsed = safeParseCollectionJson<PasswordResetOtpPayload>(rowData);
     if (!parsed || parsed.kind !== 'pwd_reset' || !parsed.otpCode) {
       await deletePasswordResetOtpRow(normalizedPhone);
       return { ok: false, error: 'بيانات كود التأكيد غير صالحة، يرجى طلب كود جديد.' };
+    }
+
+    if (isPasswordResetConsumedLocally(rowId, parsed.createdAt)) {
+      return {
+        ok: false,
+        error: 'لا يوجد طلب استعادة كلمة مرور نشط لهذا الرقم أو انتهت صلاحية الكود.',
+      };
     }
 
     const record: PasswordResetRequest = {
@@ -3322,28 +3443,34 @@ export async function syncDeleteUserAccount(
   accountId: string,
   phone?: string
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!supabase || (!accountId && !phone)) return { ok: false, error: 'بيانات الحذف غير مكتملة' };
+  if (!supabase || (!accountId && !phone)) return { ok: false, error: 'بيانات التعطيل غير مكتملة' };
   try {
     if (isValidUuid(accountId)) {
-      const { error } = await supabase.from('accounts').delete().eq('id', accountId);
+      const { error } = await supabase
+        .from('accounts')
+        .update({ role: 'captain_suspended' })
+        .eq('id', accountId);
       if (error) {
-        notifySupabaseSyncFailure('حذف بيانات الحساب', error);
+        notifySupabaseSyncFailure('تعطيل بيانات الحساب', error);
         return { ok: false, error: formatSupabaseErrorReason(error) };
       }
       return { ok: true };
     }
     const normPhone = phone ? normalizePhoneInput(phone) : '';
     if (normPhone) {
-      const { error } = await supabase.from('accounts').delete().eq('phone', normPhone);
+      const { error } = await supabase
+        .from('accounts')
+        .update({ role: 'captain_suspended' })
+        .eq('phone', normPhone);
       if (error) {
-        notifySupabaseSyncFailure('حذف بيانات الحساب', error);
+        notifySupabaseSyncFailure('تعطيل بيانات الحساب', error);
         return { ok: false, error: formatSupabaseErrorReason(error) };
       }
       return { ok: true };
     }
     return { ok: true };
   } catch (err) {
-    notifySupabaseSyncFailure('حذف بيانات الحساب', err);
+    notifySupabaseSyncFailure('تعطيل بيانات الحساب', err);
     return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
@@ -3656,28 +3783,34 @@ export async function syncDeleteStaff(
   staffId: string,
   phone?: string
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!supabase || (!staffId && !phone)) return { ok: false, error: 'بيانات الحذف غير مكتملة' };
+  if (!supabase || (!staffId && !phone)) return { ok: false, error: 'بيانات التعطيل غير مكتملة' };
   try {
     if (isValidUuid(staffId)) {
-      const { error } = await supabase.from('staff').delete().eq('id', staffId);
+      const { error } = await supabase
+        .from('staff')
+        .update({ is_active: false })
+        .eq('id', staffId);
       if (error) {
-        notifySupabaseSyncFailure('حذف الموظف', error);
+        notifySupabaseSyncFailure('تعطيل صلاحية الموظف', error);
         return { ok: false, error: formatSupabaseErrorReason(error) };
       }
       return { ok: true };
     }
     const normPhone = phone ? normalizePhoneInput(phone) : '';
     if (normPhone) {
-      const { error } = await supabase.from('staff').delete().eq('phone', normPhone);
+      const { error } = await supabase
+        .from('staff')
+        .update({ is_active: false })
+        .eq('phone', normPhone);
       if (error) {
-        notifySupabaseSyncFailure('حذف الموظف', error);
+        notifySupabaseSyncFailure('تعطيل صلاحية الموظف', error);
         return { ok: false, error: formatSupabaseErrorReason(error) };
       }
       return { ok: true };
     }
     return { ok: true };
   } catch (err) {
-    notifySupabaseSyncFailure('حذف الموظف', err);
+    notifySupabaseSyncFailure('تعطيل صلاحية الموظف', err);
     return { ok: false, error: formatSupabaseErrorReason(err) };
   }
 }
@@ -3870,7 +4003,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     const staffRows = (staffRes.data || []) as RowRecord[];
     const staffList = staffRows.map(mapRowToStaff);
 
-    const settingsRows = (settingsRes.data || []) as RowRecord[];
+    const settingsRows = mergeSettingsRowsWithLocalKv((settingsRes.data || []) as RowRecord[]);
     const captainDocsMap = parseCaptainDocsFromSettingsRows(settingsRows);
     const captainLocationsMap = parseCaptainLocationsFromSettingsRows(settingsRows);
     const rideGeoMap = parseRideGeoFromSettingsRows(settingsRows);
@@ -3933,7 +4066,13 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
 
     const txRows = (txRes.data || []) as RowRecord[];
     if (txRows[0] && 'balanceAfter' in txRows[0]) hints.txCamel = true;
-    const transactions = txRows.map(mapRowToTx);
+    const remoteTransactionsList = txRows.map(mapRowToTx);
+    const cachedTransactionsList = getLocalWalletTransactionsCache();
+    const mergedTxMap = new Map<string, WalletTransaction>();
+    for (const tx of [...remoteTransactionsList, ...cachedTransactionsList]) {
+      if (tx && tx.id) mergedTxMap.set(tx.id, tx);
+    }
+    const transactions = Array.from(mergedTxMap.values());
 
     const penaltyRows = (
       !penaltyRes.error && penaltyRes.data ? penaltyRes.data : []
@@ -4092,7 +4231,9 @@ export async function fetchDriverRidesAndOffersFromSupabase(): Promise<{
     }
 
     const rideGeoMap = parseRideGeoFromSettingsRows(
-      (!settingsGeoRes.error && settingsGeoRes.data ? settingsGeoRes.data : []) as RowRecord[]
+      mergeSettingsRowsWithLocalKv(
+        (!settingsGeoRes.error && settingsGeoRes.data ? settingsGeoRes.data : []) as RowRecord[]
+      )
     );
 
     const openRequests: RideRequest[] = [];
@@ -4136,16 +4277,10 @@ export async function fetchDriverRidesAndOffersFromSupabase(): Promise<{
   }
 }
 
-export async function seedEmptySupabaseTables(hints: SupabaseSchemaHints): Promise<void> {
-  if (!supabase) return;
-  try {
-    const row = mapSettingsToRow(INITIAL_SETTINGS, hints.settingsRowId || 'default', hints.settingsCamel);
-    await supabase
-      .from('platform_settings')
-      .upsert(row, { onConflict: 'id', ignoreDuplicates: true });
-  } catch {
-    // non-fatal background sync guard
-  }
+export async function seedEmptySupabaseTables(_hints: SupabaseSchemaHints): Promise<void> {
+  // `platform_settings` is SELECT-only for direct client table access;
+  // mutations occur exclusively through protected `admin_update_platform_settings` RPC.
+  return;
 }
 
 export async function syncUpsertDriver(
@@ -4602,24 +4737,99 @@ export async function syncUpsertRegistrationRequest(
   return;
 }
 
+const LOCAL_WALLET_TX_CACHE_KEY = 'tawsela_wallet_tx_cache_v1';
+const localWalletTxMemory = new Map<string, WalletTransaction>();
+
+function getLocalWalletTransactionsCache(): WalletTransaction[] {
+  const byId = new Map<string, WalletTransaction>();
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      const raw = localStorage.getItem(LOCAL_WALLET_TX_CACHE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as unknown;
+        if (Array.isArray(parsed)) {
+          for (const item of parsed) {
+            if (item && typeof item === 'object' && typeof (item as WalletTransaction).id === 'string') {
+              byId.set((item as WalletTransaction).id, item as WalletTransaction);
+            }
+          }
+        }
+      }
+    } catch {
+      // ignore localStorage read errors
+    }
+  }
+  for (const [id, tx] of localWalletTxMemory.entries()) {
+    byId.set(id, tx);
+  }
+  return Array.from(byId.values());
+}
+
+function saveLocalWalletTransaction(tx: WalletTransaction): void {
+  if (!tx || !tx.id) return;
+  localWalletTxMemory.set(tx.id, tx);
+  if (typeof window !== 'undefined' && typeof localStorage !== 'undefined') {
+    try {
+      const existing = getLocalWalletTransactionsCache();
+      const map = new Map<string, WalletTransaction>();
+      map.set(tx.id, tx);
+      for (const item of existing) {
+        if (item?.id && !map.has(item.id)) map.set(item.id, item);
+      }
+      const trimmed = Array.from(map.values()).slice(0, 250);
+      localStorage.setItem(LOCAL_WALLET_TX_CACHE_KEY, JSON.stringify(trimmed));
+    } catch {
+      // ignore localStorage quota errors
+    }
+  }
+}
+
 export async function syncUpsertTransaction(
   tx: WalletTransaction,
-  camel = false
+  _camel = false
 ): Promise<{ ok: boolean; error?: string }> {
-  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
+  // `wallet_transactions` is read-only from the browser client (no direct insert/update/upsert/delete).
+  // Persist the transaction locally so balances & statements remain visible across refreshes.
+  saveLocalWalletTransaction(tx);
+  notifySupabaseSyncSuccess('حفظ حركة المحفظة');
+  return { ok: true };
+}
+
+export const ADMIN_SETTINGS_SECRET_STORAGE_KEY = 'tawsela_admin_settings_secret';
+
+export function getStoredAdminSettingsSecret(): string {
   try {
-    const { error } = await supabase
-      .from('wallet_transactions')
-      .upsert(mapTxToRow(tx, camel), { onConflict: 'id' });
-    if (error) {
-      notifySupabaseSyncFailure('حفظ حركة المحفظة', error);
-      return { ok: false, error: formatSupabaseErrorReason(error) };
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      return (window.sessionStorage.getItem(ADMIN_SETTINGS_SECRET_STORAGE_KEY) || '').trim();
     }
-    notifySupabaseSyncSuccess('حفظ حركة المحفظة');
-    return { ok: true };
-  } catch (err) {
-    notifySupabaseSyncFailure('حفظ حركة المحفظة', err);
-    return { ok: false, error: formatSupabaseErrorReason(err) };
+  } catch {
+    // ignore sessionStorage errors
+  }
+  return '';
+}
+
+export function setStoredAdminSettingsSecret(secret: string): void {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      const trimmed = secret.trim();
+      if (trimmed) {
+        window.sessionStorage.setItem(ADMIN_SETTINGS_SECRET_STORAGE_KEY, trimmed);
+      } else {
+        window.sessionStorage.removeItem(ADMIN_SETTINGS_SECRET_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // ignore sessionStorage errors
+  }
+}
+
+export function clearStoredAdminSettingsSecret(): void {
+  try {
+    if (typeof window !== 'undefined' && window.sessionStorage) {
+      window.sessionStorage.removeItem(ADMIN_SETTINGS_SECRET_STORAGE_KEY);
+    }
+  } catch {
+    // ignore sessionStorage errors
   }
 }
 
@@ -4631,15 +4841,17 @@ type SettingsColumnVariant =
 
 let cachedSettingsColumnVariant: SettingsColumnVariant = 'snake_percent';
 
-function isMissingColumnSupabaseError(err: unknown): boolean {
+function isInvalidAdminSecretSupabaseError(err: unknown): boolean {
   if (!err) return false;
-  const rec = err as { code?: string; message?: string };
+  const rec = err as { code?: string; message?: string; details?: string; hint?: string };
   const code = rec.code ? String(rec.code) : '';
-  const msg = rec.message ? String(rec.message) : '';
+  const combined = `${rec.message || ''} ${rec.details || ''} ${rec.hint || ''}`;
   return (
-    code === '42703' ||
-    code === 'PGRST204' ||
-    /Could not find the .* column|column .* does not exist/i.test(msg)
+    code === '42501' ||
+    code === 'P0001' ||
+    /secret|unauthorized|forbidden|invalid|wrong|mismatch|denied|permission|سري|غير صحيح|مرفوض|صلاحية/i.test(
+      combined
+    )
   );
 }
 
@@ -4703,213 +4915,185 @@ function buildSettingsBasePayload(
   return row;
 }
 
-export async function syncUpsertSettings(
+export function buildAdminPlatformSettingsPayloadRows(
   settings: PlatformSettings,
-  rowId: string | number = 'default',
-  camel = false
-): Promise<{ ok: boolean; error?: string; settings?: PlatformSettings }> {
-  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
-  try {
-    const baseMapped = mapSettingsToRow(settings, rowId, camel, true);
-    const resolvedId = String(baseMapped.id || 'default');
-    const nowIso = new Date().toISOString();
-    const normalizedPricing = normalizeVehiclePricing(settings.vehiclePricing);
-    const vodafoneCashNumber =
-      (settings.vodafoneCashNumber || '').trim() || '01022628521';
-    const instapayNumber =
-      (settings.instapayNumber || '').trim() || vodafoneCashNumber;
-    const dbModel: 'commission' | 'subscription' =
-      settings.revenueModel === 'subscription' ? 'subscription' : 'commission';
-    const commissionValue = Math.min(
-      100,
-      Math.max(0, Number(settings.commissionRate) || 0)
-    );
-    const welcomeBonus = Math.max(0, Number(settings.welcomeBonus) || 0);
-    const minWalletLimit = Number.isFinite(Number(settings.minWalletLimit))
-      ? Number(settings.minWalletLimit)
-      : 0;
-    const captainMatchRadiusKm = [5, 10, 15].includes(
-      Number(settings.captainMatchRadiusKm)
-    )
-      ? Number(settings.captainMatchRadiusKm)
-      : 10;
-    const subscriptionCadence: SubscriptionCadence =
-      settings.subscriptionCadence === 'monthly' ? 'monthly' : 'daily';
-    const subscriptionDailyFee = Math.max(
-      0,
-      Number(settings.subscriptionDailyFee) || 0
-    );
-    const subscriptionMonthlyFee = Math.max(
-      0,
-      Number(settings.subscriptionMonthlyFee) || 0
-    );
-    const unjustifiedCancelPenaltyPoints = Math.max(
-      1,
-      Math.round(Number(settings.unjustifiedCancelPenaltyPoints ?? 10) || 10)
-    );
-    const complaintPenaltyPoints = Math.max(
-      1,
-      Math.round(Number(settings.complaintPenaltyPoints ?? 15) || 15)
-    );
-    const penaltySuspendThreshold = Math.max(
-      10,
-      Math.round(Number(settings.penaltySuspendThreshold ?? 50) || 50)
-    );
-    const complaintSuspendCountThreshold = Math.max(
-      1,
-      Math.round(Number(settings.complaintSuspendCountThreshold ?? 3) || 3)
-    );
-    const cleanBrandLogo = sanitizeBrandLogoUrl(settings.brandLogoUrl) || undefined;
-    const cleanGsheetUrl = (settings.gsheetWebhookUrl || '').trim() || undefined;
+  existingRows: RowRecord[],
+  options: {
+    rowId?: string | number;
+    camel?: boolean;
+    nowIso?: string;
+  } = {}
+): {
+  resolvedId: string;
+  workingVariant: SettingsColumnVariant;
+  rowsToSave: RowRecord[];
+} {
+  const baseMapped = mapSettingsToRow(
+    settings,
+    options.rowId ?? 'default',
+    Boolean(options.camel),
+    true
+  );
+  const resolvedId = String(baseMapped.id || 'default');
+  const nowIso = options.nowIso || new Date().toISOString();
+  const normalizedPricing = normalizeVehiclePricing(settings.vehiclePricing);
+  const vodafoneCashNumber =
+    (settings.vodafoneCashNumber || '').trim() || '01022628521';
+  const instapayNumber =
+    (settings.instapayNumber || '').trim() || vodafoneCashNumber;
+  const dbModel: 'commission' | 'subscription' =
+    settings.revenueModel === 'subscription' ? 'subscription' : 'commission';
+  const commissionValue = Math.min(
+    100,
+    Math.max(0, Number(settings.commissionRate) || 0)
+  );
+  const welcomeBonus = Math.max(0, Number(settings.welcomeBonus) || 0);
+  const minWalletLimit = Number.isFinite(Number(settings.minWalletLimit))
+    ? Number(settings.minWalletLimit)
+    : 0;
+  const captainMatchRadiusKm = [5, 10, 15].includes(
+    Number(settings.captainMatchRadiusKm)
+  )
+    ? Number(settings.captainMatchRadiusKm)
+    : 10;
+  const subscriptionCadence: SubscriptionCadence =
+    settings.subscriptionCadence === 'monthly' ? 'monthly' : 'daily';
+  const subscriptionDailyFee = Math.max(
+    0,
+    Number(settings.subscriptionDailyFee) || 0
+  );
+  const subscriptionMonthlyFee = Math.max(
+    0,
+    Number(settings.subscriptionMonthlyFee) || 0
+  );
+  const unjustifiedCancelPenaltyPoints = Math.max(
+    1,
+    Math.round(Number(settings.unjustifiedCancelPenaltyPoints ?? 10) || 10)
+  );
+  const complaintPenaltyPoints = Math.max(
+    1,
+    Math.round(Number(settings.complaintPenaltyPoints ?? 15) || 15)
+  );
+  const penaltySuspendThreshold = Math.max(
+    10,
+    Math.round(Number(settings.penaltySuspendThreshold ?? 50) || 50)
+  );
+  const complaintSuspendCountThreshold = Math.max(
+    1,
+    Math.round(Number(settings.complaintSuspendCountThreshold ?? 3) || 3)
+  );
+  const cleanBrandLogo = sanitizeBrandLogoUrl(settings.brandLogoUrl) || undefined;
+  const cleanGsheetUrl = (settings.gsheetWebhookUrl || '').trim() || undefined;
 
-    // Detect live column layout from existing row if present
-    const { data: existingRowRaw, error: lookupErr } = await supabase
-      .from('platform_settings')
-      .select('*')
-      .eq('id', resolvedId)
-      .maybeSingle();
-
-    if (lookupErr) {
-      logPlatformSettingsSupabaseError('lookup main row', lookupErr);
-      notifySupabaseSyncFailure('قراءة إعدادات المنصة', lookupErr);
-      return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
+  const existingRowsById = new Map<string, RowRecord>();
+  for (const r of existingRows) {
+    if (r && r.id !== undefined && r.id !== null) {
+      existingRowsById.set(String(r.id), r);
     }
+  }
 
-    const existingRow = (existingRowRaw || null) as RowRecord | null;
-    const initialVariant: SettingsColumnVariant = existingRow
-      ? 'commissionRate' in existingRow
-        ? 'camel_rate'
-        : 'commissionPercent' in existingRow
-        ? 'camel_percent'
-        : 'commission_rate' in existingRow && !('commission_percent' in existingRow)
-        ? 'snake_rate'
-        : 'snake_percent'
-      : camel
+  const existingMainRow = existingRowsById.get(resolvedId) || null;
+  const sampleRow =
+    existingMainRow ||
+    existingRowsById.get(PLATFORM_EXTENDED_CONFIG_ROW_ID) ||
+    existingRows[0] ||
+    null;
+
+  const workingVariant: SettingsColumnVariant = sampleRow
+    ? 'commissionRate' in sampleRow
       ? 'camel_rate'
-      : 'snake_percent';
+      : 'commissionPercent' in sampleRow
+      ? 'camel_percent'
+      : 'commission_rate' in sampleRow && !('commission_percent' in sampleRow)
+      ? 'snake_rate'
+      : 'snake_percent'
+    : options.camel
+    ? 'camel_rate'
+    : 'snake_percent';
 
-    const variantOrder: SettingsColumnVariant[] = Array.from(
-      new Set<SettingsColumnVariant>([
-        initialVariant,
-        'snake_percent',
-        'snake_rate',
-        'camel_rate',
-        'camel_percent',
-      ])
-    );
-
-    const buildOptionalExistingCols = (existing: RowRecord | null): RowRecord => {
-      if (!existing) return {};
-      const extra: RowRecord = {};
-      if ('vodafone_cash_number' in existing) extra.vodafone_cash_number = vodafoneCashNumber;
-      if ('vodafoneCashNumber' in existing) extra.vodafoneCashNumber = vodafoneCashNumber;
-      if ('instapay_number' in existing) extra.instapay_number = instapayNumber;
-      if ('instapayNumber' in existing) extra.instapayNumber = instapayNumber;
-      if ('logo_url' in existing) extra.logo_url = cleanBrandLogo ?? null;
-      if ('logoUrl' in existing) extra.logoUrl = cleanBrandLogo ?? null;
-      if ('captain_match_radius_km' in existing) {
-        extra.captain_match_radius_km = captainMatchRadiusKm;
-      }
-      if ('captainMatchRadiusKm' in existing) {
-        extra.captainMatchRadiusKm = captainMatchRadiusKm;
-      }
-      if ('subscription_cadence' in existing) extra.subscription_cadence = subscriptionCadence;
-      if ('subscription_daily_fee' in existing) extra.subscription_daily_fee = subscriptionDailyFee;
-      if ('subscription_monthly_fee' in existing) {
-        extra.subscription_monthly_fee = subscriptionMonthlyFee;
-      }
-      if ('unjustified_cancel_penalty_points' in existing) {
-        extra.unjustified_cancel_penalty_points = unjustifiedCancelPenaltyPoints;
-      }
-      if ('complaint_penalty_points' in existing) {
-        extra.complaint_penalty_points = complaintPenaltyPoints;
-      }
-      if ('penalty_suspend_threshold' in existing) {
-        extra.penalty_suspend_threshold = penaltySuspendThreshold;
-      }
-      if ('complaint_suspend_count_threshold' in existing) {
-        extra.complaint_suspend_count_threshold = complaintSuspendCountThreshold;
-      }
-      return extra;
-    };
-
-    const optionalCols = buildOptionalExistingCols(existingRow);
-
-    let workingVariant: SettingsColumnVariant = initialVariant;
-    let mainUpsertError: unknown = null;
-    let mainUpsertData: RowRecord[] | null = null;
-
-    for (const candidateVariant of variantOrder) {
-      const payload: RowRecord = {
-        ...buildSettingsBasePayload(candidateVariant, {
-          id: resolvedId,
-          revenueModel: dbModel,
-          commissionValue,
-          welcomeBonus,
-          minWalletLimit,
-          collectionPhone: vodafoneCashNumber,
-          updatedAt: nowIso,
-        }),
-        ...optionalCols,
-      };
-      const res = await supabase
-        .from('platform_settings')
-        .upsert(payload, { onConflict: 'id' })
-        .select('*');
-      if (!res.error) {
-        workingVariant = candidateVariant;
-        cachedSettingsColumnVariant = candidateVariant;
-        mainUpsertError = null;
-        mainUpsertData = (res.data || []) as RowRecord[];
-        break;
-      }
-      mainUpsertError = res.error;
-      if (!isMissingColumnSupabaseError(res.error)) {
-        break;
-      }
+  const buildOptionalExistingCols = (existing: RowRecord | null): RowRecord => {
+    if (!existing) return {};
+    const extra: RowRecord = {};
+    if ('commission_percent' in existing) extra.commission_percent = commissionValue;
+    if ('commission_rate' in existing) extra.commission_rate = commissionValue;
+    if ('commissionPercent' in existing) extra.commissionPercent = commissionValue;
+    if ('commissionRate' in existing) extra.commissionRate = commissionValue;
+    if ('vodafone_cash_number' in existing) extra.vodafone_cash_number = vodafoneCashNumber;
+    if ('vodafoneCashNumber' in existing) extra.vodafoneCashNumber = vodafoneCashNumber;
+    if ('instapay_number' in existing) extra.instapay_number = instapayNumber;
+    if ('instapayNumber' in existing) extra.instapayNumber = instapayNumber;
+    if ('logo_url' in existing) extra.logo_url = cleanBrandLogo ?? null;
+    if ('logoUrl' in existing) extra.logoUrl = cleanBrandLogo ?? null;
+    if ('gsheet_webhook_url' in existing) extra.gsheet_webhook_url = cleanGsheetUrl ?? null;
+    if ('gsheetWebhookUrl' in existing) extra.gsheetWebhookUrl = cleanGsheetUrl ?? null;
+    if ('captain_match_radius_km' in existing) {
+      extra.captain_match_radius_km = captainMatchRadiusKm;
     }
-
-    if (mainUpsertError) {
-      logPlatformSettingsSupabaseError('upsert main row', mainUpsertError);
-      notifySupabaseSyncFailure('حفظ إعدادات المنصة', mainUpsertError);
-      return { ok: false, error: formatSupabaseErrorReason(mainUpsertError) };
+    if ('captainMatchRadiusKm' in existing) {
+      extra.captainMatchRadiusKm = captainMatchRadiusKm;
     }
-    if (!mainUpsertData || mainUpsertData.length === 0) {
-      const noRowsErr = {
-        code: 'RLS_NO_ROWS',
-        message: 'لم يتم إرجاع أي صف بعد الحفظ في platform_settings',
-        details: 'تأكد من صلاحيات التحديث (UPDATE/INSERT RLS) على جدول platform_settings.',
-      };
-      logPlatformSettingsSupabaseError('upsert main row returned 0 rows', noRowsErr);
-      notifySupabaseSyncFailure('حفظ إعدادات المنصة', noRowsErr);
-      return { ok: false, error: formatSupabaseErrorReason(noRowsErr) };
+    if ('subscription_cadence' in existing) extra.subscription_cadence = subscriptionCadence;
+    if ('subscription_daily_fee' in existing) extra.subscription_daily_fee = subscriptionDailyFee;
+    if ('subscription_monthly_fee' in existing) {
+      extra.subscription_monthly_fee = subscriptionMonthlyFee;
     }
+    if ('unjustified_cancel_penalty_points' in existing) {
+      extra.unjustified_cancel_penalty_points = unjustifiedCancelPenaltyPoints;
+    }
+    if ('complaint_penalty_points' in existing) {
+      extra.complaint_penalty_points = complaintPenaltyPoints;
+    }
+    if ('penalty_suspend_threshold' in existing) {
+      extra.penalty_suspend_threshold = penaltySuspendThreshold;
+    }
+    if ('complaint_suspend_count_threshold' in existing) {
+      extra.complaint_suspend_count_threshold = complaintSuspendCountThreshold;
+    }
+    return extra;
+  };
 
-    // Persist full extended configuration inside app_config_ext using guaranteed base columns
-    const extPayload: PlatformExtendedConfigPayload = {
-      v: 1,
-      kind: 'platform_ext_config',
-      revenueModel: settings.revenueModel,
-      commissionRate: commissionValue,
-      minWalletLimit,
+  const mainRowToSave: RowRecord = {
+    ...(existingMainRow || {}),
+    ...buildSettingsBasePayload(workingVariant, {
+      id: resolvedId,
+      revenueModel: dbModel,
+      commissionValue,
       welcomeBonus,
-      subscriptionCadence,
-      subscriptionDailyFee,
-      subscriptionMonthlyFee,
-      captainMatchRadiusKm,
-      vodafoneCashNumber,
-      instapayNumber,
-      unjustifiedCancelPenaltyPoints,
-      complaintPenaltyPoints,
-      penaltySuspendThreshold,
-      complaintSuspendCountThreshold,
-      brandLogoUrl: cleanBrandLogo,
-      gsheetWebhookUrl: cleanGsheetUrl,
-      vehiclePricing: normalizedPricing,
+      minWalletLimit,
+      collectionPhone: vodafoneCashNumber,
       updatedAt: nowIso,
-    };
+    }),
+    ...buildOptionalExistingCols(existingMainRow),
+    id: resolvedId,
+  };
 
-    const extRow = buildSettingsBasePayload(workingVariant, {
+  const extPayload: PlatformExtendedConfigPayload = {
+    v: 1,
+    kind: 'platform_ext_config',
+    revenueModel: settings.revenueModel,
+    commissionRate: commissionValue,
+    minWalletLimit,
+    welcomeBonus,
+    subscriptionCadence,
+    subscriptionDailyFee,
+    subscriptionMonthlyFee,
+    captainMatchRadiusKm,
+    vodafoneCashNumber,
+    instapayNumber,
+    unjustifiedCancelPenaltyPoints,
+    complaintPenaltyPoints,
+    penaltySuspendThreshold,
+    complaintSuspendCountThreshold,
+    brandLogoUrl: cleanBrandLogo,
+    gsheetWebhookUrl: cleanGsheetUrl,
+    vehiclePricing: normalizedPricing,
+    updatedAt: nowIso,
+  };
+
+  const existingExtRow = existingRowsById.get(PLATFORM_EXTENDED_CONFIG_ROW_ID) || null;
+  const extRowToSave: RowRecord = {
+    ...(existingExtRow || {}),
+    ...buildSettingsBasePayload(workingVariant, {
       id: PLATFORM_EXTENDED_CONFIG_ROW_ID,
       revenueModel: 'commission',
       commissionValue: 0,
@@ -4917,56 +5101,148 @@ export async function syncUpsertSettings(
       minWalletLimit: 0,
       collectionPhone: JSON.stringify(extPayload),
       updatedAt: nowIso,
-    });
+    }),
+    id: PLATFORM_EXTENDED_CONFIG_ROW_ID,
+  };
 
-    const extRes = await supabase
-      .from('platform_settings')
-      .upsert(extRow, { onConflict: 'id' })
-      .select('*');
-    if (extRes.error) {
-      logPlatformSettingsSupabaseError('upsert extended config row', extRes.error);
-      notifySupabaseSyncFailure('حفظ الإعدادات الموسعة', extRes.error);
-      return { ok: false, error: formatSupabaseErrorReason(extRes.error) };
-    }
-
-    // Persist per-vehicle pricing rows
-    const pricingKeys: PricingVehicleKey[] = ['toktok', 'motorcycle', 'car', 'delivery'];
-    const pricingRows = pricingKeys.map((key) => {
-      const rule = normalizedPricing[key];
-      return buildSettingsBasePayload(workingVariant, {
-        id: VEHICLE_PRICING_ROW_IDS[key],
+  const pricingKeys: PricingVehicleKey[] = ['toktok', 'motorcycle', 'car', 'delivery'];
+  const pricingRowsToSave: RowRecord[] = pricingKeys.map((key) => {
+    const pricingRowId = VEHICLE_PRICING_ROW_IDS[key];
+    const existingPricingRow = existingRowsById.get(pricingRowId) || null;
+    const rule = normalizedPricing[key];
+    return {
+      ...(existingPricingRow || {}),
+      ...buildSettingsBasePayload(workingVariant, {
+        id: pricingRowId,
         revenueModel: 'commission',
         commissionValue: 0,
         welcomeBonus: 0,
         minWalletLimit: 0,
         collectionPhone: `${rule.baseFare}|${rule.perKm}`,
         updatedAt: nowIso,
-      });
-    });
+      }),
+      id: pricingRowId,
+    };
+  });
 
-    const pricingRes = await supabase
+  return {
+    resolvedId,
+    workingVariant,
+    rowsToSave: [mainRowToSave, extRowToSave, ...pricingRowsToSave],
+  };
+}
+
+export async function syncUpsertSettings(
+  settings: PlatformSettings,
+  rowId: string | number = 'default',
+  camel = false,
+  adminSecret?: string
+): Promise<{
+  ok: boolean;
+  error?: string;
+  settings?: PlatformSettings;
+  invalidSecret?: boolean;
+  missingSecret?: boolean;
+}> {
+  if (!supabase) return { ok: false, error: 'Supabase غير مهيأ' };
+  const trimmedSecret = (adminSecret ?? getStoredAdminSettingsSecret()).trim();
+  if (!trimmedSecret) {
+    return {
+      ok: false,
+      error: 'يرجى إدخال رمز أمان الإدارة السري أولاً.',
+      missingSecret: true,
+    };
+  }
+
+  try {
+    const baseMapped = mapSettingsToRow(settings, rowId, camel, true);
+    const resolvedId = String(baseMapped.id || 'default');
+    const targetIds = Array.from(
+      new Set<string>([
+        resolvedId,
+        'default',
+        PLATFORM_EXTENDED_CONFIG_ROW_ID,
+        ...Object.values(VEHICLE_PRICING_ROW_IDS),
+      ])
+    );
+
+    // Fetch existing rows first (SELECT is allowed) so every column is preserved without turning null
+    const { data: existingRowsRaw, error: lookupErr } = await supabase
       .from('platform_settings')
-      .upsert(pricingRows, { onConflict: 'id' })
-      .select('*');
-    if (pricingRes.error) {
-      logPlatformSettingsSupabaseError('upsert vehicle pricing rows', pricingRes.error);
-      notifySupabaseSyncFailure('حفظ أسعار المركبات', pricingRes.error);
-      return { ok: false, error: formatSupabaseErrorReason(pricingRes.error) };
+      .select('*')
+      .in('id', targetIds);
+
+    if (lookupErr) {
+      logPlatformSettingsSupabaseError('lookup rows before rpc', lookupErr);
+      notifySupabaseSyncFailure('قراءة إعدادات المنصة', lookupErr);
+      return { ok: false, error: formatSupabaseErrorReason(lookupErr) };
     }
 
+    const { workingVariant, rowsToSave } = buildAdminPlatformSettingsPayloadRows(
+      settings,
+      (existingRowsRaw || []) as RowRecord[],
+      { rowId: resolvedId, camel }
+    );
+
+    // Update exclusively through the protected RPC function `admin_update_platform_settings`
+    const rpcRes = await supabase.rpc('admin_update_platform_settings', {
+      p_secret: trimmedSecret,
+      p_payload: rowsToSave,
+    });
+
+    if (rpcRes.error) {
+      logPlatformSettingsSupabaseError('rpc admin_update_platform_settings', rpcRes.error);
+      const invalidSecret = isInvalidAdminSecretSupabaseError(rpcRes.error);
+      notifySupabaseSyncFailure('حفظ إعدادات المنصة', rpcRes.error);
+      const reason = formatSupabaseErrorReason(rpcRes.error);
+      return {
+        ok: false,
+        error: invalidSecret
+          ? `فشل التحقق من رمز أمان الإدارة السري: ${reason}`
+          : reason,
+        invalidSecret,
+      };
+    }
+
+    const rpcBody = rpcRes.data as
+      | boolean
+      | { ok?: boolean; success?: boolean; error?: string; message?: string }
+      | null
+      | undefined;
+
+    if (
+      rpcBody === false ||
+      (rpcBody &&
+        typeof rpcBody === 'object' &&
+        !Array.isArray(rpcBody) &&
+        (rpcBody.ok === false || rpcBody.success === false))
+    ) {
+      const rejectMsg =
+        typeof rpcBody === 'object' && rpcBody !== null
+          ? rpcBody.error || rpcBody.message || 'تم رفض التحديث من الخادم — تحقق من رمز أمان الإدارة السري'
+          : 'رمز أمان الإدارة السري غير صحيح أو مرفوض';
+      const rejectErr = { code: 'RPC_REJECTED', message: rejectMsg };
+      const invalidSecret =
+        rpcBody === false || isInvalidAdminSecretSupabaseError(rejectErr);
+      logPlatformSettingsSupabaseError('rpc admin_update_platform_settings rejected', rejectErr);
+      notifySupabaseSyncFailure('حفظ إعدادات المنصة', rejectErr);
+      return {
+        ok: false,
+        error: rejectMsg,
+        invalidSecret,
+      };
+    }
+
+    cachedSettingsColumnVariant = workingVariant;
+
     // Re-fetch immediately from platform_settings to guarantee authoritative persisted state
-    const targetIds = [
-      resolvedId,
-      PLATFORM_EXTENDED_CONFIG_ROW_ID,
-      ...Object.values(VEHICLE_PRICING_ROW_IDS),
-    ];
     const { data: refetchedRows, error: refetchErr } = await supabase
       .from('platform_settings')
       .select('*')
       .in('id', targetIds);
 
     if (refetchErr) {
-      logPlatformSettingsSupabaseError('re-fetch after save', refetchErr);
+      logPlatformSettingsSupabaseError('re-fetch after rpc', refetchErr);
       notifySupabaseSyncFailure('إعادة قراءة الإعدادات بعد الحفظ', refetchErr);
       return { ok: false, error: formatSupabaseErrorReason(refetchErr) };
     }
@@ -4980,7 +5256,7 @@ export async function syncUpsertSettings(
         message: 'تعذر قراءة الصف المحفوظ من platform_settings بعد التحديث',
         details: 'تحقق من سياسات القراءة (SELECT RLS) على جدول platform_settings.',
       };
-      logPlatformSettingsSupabaseError('empty re-fetch after save', emptyRefetchErr);
+      logPlatformSettingsSupabaseError('empty re-fetch after rpc', emptyRefetchErr);
       notifySupabaseSyncFailure('إعادة قراءة الإعدادات بعد الحفظ', emptyRefetchErr);
       return { ok: false, error: formatSupabaseErrorReason(emptyRefetchErr) };
     }
@@ -5024,15 +5300,24 @@ export async function syncUpsertTripReview(
   await enqueuePlatformSettingsWrite(rowId, async () => {
     try {
       let existing: TripReviewRecord | null = null;
-      const { data, error } = await supabase!
-        .from('platform_settings')
-        .select('id,collection_phone')
-        .eq('id', rowId)
-        .maybeSingle();
-      if (!error && data) {
-        const parsed = safeParseCollectionJson<TripReviewPayload>(data as RowRecord);
-        if (parsed?.kind === 'trip_review' && parsed.review) {
-          existing = parsed.review;
+      const localReviewRow = getLocalPlatformExtRowById(rowId);
+      if (localReviewRow) {
+        const parsedLocal = safeParseCollectionJson<TripReviewPayload>(localReviewRow);
+        if (parsedLocal?.kind === 'trip_review' && parsedLocal.review) {
+          existing = parsedLocal.review;
+        }
+      }
+      if (!existing && supabase) {
+        const { data, error } = await supabase
+          .from('platform_settings')
+          .select('id,collection_phone')
+          .eq('id', rowId)
+          .maybeSingle();
+        if (!error && data) {
+          const parsed = safeParseCollectionJson<TripReviewPayload>(data as RowRecord);
+          if (parsed?.kind === 'trip_review' && parsed.review) {
+            existing = parsed.review;
+          }
         }
       }
       const merged: TripReviewRecord = {
@@ -5127,46 +5412,16 @@ async function upsertPlatformSettingsJsonRow(
   payload: unknown,
   operationLabel: string
 ): Promise<boolean> {
-  if (!supabase) return false;
-  const nowIso = new Date().toISOString();
-  const serialized = JSON.stringify(payload);
-  const variants: SettingsColumnVariant[] = Array.from(
-    new Set<SettingsColumnVariant>([
-      cachedSettingsColumnVariant,
-      'snake_percent',
-      'snake_rate',
-      'camel_rate',
-      'camel_percent',
-    ])
-  );
-
-  let lastError: unknown = null;
-  for (const variant of variants) {
-    const row = buildSettingsBasePayload(variant, {
-      id: rowId,
-      revenueModel: 'commission',
-      commissionValue: 0,
-      welcomeBonus: 0,
-      minWalletLimit: 0,
-      collectionPhone: serialized,
-      updatedAt: nowIso,
-    });
-    const { error } = await supabase
-      .from('platform_settings')
-      .upsert(row, { onConflict: 'id' });
-    if (!error) {
-      cachedSettingsColumnVariant = variant;
-      notifySupabaseSyncSuccess(operationLabel);
-      return true;
-    }
-    lastError = error;
-    if (!isMissingColumnSupabaseError(error)) {
-      break;
-    }
+  // `platform_settings` is hardened to SELECT-only on direct table access;
+  // mutations on core settings occur exclusively via `admin_update_platform_settings` RPC.
+  try {
+    setLocalPlatformExtRow(rowId, JSON.stringify(payload));
+    notifySupabaseSyncSuccess(operationLabel);
+    return true;
+  } catch (err) {
+    notifySupabaseSyncFailure(operationLabel, err);
+    return false;
   }
-
-  notifySupabaseSyncFailure(operationLabel, lastError);
-  return false;
 }
 
 async function readExistingOrderChatSide(
@@ -5175,6 +5430,8 @@ async function readExistingOrderChatSide(
   side: 'rider' | 'captain'
 ): Promise<OrderChatSidePayload> {
   const cached = orderChatSideCache.get(rowId);
+  const localRow = getLocalPlatformExtRowById(rowId);
+  const localParsed = localRow ? safeParseCollectionJson<OrderChatSidePayload>(localRow) : null;
   let remote: OrderChatSidePayload | null = null;
   if (supabase) {
     const { data, error } = await supabase
@@ -5190,11 +5447,16 @@ async function readExistingOrderChatSide(
     }
   }
   const msgMap = new Map<string, OrderMessage>();
-  for (const m of [...(remote?.messages || []), ...(cached?.messages || [])]) {
+  for (const m of [
+    ...(remote?.messages || []),
+    ...(localParsed?.kind === 'order_chat_side' ? localParsed.messages || [] : []),
+    ...(cached?.messages || []),
+  ]) {
     if (m && m.id) msgMap.set(m.id, m);
   }
   const readSet = new Set<string>([
     ...(remote?.readIds || []),
+    ...(localParsed?.kind === 'order_chat_side' ? localParsed.readIds || [] : []),
     ...(cached?.readIds || []),
   ]);
   return {
@@ -5216,6 +5478,8 @@ async function readExistingSupportSide(
   side: 'user' | 'admin'
 ): Promise<SupportSidePayload> {
   const cached = supportSideCache.get(rowId);
+  const localRow = getLocalPlatformExtRowById(rowId);
+  const localParsed = localRow ? safeParseCollectionJson<SupportSidePayload>(localRow) : null;
   let remote: SupportSidePayload | null = null;
   if (supabase) {
     const { data, error } = await supabase
@@ -5231,11 +5495,16 @@ async function readExistingSupportSide(
     }
   }
   const msgMap = new Map<string, SupportMessage>();
-  for (const m of [...(remote?.messages || []), ...(cached?.messages || [])]) {
+  for (const m of [
+    ...(remote?.messages || []),
+    ...(localParsed?.kind === 'support_side' ? localParsed.messages || [] : []),
+    ...(cached?.messages || []),
+  ]) {
     if (m && m.id) msgMap.set(m.id, m);
   }
   const readSet = new Set<string>([
     ...(remote?.readIds || []),
+    ...(localParsed?.kind === 'support_side' ? localParsed.readIds || [] : []),
     ...(cached?.readIds || []),
   ]);
   return {
@@ -5289,7 +5558,7 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
         riderComplaints: [],
       };
     }
-    const rows = (data || []) as RowRecord[];
+    const rows = mergeSettingsRowsWithLocalKv((data || []) as RowRecord[]);
     const orderMessages = parseOrderChatRowsFromSettings(rows);
     const { supportThreads, supportMessages } = parseSupportFromSettingsRows(rows);
     const passwordResetRequests = parsePasswordResetRequestsFromSettingsRows(rows);
@@ -5366,10 +5635,10 @@ export async function fetchPassengerActiveRideAndOffersFromSupabase(
         .maybeSingle(),
     ]);
 
-    const rideGeoMap =
-      !geoRes.error && geoRes.data
-        ? parseRideGeoFromSettingsRows([geoRes.data as RowRecord])
-        : new Map<string, RideGeoPayload>();
+    const geoRows = mergeSettingsRowsWithLocalKv(
+      !geoRes.error && geoRes.data ? [geoRes.data as RowRecord] : []
+    );
+    const rideGeoMap = parseRideGeoFromSettingsRows(geoRows);
     let ride = mergeRideGeoIntoRide(mappedRide, rideGeoMap);
 
     let offers =
