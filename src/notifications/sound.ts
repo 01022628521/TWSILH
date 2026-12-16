@@ -18,6 +18,64 @@ function getAudioContext(): AudioContext | null {
   return sharedAudioCtx;
 }
 
+export async function unlockNotificationAudio(): Promise<boolean> {
+  const ctx = getAudioContext();
+  if (!ctx) return false;
+  try {
+    if (ctx.state === 'suspended') {
+      await ctx.resume();
+    }
+    const osc = ctx.createOscillator();
+    const gain = ctx.createGain();
+    gain.gain.setValueAtTime(0.0001, ctx.currentTime);
+    osc.connect(gain);
+    gain.connect(ctx.destination);
+    osc.start(ctx.currentTime);
+    osc.stop(ctx.currentTime + 0.01);
+    return ctx.state === 'running';
+  } catch {
+    return false;
+  }
+}
+
+export function playIncomingRideRingtone(): void {
+  const ctx = getAudioContext();
+  if (!ctx) return;
+
+  try {
+    if (ctx.state === 'suspended') {
+      void ctx.resume();
+    }
+    const now = ctx.currentTime;
+    const pulses = [
+      { offset: 0.0, freq: 880, dur: 0.14 },
+      { offset: 0.14, freq: 1174.66, dur: 0.14 },
+      { offset: 0.28, freq: 1318.51, dur: 0.16 },
+      { offset: 0.56, freq: 880, dur: 0.14 },
+      { offset: 0.7, freq: 1174.66, dur: 0.14 },
+      { offset: 0.84, freq: 1567.98, dur: 0.22 },
+    ];
+
+    for (const p of pulses) {
+      const osc = ctx.createOscillator();
+      const gain = ctx.createGain();
+      osc.type = 'triangle';
+      osc.frequency.setValueAtTime(p.freq, now + p.offset);
+
+      gain.gain.setValueAtTime(0.001, now + p.offset);
+      gain.gain.exponentialRampToValueAtTime(0.16, now + p.offset + 0.025);
+      gain.gain.exponentialRampToValueAtTime(0.0001, now + p.offset + p.dur);
+
+      osc.connect(gain);
+      gain.connect(ctx.destination);
+      osc.start(now + p.offset);
+      osc.stop(now + p.offset + p.dur + 0.01);
+    }
+  } catch {
+    // Audio playback may be blocked until first user gesture
+  }
+}
+
 export function playNotificationChime(priority: Priority): void {
   if (priority === 'P3') return;
   const ctx = getAudioContext();

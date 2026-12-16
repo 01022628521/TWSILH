@@ -1542,4 +1542,116 @@ test('Terms & Conditions consent persists via platform_settings without schema c
   assert.equal(localRes.version, TAWSELA_TERMS_VERSION);
 });
 
+test('Mutual trip reviews (trip_rev:), complaint fallback (cmp_fb:), and ride phone privacy default persist via existing schema', async () => {
+  const {
+    RIDER_COMPLAINT_FB_PREFIX,
+    TRIP_REVIEW_PREFIX,
+    isRiderComplaintFallbackRowId,
+    isTripReviewRowId,
+    mapRowToRide,
+    mapSettingsToRow,
+    mergePlatformSettingsRows,
+    mergeRideGeoIntoRide,
+    parseRideGeoFromSettingsRows,
+    parseRiderComplaintsFromSettingsRows,
+    parseTripReviewsFromSettingsRows,
+  } = await import('../src/lib/supabaseSync.ts');
+
+  assert.equal(isTripReviewRowId(`${TRIP_REVIEW_PREFIX}REQ-701`), true);
+  assert.equal(isTripReviewRowId('default'), false);
+  assert.equal(isRiderComplaintFallbackRowId(`${RIDER_COMPLAINT_FB_PREFIX}CMP-1`), true);
+  assert.equal(isRiderComplaintFallbackRowId('default'), false);
+
+  const rows = [
+    { id: 'default', revenue_model: 'commission', commission_percent: 12 },
+    {
+      id: `${TRIP_REVIEW_PREFIX}REQ-701`,
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'trip_review',
+        review: {
+          id: 'REQ-701',
+          orderId: 'REQ-701',
+          tripCode: 'TRP-701',
+          riderName: 'سلمى',
+          riderPhone: '01055554444',
+          captainId: 'DRV-10',
+          captainName: 'كابتن علي',
+          riderToCaptainStars: 5,
+          riderToCaptainNote: 'ممتاز وسريع',
+          riderToCaptainAt: '2026-06-01T15:00:00.000Z',
+          captainToRiderStars: 4,
+          captainToRiderNote: 'راكبة محترمة',
+          captainToRiderAt: '2026-06-01T15:01:00.000Z',
+          updatedAt: '2026-06-01T15:01:00.000Z',
+        },
+      }),
+    },
+    {
+      id: `${RIDER_COMPLAINT_FB_PREFIX}CMP-1`,
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'rider_complaint_fb',
+        complaint: {
+          id: 'CMP-1',
+          orderId: 'REQ-701',
+          captainId: 'DRV-10',
+          captainName: 'كابتن علي',
+          riderName: 'سلمى',
+          category: 'تقييم منخفض / ملاحظة راكب (2/5)',
+          details: 'تأخر في الوصول',
+          status: 'pending',
+          createdAt: '2026-06-01T15:02:00.000Z',
+        },
+      }),
+    },
+    {
+      id: 'ride_geo:REQ-701',
+      collection_phone: JSON.stringify({
+        v: 1,
+        kind: 'ride_geo',
+        rideId: 'REQ-701',
+        pickupLat: 31.11,
+        pickupLng: 30.94,
+        hidePhoneNumber: true,
+        updatedAt: '2026-06-01T14:50:00.000Z',
+      }),
+    },
+  ];
+
+  // Must not corrupt default platform settings row
+  const merged = mergePlatformSettingsRows(rows);
+  assert.equal(merged.settings?.commissionRate, 12);
+  assert.equal(mapSettingsToRow(merged.settings!, `${TRIP_REVIEW_PREFIX}REQ-701`).id, 'default');
+  assert.equal(mapSettingsToRow(merged.settings!, `${RIDER_COMPLAINT_FB_PREFIX}CMP-1`).id, 'default');
+
+  const reviews = parseTripReviewsFromSettingsRows(rows);
+  assert.equal(reviews.length, 1);
+  assert.equal(reviews[0].orderId, 'REQ-701');
+  assert.equal(reviews[0].riderToCaptainStars, 5);
+  assert.equal(reviews[0].captainToRiderStars, 4);
+  assert.equal(reviews[0].riderToCaptainNote, 'ممتاز وسريع');
+
+  const complaints = parseRiderComplaintsFromSettingsRows(rows);
+  assert.equal(complaints.length, 1);
+  assert.equal(complaints[0].id, 'CMP-1');
+  assert.equal(complaints[0].captainId, 'DRV-10');
+
+  // Default hidePhoneNumber on rides without explicit flag must be false so direct call/WhatsApp work immediately
+  const mappedRideRes = mapRowToRide({
+    id: 'REQ-701',
+    passenger_name: 'سلمى',
+    passenger_phone: '01055554444',
+    pickup_location: 'كفر الشيخ',
+    dropoff_location: 'سخا',
+    status: 'driver_assigned',
+  });
+  assert.equal(mappedRideRes.ride.hidePhoneNumber, false);
+
+  const geoMap = parseRideGeoFromSettingsRows(rows);
+  const withGeo = mergeRideGeoIntoRide(mappedRideRes.ride, geoMap);
+  assert.equal(withGeo.hidePhoneNumber, true);
+});
+
+
 

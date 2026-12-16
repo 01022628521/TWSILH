@@ -83,8 +83,10 @@ import {
   isPasswordResetRowId,
   isPlatformChatRowId,
   isRideGeoRowId,
+  isRiderComplaintFallbackRowId,
   isRideSearchExpired,
   isTermsConsentRowId,
+  isTripReviewRowId,
   isVehiclePricingRowId,
   mapRowToDriver,
   mapRowToComplaint,
@@ -110,8 +112,10 @@ import {
   parseOrderChatRowsFromSettings,
   parsePasswordResetRequestsFromSettingsRows,
   parseRideGeoFromSettingsRows,
+  parseRiderComplaintsFromSettingsRows,
   parseSupportFromSettingsRows,
   parseTermsConsentFromSettingsRows,
+  parseTripReviewsFromSettingsRows,
   parseVehiclePricingRow,
   seedEmptySupabaseTables,
   subscribeSupabaseSyncEvents,
@@ -140,15 +144,18 @@ import {
   syncUpsertSupportThread,
   syncUpsertTermsConsent,
   syncUpsertTransaction,
+  syncUpsertTripReview,
   syncUpsertUserAccount,
 } from './lib/supabaseSync';
 import { NotificationDispatcher } from './notifications/dispatcher';
 import { RegistrationApprovalGate } from './notifications/registrationGate';
 import {
   getBrowserPushPermission,
+  playIncomingRideRingtone,
   playNotificationChime,
   requestBrowserPushPermission,
   triggerBrowserPushNotification,
+  unlockNotificationAudio,
 } from './notifications/sound';
 import { TRIGGER_SPECS, getDefaultChannelsForPriority } from './notifications/templates';
 import {
@@ -195,12 +202,48 @@ import {
   TopUpMethod,
   TripPreferenceTag,
   TripReceipt,
+  TripReviewRecord,
   TripScope,
   TripStatus,
   UserAccountRole,
   VehicleType,
   WalletTransaction,
 } from './types';
+
+function createTxId(): string {
+  return `TX-${Date.now()}-${Math.floor(1000 + Math.random() * 9000)}`;
+}
+
+function mergeTripReviews(
+  prev: TripReviewRecord[],
+  incoming: TripReviewRecord[]
+): TripReviewRecord[] {
+  if (incoming.length === 0) return prev;
+  const byOrder = new Map<string, TripReviewRecord>();
+  for (const r of prev) {
+    if (r?.orderId) byOrder.set(r.orderId, r);
+  }
+  for (const r of incoming) {
+    if (!r?.orderId) continue;
+    const existing = byOrder.get(r.orderId);
+    byOrder.set(r.orderId, {
+      ...(existing || {}),
+      ...r,
+      id: r.orderId,
+      orderId: r.orderId,
+      riderToCaptainStars: r.riderToCaptainStars ?? existing?.riderToCaptainStars,
+      riderToCaptainNote: r.riderToCaptainNote ?? existing?.riderToCaptainNote,
+      riderToCaptainAt: r.riderToCaptainAt ?? existing?.riderToCaptainAt,
+      captainToRiderStars: r.captainToRiderStars ?? existing?.captainToRiderStars,
+      captainToRiderNote: r.captainToRiderNote ?? existing?.captainToRiderNote,
+      captainToRiderAt: r.captainToRiderAt ?? existing?.captainToRiderAt,
+      updatedAt: r.updatedAt || existing?.updatedAt || new Date().toISOString(),
+    });
+  }
+  return Array.from(byOrder.values()).sort(
+    (a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || '')
+  );
+}
 
 function calcDistanceKm(lat1: number, lng1: number, lat2: number, lng2: number): number {
   const toRad = (deg: number) => (deg * Math.PI) / 180;
@@ -402,6 +445,7 @@ interface PersistedState {
   registrationAuditLog: RegistrationAuditEntry[];
   penaltyLogs: CaptainPenaltyLog[];
   riderComplaints: RiderComplaint[];
+  tripReviews: TripReviewRecord[];
 }
 
 function getFormattedNow(): string {
@@ -500,6 +544,7 @@ function loadInitialState(): PersistedState {
             : [],
           penaltyLogs: Array.isArray(parsed.penaltyLogs) ? parsed.penaltyLogs : [],
           riderComplaints: Array.isArray(parsed.riderComplaints) ? parsed.riderComplaints : [],
+          tripReviews: Array.isArray(parsed.tripReviews) ? parsed.tripReviews : [],
           settings: {
             ...INITIAL_SETTINGS,
             ...parsed.settings,
@@ -528,6 +573,7 @@ function loadInitialState(): PersistedState {
     registrationAuditLog: [],
     penaltyLogs: [],
     riderComplaints: [],
+    tripReviews: [],
   };
 }
 
@@ -598,6 +644,11 @@ export default function App() {
   const [fallbackLogs, setFallbackLogs] = useState<FallbackLogEntry[]>([]);
   const [showNotifCenter, setShowNotifCenter] = useState(false);
   const [soundEnabled, setSoundEnabled] = useState(true);
+  const [incomingCaptainOrder, setIncomingCaptainOrder] = useState<{
+    request: RideRequest;
+    distanceKm: number;
+    receivedAt: number;
+  } | null>(null);
   const [pushPermission, setPushPermission] = useState<
     NotificationPermission | 'unsupported'
   >(getBrowserPushPermission);
@@ -701,6 +752,7 @@ export default function App() {
     blockedUserPhone: '',
   });
   const alertedRealtimeRideIdsRef = useRef<Set<string>>(new Set());
+  const hasSeededCaptainFeedRef = useRef<boolean>(false);
   const alertedChatMessageIdsRef = useRef<Set<string>>(new Set());
   const alertedSupportMessageIdsRef = useRef<Set<string>>(new Set());
   const cancellingExpiredRideIdsRef = useRef<Set<string>>(new Set());
@@ -1152,6 +1204,88 @@ export default function App() {
       void dispatcherRef.current?.dispatch(payload, opts.explicitStatus);
     },
     []
+  );
+
+  const handleToggleSound = useCallback(() => {
+    setSoundEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        void unlockNotificationAudio();
+      }
+      return next;
+    });
+  }, []);
+
+  const triggerCaptainIncomingOrderAlert = useCallback(
+    (ride: RideRequest) => {
+      if (
+        isRideSearchExpired(ride, Date.now()) ||
+        ride.status !== 'bidding' ||
+        alertedRealtimeRideIdsRef.current.has(ride.id)
+      ) {
+        return;
+      }
+      const ctx = captainProximityRef.current;
+      const drv = ctx.selectedDriver;
+      if (
+        !drv ||
+        !isCaptainApproved(drv, ctx.accounts) ||
+        !drv.isOnline ||
+        isDriverWalletBlocked(drv.walletBalance, ctx.minWalletLimit) ||
+        drv.vehicleType !== ride.vehicleType
+      ) {
+        return;
+      }
+      const prox = evaluateCaptainProximity(drv, ride, ctx.radiusKm);
+      const hasExplicitGps = drv.currentLat != null && drv.currentLng != null;
+      if (!prox.eligible && hasExplicitGps) {
+        return;
+      }
+      alertedRealtimeRideIdsRef.current.add(ride.id);
+      const isDeliveryOrder = ride.serviceType === 'delivery';
+      const pickupSum = `${getCenterById(ride.pickupCenterId).name} - ${ride.pickupDistrict}`;
+      const dropoffSum = `${getCenterById(ride.dropoffCenterId).name} - ${ride.dropoffDistrict}`;
+      emitNotification(
+        isDeliveryOrder ? 'captain.delivery.matched' : 'captain.request.matched',
+        {
+          targetUserId: drv.id,
+          targetRole: 'captain',
+          serviceType: isDeliveryOrder ? 'delivery' : 'ride',
+          stateVersion: ride.stateVersion ?? 1,
+          dedupeKey: `rt_match:${ride.id}:${drv.id}`,
+          metadata: {
+            order_id: ride.id,
+            zone_name: getCenterById(ride.pickupCenterId).name,
+            pickup_summary: pickupSum,
+            dropoff_summary: dropoffSum,
+            distance_km: ride.distanceKm,
+            pickup_distance_km: prox.distanceKm,
+            captain_zone: prox.driverZoneLabel,
+            fare: ride.offeredFare,
+            parcel_summary: ride.parcelSummary,
+            cod_amount: ride.codAmount ?? 0,
+            service_label: isDeliveryOrder ? 'توصيل طرد' : 'مشوار',
+            cod_indicator: ride.codEnabled
+              ? `COD ${ride.codAmount ?? 0} ج.م`
+              : 'كاش مباشر',
+          },
+        }
+      );
+      if (ctx.activeRole === 'driver') {
+        if (soundEnabledRef.current) {
+          playIncomingRideRingtone();
+        }
+        setIncomingCaptainOrder({
+          request: ride,
+          distanceKm: prox.distanceKm,
+          receivedAt: Date.now(),
+        });
+        showToast(
+          `🔔 طلب جديد في نطاقك (${prox.distanceKm} كم): ${ride.pickupDistrict} (${ride.offeredFare} ج.م)`
+        );
+      }
+    },
+    [emitNotification, showToast]
   );
 
   const dispatchGsheetWithMonitoring = useCallback(
@@ -1818,6 +1952,10 @@ export default function App() {
         penaltyLogs: res.penaltyLogs.length > 0 ? res.penaltyLogs : prev.penaltyLogs,
         riderComplaints:
           res.riderComplaints.length > 0 ? res.riderComplaints : prev.riderComplaints,
+        tripReviews:
+          res.tripReviews.length > 0
+            ? mergeTripReviews(prev.tripReviews, res.tripReviews)
+            : prev.tripReviews,
         settings: res.settings ?? prev.settings,
         selectedDriverId: validDriverId,
       };
@@ -1880,6 +2018,13 @@ export default function App() {
         (t) => !LEGACY_DEMO_TRIP_IDS.has(t.id)
       );
 
+      if (!hasSeededCaptainFeedRef.current) {
+        hasSeededCaptainFeedRef.current = true;
+        cleanOpen.forEach((r) => alertedRealtimeRideIdsRef.current.add(r.id));
+      } else {
+        cleanOpen.forEach((r) => triggerCaptainIncomingOrderAlert(r));
+      }
+
       setState((prev) => {
         const activePassengerId = prev.passengerActiveRequest?.id;
         const activePassengerMatch = activePassengerId
@@ -1899,7 +2044,7 @@ export default function App() {
         };
       });
     },
-    [showToast]
+    [showToast, triggerCaptainIncomingOrderAlert]
   );
 
   useEffect(() => {
@@ -2007,55 +2152,7 @@ export default function App() {
             (payload.eventType === 'INSERT' || payload.eventType === 'UPDATE') &&
             !alertedRealtimeRideIdsRef.current.has(ride.id)
           ) {
-            const ctx = captainProximityRef.current;
-            const drv = ctx.selectedDriver;
-            if (
-              drv &&
-              isCaptainApproved(drv, ctx.accounts) &&
-              drv.isOnline &&
-              !isDriverWalletBlocked(drv.walletBalance, ctx.minWalletLimit) &&
-              drv.vehicleType === ride.vehicleType
-            ) {
-              const prox = evaluateCaptainProximity(drv, ride, ctx.radiusKm);
-              const hasExplicitGps = drv.currentLat != null && drv.currentLng != null;
-              if (prox.eligible || !hasExplicitGps) {
-                alertedRealtimeRideIdsRef.current.add(ride.id);
-                const isDeliveryOrder = ride.serviceType === 'delivery';
-                const pickupSum = `${getCenterById(ride.pickupCenterId).name} - ${ride.pickupDistrict}`;
-                const dropoffSum = `${getCenterById(ride.dropoffCenterId).name} - ${ride.dropoffDistrict}`;
-                emitNotification(
-                  isDeliveryOrder ? 'captain.delivery.matched' : 'captain.request.matched',
-                  {
-                    targetUserId: drv.id,
-                    targetRole: 'captain',
-                    serviceType: isDeliveryOrder ? 'delivery' : 'ride',
-                    stateVersion: ride.stateVersion ?? 1,
-                    dedupeKey: `rt_match:${ride.id}:${drv.id}`,
-                    metadata: {
-                      order_id: ride.id,
-                      zone_name: getCenterById(ride.pickupCenterId).name,
-                      pickup_summary: pickupSum,
-                      dropoff_summary: dropoffSum,
-                      distance_km: ride.distanceKm,
-                      pickup_distance_km: prox.distanceKm,
-                      captain_zone: prox.driverZoneLabel,
-                      fare: ride.offeredFare,
-                      parcel_summary: ride.parcelSummary,
-                      cod_amount: ride.codAmount ?? 0,
-                      service_label: isDeliveryOrder ? 'توصيل طرد' : 'مشوار',
-                      cod_indicator: ride.codEnabled
-                        ? `COD ${ride.codAmount ?? 0} ج.م`
-                        : 'كاش مباشر',
-                    },
-                  }
-                );
-                if (ctx.activeRole === 'driver') {
-                  showToast(
-                    `طلب جديد في نطاقك (${prox.distanceKm} كم): ${ride.pickupDistrict} (${ride.offeredFare} ج.م)`
-                  );
-                }
-              }
-            }
+            triggerCaptainIncomingOrderAlert(ride);
           }
 
           let expiredRiderMatch: RideRequest | null = null;
@@ -2295,6 +2392,29 @@ export default function App() {
                 ...prev,
                 accounts: prev.accounts.map((acc) =>
                   mergeTermsConsentIntoAccount(acc, consentMap)
+                ),
+              }));
+            }
+            return;
+          }
+          if (isTripReviewRowId(row.id)) {
+            const parsedReviews = parseTripReviewsFromSettingsRows([row]);
+            if (parsedReviews.length > 0) {
+              setState((prev) => ({
+                ...prev,
+                tripReviews: mergeTripReviews(prev.tripReviews, parsedReviews),
+              }));
+            }
+            return;
+          }
+          if (isRiderComplaintFallbackRowId(row.id)) {
+            const parsedComplaints = parseRiderComplaintsFromSettingsRows([row]);
+            if (parsedComplaints.length > 0) {
+              setState((prev) => ({
+                ...prev,
+                riderComplaints: parsedComplaints.reduce(
+                  (acc, c) => upsertById(acc, c, true),
+                  prev.riderComplaints
                 ),
               }));
             }
@@ -2601,6 +2721,7 @@ export default function App() {
     mergeSupportState,
     showToast,
     persistExpiredPassengerRequest,
+    triggerCaptainIncomingOrderAlert,
   ]);
 
   const isDriverScreenActive =
@@ -2691,6 +2812,22 @@ export default function App() {
         setPasswordResetRequests(
           chatRes.passwordResetRequests.filter((r) => !isPasswordResetExpired(r, Date.now()))
         );
+        if (chatRes.tripReviews.length > 0 || chatRes.riderComplaints.length > 0) {
+          setState((prev) => ({
+            ...prev,
+            tripReviews:
+              chatRes.tripReviews.length > 0
+                ? mergeTripReviews(prev.tripReviews, chatRes.tripReviews)
+                : prev.tripReviews,
+            riderComplaints:
+              chatRes.riderComplaints.length > 0
+                ? chatRes.riderComplaints.reduce(
+                    (acc, c) => upsertById(acc, c, true),
+                    prev.riderComplaints
+                  )
+                : prev.riderComplaints,
+          }));
+        }
       }
 
       const vctx = viewerChatContextRef.current;
@@ -2829,6 +2966,7 @@ export default function App() {
       registrationAuditLog: [],
       penaltyLogs: [],
       riderComplaints: [],
+      tripReviews: [],
     };
     setState(fresh);
     setLastReceipt(null);
@@ -3014,7 +3152,7 @@ export default function App() {
         };
         if (bonusAmount > 0) {
           newlyCreatedWelcomeTx = {
-            id: `TX-${9006 + state.transactions.length}`,
+            id: createTxId(),
             dateTime: getFormattedNow(),
             driverId: newlyCreatedDriver.id,
             driverName: newlyCreatedDriver.name,
@@ -4547,7 +4685,7 @@ export default function App() {
     const welcomeTx: WalletTransaction | null =
       welcomeBonus > 0
         ? {
-            id: `TX-${9006 + state.transactions.length}`,
+            id: createTxId(),
             dateTime: nowStr,
             driverId: newDriver.id,
             driverName: newDriver.name,
@@ -5955,7 +6093,7 @@ export default function App() {
 
       if (commissionAmount > 0) {
         newTxRecord = {
-          id: `TX-${9006 + prev.transactions.length}`,
+          id: createTxId(),
           dateTime: nowStr,
           driverId: realDriver.id,
           driverName: realDriver.name,
@@ -5972,10 +6110,14 @@ export default function App() {
       }
 
       receipt = {
+        orderId: tripToFinish.id,
         tripId: tripCode,
         serviceType: tripToFinish.serviceType ?? 'ride',
         driverName: realDriver.name,
         driverAvatarUrl: realDriver.avatarUrl,
+        passengerName: tripToFinish.passengerName,
+        passengerPhone: tripToFinish.passengerPhone,
+        ratingSubmittedByCaptain: false,
         codCollected: codCollected > 0 ? codCollected : undefined,
         totalCashCollected: finalFare,
         commissionDeducted: commissionAmount,
@@ -6583,7 +6725,7 @@ export default function App() {
         : state.openRequests.find((r) => r.id === requestId);
     if (!currentTarget) return;
 
-    const nextHide = !(currentTarget.hidePhoneNumber ?? true);
+    const nextHide = !(currentTarget.hidePhoneNumber ?? false);
     const updated: RideRequest = {
       ...currentTarget,
       hidePhoneNumber: nextHide,
@@ -7107,8 +7249,12 @@ export default function App() {
 
   const handleSubmitRating = (stars: number, comment: string) => {
     const req = getRiderActiveRequest(state);
+    const trimmedNote = comment.trim();
+    const nowIso = new Date().toISOString();
+    let savedReviewRecord: TripReviewRecord | null = null;
+
     if (req) {
-      const driverId = req.assignedDriverId;
+      const driverId = req.assignedDriverId || '';
       const targetDriver = driverId
         ? state.drivers.find((d) => d.id === driverId)
         : undefined;
@@ -7126,12 +7272,47 @@ export default function App() {
         (ct, idx) => idx === 0 && ct.passengerName === req.passengerName
       );
       void syncUpsertRide(
-        { ...req, ratingSubmitted: stars, ratingComment: comment },
+        { ...req, ratingSubmitted: stars, ratingComment: trimmedNote },
         matchedCompleted
-          ? { ...matchedCompleted, passengerRating: stars, passengerComment: comment }
+          ? { ...matchedCompleted, passengerRating: stars, passengerComment: trimmedNote }
           : undefined,
         schemaHintsRef.current.ridesCamel
       );
+
+      const captainDisplayName =
+        targetDriver?.name || req.assignedOffer?.driverName || 'الكابتن';
+      savedReviewRecord = {
+        id: req.id,
+        orderId: req.id,
+        tripCode: matchedCompleted?.id,
+        riderName: req.passengerName || state.authSession.passenger?.name || 'الراكب',
+        riderPhone: req.passengerPhone || state.authSession.passenger?.phone,
+        captainId: driverId,
+        captainName: captainDisplayName,
+        riderToCaptainStars: stars,
+        riderToCaptainNote: trimmedNote || undefined,
+        riderToCaptainAt: nowIso,
+        updatedAt: nowIso,
+      };
+      void syncUpsertTripReview(savedReviewRecord);
+
+      if (stars <= 2 || trimmedNote.length > 0) {
+        emitNotification('admin.quality.repeated_issues', {
+          targetUserId: 'admin',
+          targetRole: 'admin',
+          serviceType: req.serviceType ?? 'ride',
+          stateVersion: Date.now(),
+          dedupeKey: `rider_rev:${req.id}`,
+          metadata: {
+            account_id: driverId,
+            account_name: captainDisplayName,
+            issue_count: stars,
+            issue_detail: `تقييم راكب (${stars}★) للرحلة #${req.id}${
+              trimmedNote ? `: ${trimmedNote}` : ''
+            }`,
+          },
+        });
+      }
     }
 
     setState((prev) => {
@@ -7154,7 +7335,7 @@ export default function App() {
 
       const updatedCompleted = prev.completedTrips.map((ct, idx) =>
         idx === 0 && ct.passengerName === currReq.passengerName
-          ? { ...ct, passengerRating: stars, passengerComment: comment }
+          ? { ...ct, passengerRating: stars, passengerComment: trimmedNote }
           : ct
       );
 
@@ -7162,6 +7343,9 @@ export default function App() {
         ...prev,
         drivers: updatedDrivers,
         completedTrips: updatedCompleted,
+        tripReviews: savedReviewRecord
+          ? mergeTripReviews(prev.tripReviews, [savedReviewRecord])
+          : prev.tripReviews,
         passengerActiveRequest:
           prev.passengerActiveRequest?.id === currReq.id
             ? null
@@ -7170,11 +7354,70 @@ export default function App() {
         passengerOffers: prev.passengerOffers.filter((o) => o.requestId !== currReq.id),
       };
     });
-    showToast('شكراً لتقييمك! نتمنى لك مشاوير آمنة في كفر الشيخ');
+    showToast('شكراً لتقييمك! تم حفظ التقييم والملاحظة في قاعدة البيانات');
+  };
+
+  const handleSubmitCaptainRating = (payload: {
+    orderId: string;
+    tripCode?: string;
+    riderName: string;
+    riderPhone?: string;
+    captainId: string;
+    captainName: string;
+    stars: number;
+    note: string;
+  }) => {
+    const cleanStars = Math.max(1, Math.min(5, Math.round(Number(payload.stars) || 5)));
+    const trimmedNote = payload.note.trim();
+    const nowIso = new Date().toISOString();
+    const reviewRecord: TripReviewRecord = {
+      id: payload.orderId,
+      orderId: payload.orderId,
+      tripCode: payload.tripCode,
+      riderName: payload.riderName || 'الراكب',
+      riderPhone: payload.riderPhone,
+      captainId: payload.captainId,
+      captainName: payload.captainName,
+      captainToRiderStars: cleanStars,
+      captainToRiderNote: trimmedNote || undefined,
+      captainToRiderAt: nowIso,
+      updatedAt: nowIso,
+    };
+
+    void syncUpsertTripReview(reviewRecord);
+    setState((prev) => ({
+      ...prev,
+      tripReviews: mergeTripReviews(prev.tripReviews, [reviewRecord]),
+    }));
+    setLastReceipt((prev) =>
+      prev && (prev.orderId === payload.orderId || prev.tripId === payload.tripCode)
+        ? { ...prev, ratingSubmittedByCaptain: true }
+        : prev
+    );
+
+    if (cleanStars <= 2 || trimmedNote.length > 0) {
+      emitNotification('admin.quality.repeated_issues', {
+        targetUserId: 'admin',
+        targetRole: 'admin',
+        serviceType: 'ride',
+        stateVersion: Date.now(),
+        dedupeKey: `captain_rev:${payload.orderId}`,
+        metadata: {
+          account_id: payload.riderPhone || payload.orderId,
+          account_name: payload.riderName,
+          issue_count: cleanStars,
+          issue_detail: `تقييم كابتن ${payload.captainName} للراكب (${cleanStars}★) على رحلة #${
+            payload.tripCode || payload.orderId
+          }${trimmedNote ? `: ${trimmedNote}` : ''}`,
+        },
+      });
+    }
+    showToast('تم إرسال تقييمك للراكب وحفظه في السجل');
   };
 
   // DRIVER ACTIONS
   const handleToggleDriverOnline = async (driverId: string): Promise<void> => {
+    void unlockNotificationAudio();
     const target = state.drivers.find((d) => d.id === driverId);
     if (!target) return;
     if (!isCaptainApproved(target, state.accounts)) {
@@ -7324,7 +7567,7 @@ export default function App() {
     const welcomeTx: WalletTransaction | null =
       bonusAmount > 0
         ? {
-            id: `TX-${9006 + state.transactions.length}`,
+            id: createTxId(),
             dateTime: getFormattedNow(),
             driverId: newDriver.id,
             driverName: newDriver.name,
@@ -7415,6 +7658,7 @@ export default function App() {
     requestId: req.id,
     driverId: driver.id,
     driverName: driver.name,
+    driverPhone: driver.phone,
     avatarUrl: driver.avatarUrl,
     carModel: driver.carModel,
     plateNumber: driver.plateNumber,
@@ -8515,7 +8759,7 @@ export default function App() {
       Math.round((Number(target.walletBalance) + numericAmount) * 100) / 100;
     const updatedDriver: Driver = { ...target, walletBalance: newBalance };
     const newTx: WalletTransaction = {
-      id: `TX-${9006 + state.transactions.length}`,
+      id: createTxId(),
       dateTime: getFormattedNow(),
       driverId: target.id,
       driverName: target.name,
@@ -9029,7 +9273,7 @@ export default function App() {
     const newBal = Math.round((target.walletBalance - fee) * 100) / 100;
     const updatedDriver: Driver = { ...target, walletBalance: newBal };
     const newTx: WalletTransaction = {
-      id: `TX-${9006 + state.transactions.length}`,
+      id: createTxId(),
       dateTime: getFormattedNow(),
       driverId: target.id,
       driverName: target.name,
@@ -9209,6 +9453,36 @@ export default function App() {
     () => allLiveRides.filter((r) => ACTIVE_TRIP_STATUSES.includes(r.status)).length,
     [allLiveRides]
   );
+
+  const riderRatingStatsByPhone = useMemo(() => {
+    const totals: Record<string, { sum: number; count: number }> = {};
+    for (const rev of state.tripReviews) {
+      const stars = Number(rev.captainToRiderStars);
+      const phoneKey = normalizePhoneInput(rev.riderPhone || '');
+      if (!phoneKey || !Number.isFinite(stars) || stars <= 0) continue;
+      if (!totals[phoneKey]) totals[phoneKey] = { sum: 0, count: 0 };
+      totals[phoneKey].sum += stars;
+      totals[phoneKey].count += 1;
+    }
+    const out: Record<string, { avg: number; count: number }> = {};
+    for (const [phone, entry] of Object.entries(totals)) {
+      out[phone] = {
+        avg: Math.round((entry.sum / entry.count) * 10) / 10,
+        count: entry.count,
+      };
+    }
+    return out;
+  }, [state.tripReviews]);
+
+  useEffect(() => {
+    if (!incomingCaptainOrder) return;
+    const stillOpen = driverFeedRequests.some(
+      (r) => r.id === incomingCaptainOrder.request.id && r.status === 'bidding'
+    );
+    if (!stillOpen || !selectedDriver?.isOnline) {
+      setIncomingCaptainOrder(null);
+    }
+  }, [driverFeedRequests, incomingCaptainOrder, selectedDriver?.isOnline]);
 
   const handleAdminCancelRide = async (
     rideId: string
@@ -9726,7 +10000,7 @@ export default function App() {
         notifications={roleNotifications}
         fallbackLogs={state.authSession.role === 'admin' ? fallbackLogs : []}
         soundEnabled={soundEnabled}
-        onToggleSound={() => setSoundEnabled((v) => !v)}
+        onToggleSound={handleToggleSound}
         pushPermission={pushPermission}
         onRequestPushPermission={async () => {
           const perm = await requestBrowserPushPermission();
@@ -10024,6 +10298,16 @@ export default function App() {
             onUpdateSupportThreadTopic={
               isAdminPreviewActive ? () => {} : handleUpdateSupportThreadTopic
             }
+            soundEnabled={soundEnabled}
+            onToggleSound={handleToggleSound}
+            incomingOrderAlert={isAdminPreviewActive ? null : incomingCaptainOrder}
+            onDismissIncomingAlert={() => setIncomingCaptainOrder(null)}
+            onSubmitCaptainRating={
+              isAdminPreviewActive
+                ? () => blockPreviewMutation('إرسال تقييم الراكب')
+                : handleSubmitCaptainRating
+            }
+            riderRatingStatsByPhone={riderRatingStatsByPhone}
             />
           );
         })()}
@@ -10048,6 +10332,8 @@ export default function App() {
             registrationAuditLog={state.registrationAuditLog}
             penaltyLogs={state.penaltyLogs}
             riderComplaints={state.riderComplaints}
+            tripReviews={state.tripReviews}
+            riderRatingStatsByPhone={riderRatingStatsByPhone}
             accounts={state.accounts}
             staffList={state.staffList}
             previewMode={isFullAdminSession ? adminPreviewMode : undefined}

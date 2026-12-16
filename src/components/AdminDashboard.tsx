@@ -17,6 +17,7 @@ import {
   FileSpreadsheet,
   FlaskConical,
   Headphones,
+  History,
   ImagePlus,
   KeyRound,
   LayoutDashboard,
@@ -39,6 +40,7 @@ import {
   Settings,
   ShieldAlert,
   ShieldCheck,
+  Star,
   Trash2,
   TrendingUp,
   Upload,
@@ -117,6 +119,7 @@ import {
   SupportMessage,
   SupportThread,
   TopUpMethod,
+  TripReviewRecord,
   TripStatus,
   VehiclePricingConfig,
   VehicleType,
@@ -229,6 +232,8 @@ interface AdminDashboardProps {
   onChangePreviewMode?: (mode: 'admin' | 'passenger' | 'driver') => void;
   onSignOut?: () => void;
   passwordResetRequests?: PasswordResetRequest[];
+  tripReviews?: TripReviewRecord[];
+  riderRatingStatsByPhone?: Record<string, { avg: number; count: number }>;
 }
 
 const PERMISSION_LABELS: Record<StaffPermission, string> = {
@@ -300,6 +305,8 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   onChangePreviewMode,
   onSignOut,
   passwordResetRequests = [],
+  tripReviews = [],
+  riderRatingStatsByPhone = {},
 }) => {
   const [otpNowMs, setOtpNowMs] = useState<number>(() => Date.now());
   const [copiedOtpPhone, setCopiedOtpPhone] = useState<string | null>(null);
@@ -378,6 +385,9 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
   const [cancellingRideId, setCancellingRideId] = useState<string | null>(null);
   const [liveRideActionMsg, setLiveRideActionMsg] = useState<string | null>(null);
   const [trackedRideId, setTrackedRideId] = useState<string | null>(null);
+  const [ledgerDriverFilter, setLedgerDriverFilter] = useState<string>('all');
+  const [ledgerTypeFilter, setLedgerTypeFilter] = useState<'all' | WalletTransaction['type']>('all');
+  const [walletModalDriver, setWalletModalDriver] = useState<Driver | null>(null);
   const [trackedOsrmRoute, setTrackedOsrmRoute] = useState<{
     key: string;
     geometry: [number, number][];
@@ -898,15 +908,22 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
   const filteredTransactions = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
-    if (!q) return transactions;
-    return transactions.filter(
-      (tx) =>
+    return transactions.filter((tx) => {
+      if (ledgerDriverFilter !== 'all' && tx.driverId !== ledgerDriverFilter) {
+        return false;
+      }
+      if (ledgerTypeFilter !== 'all' && tx.type !== ledgerTypeFilter) {
+        return false;
+      }
+      if (!q) return true;
+      return (
         tx.id.toLowerCase().includes(q) ||
         tx.driverName.toLowerCase().includes(q) ||
         tx.label.toLowerCase().includes(q) ||
         tx.methodOrRef.toLowerCase().includes(q)
-    );
-  }, [transactions, searchQuery]);
+      );
+    });
+  }, [transactions, searchQuery, ledgerDriverFilter, ledgerTypeFilter]);
 
   const handleLogoFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -2410,6 +2427,13 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <span className="font-mono-num">{driver.phone}</span> ·{' '}
                                   <span>{driver.centerName}</span>
                                 </div>
+                                <div className="flex items-center gap-1 mt-0.5 text-[11px] font-bold text-amber-600">
+                                  <Star className="w-3 h-3 fill-amber-400 text-amber-500" />
+                                  <span className="font-mono-num">{(driver.rating ?? 5).toFixed(1)}</span>
+                                  <span className="text-slate-400 font-normal">
+                                    ({driver.ratingCount ?? 0} تقييم)
+                                  </span>
+                                </div>
                               </div>
                             </div>
                           </td>
@@ -2531,6 +2555,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                   <span>شحن رصيد</span>
                                 </button>
                               )}
+                              <button
+                                type="button"
+                                onClick={() => setWalletModalDriver(driver)}
+                                className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-xl border border-slate-200 bg-[#F8FAFC] hover:bg-slate-100 text-[#0B1220] text-[11px] font-bold whitespace-nowrap cursor-pointer"
+                              >
+                                <History className="w-3.5 h-3.5 text-slate-600" />
+                                <span>سجل المحفظة</span>
+                              </button>
                               {canReviewDrivers &&
                                 ((driver.penaltyPoints ?? 0) > 0 ||
                                   (driver.complaintsCount ?? 0) > 0 ||
@@ -2718,6 +2750,213 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
               </div>
             </section>
           )}
+
+          {/* Mutual Post-Trip Ratings & Notes Moderation */}
+          {(canReviewDrivers || isFullAdmin) && (
+            <section id="admin-reviews-section" className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
+              <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+                <div className="flex items-center gap-2.5 min-w-0">
+                  <div className="w-9 h-9 rounded-xl bg-amber-100 text-amber-700 flex items-center justify-center shrink-0">
+                    <Star className="w-5 h-5 fill-amber-400 text-amber-600" />
+                  </div>
+                  <div className="min-w-0">
+                    <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
+                      تقييمات وملاحظات الرحلات المتبادلة ({tripReviews.length})
+                    </h2>
+                    <p className="text-xs text-slate-500">
+                      متابعة تقييمات الركاب والكباتن بعد انتهاء كل رحلة مع إمكانية إيقاف أو تفعيل الحساب مباشرة
+                    </p>
+                  </div>
+                </div>
+              </div>
+
+              <div className="p-4 sm:p-5">
+                {tripReviews.length === 0 ? (
+                  <div className="p-6 rounded-2xl bg-[#F8FAFC] border border-dashed border-slate-200 text-center text-xs text-slate-500">
+                    لا توجد تقييمات أو ملاحظات مسجلة بعد إنهاء الرحلات حتى الآن.
+                  </div>
+                ) : (
+                  <div className="grid grid-cols-1 lg:grid-cols-2 gap-3 max-h-[440px] overflow-y-auto pl-1">
+                    {tripReviews.map((rev) => {
+                      const normRiderPhone = normalizePhoneInput(rev.riderPhone || '');
+                      const matchedDriver = drivers.find((d) => d.id === rev.captainId);
+                      const matchedCapPhone = matchedDriver
+                        ? normalizePhoneInput(matchedDriver.phone)
+                        : '';
+                      const matchedRiderAcc = accounts.find(
+                        (a) =>
+                          a.role === 'rider' &&
+                          normRiderPhone &&
+                          normalizePhoneInput(a.phone) === normRiderPhone
+                      );
+                      const matchedCaptainAcc = accounts.find(
+                        (a) =>
+                          a.role === 'captain' &&
+                          ((matchedCapPhone && normalizePhoneInput(a.phone) === matchedCapPhone) ||
+                            a.fullName === rev.captainName)
+                      );
+                      const isLow =
+                        (rev.riderToCaptainStars !== undefined && rev.riderToCaptainStars <= 3) ||
+                        (rev.captainToRiderStars !== undefined && rev.captainToRiderStars <= 3);
+                      return (
+                        <div
+                          key={rev.orderId}
+                          className={`p-3.5 rounded-2xl border space-y-2.5 text-xs ${
+                            isLow
+                              ? 'bg-amber-50/70 border-amber-200'
+                              : 'bg-[#F8FAFC] border-slate-200'
+                          }`}
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="font-black text-[#0B1220] flex items-center gap-1.5 flex-wrap">
+                                <span>رحلة #{rev.tripCode || rev.orderId}</span>
+                                <span className="text-[10px] font-normal text-slate-400 font-mono-num">
+                                  {rev.updatedAt ? new Date(rev.updatedAt).toLocaleString('ar-EG') : ''}
+                                </span>
+                              </div>
+                              <div className="text-[11px] text-slate-600">
+                                الراكب: <strong className="text-[#0B1220]">{rev.riderName}</strong>
+                                {rev.riderPhone ? ` (${rev.riderPhone})` : ''} · الكابتن:{' '}
+                                <strong className="text-[#0B1220]">{rev.captainName}</strong>
+                              </div>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                            <div className="p-2.5 rounded-xl bg-white border border-slate-200 space-y-1">
+                              <div className="text-[10px] font-bold text-slate-500">
+                                تقييم الراكب للكابتن
+                              </div>
+                              {rev.riderToCaptainStars !== undefined ? (
+                                <>
+                                  <div className="flex items-center gap-1 text-amber-500 font-black">
+                                    {Array.from({ length: 5 }).map((_, idx) => (
+                                      <Star
+                                        key={idx}
+                                        className={`w-3.5 h-3.5 ${
+                                          idx < (rev.riderToCaptainStars || 0)
+                                            ? 'fill-amber-400 text-amber-500'
+                                            : 'text-slate-200'
+                                        }`}
+                                      />
+                                    ))}
+                                    <span className="text-[#0B1220] font-mono-num mr-1">
+                                      {rev.riderToCaptainStars}/5
+                                    </span>
+                                  </div>
+                                  {rev.riderToCaptainNote && (
+                                    <p className="text-[11px] text-slate-700 break-words">
+                                      "{rev.riderToCaptainNote}"
+                                    </p>
+                                  )}
+                                </>
+                              ) : (
+                                <div className="text-[11px] text-slate-400">لم يقيّم بعد</div>
+                              )}
+                            </div>
+
+                            <div className="p-2.5 rounded-xl bg-white border border-slate-200 space-y-1">
+                              <div className="text-[10px] font-bold text-slate-500">
+                                تقييم الكابتن للراكب
+                              </div>
+                              {rev.captainToRiderStars !== undefined ? (
+                                <>
+                                  <div className="flex items-center gap-1 text-amber-500 font-black">
+                                    {Array.from({ length: 5 }).map((_, idx) => (
+                                      <Star
+                                        key={idx}
+                                        className={`w-3.5 h-3.5 ${
+                                          idx < (rev.captainToRiderStars || 0)
+                                            ? 'fill-amber-400 text-amber-500'
+                                            : 'text-slate-200'
+                                        }`}
+                                      />
+                                    ))}
+                                    <span className="text-[#0B1220] font-mono-num mr-1">
+                                      {rev.captainToRiderStars}/5
+                                    </span>
+                                  </div>
+                                  {rev.captainToRiderNote && (
+                                    <p className="text-[11px] text-slate-700 break-words">
+                                      "{rev.captainToRiderNote}"
+                                    </p>
+                                  )}
+                                </>
+                              ) : (
+                                <div className="text-[11px] text-slate-400">لم يقيّم بعد</div>
+                              )}
+                            </div>
+                          </div>
+
+                          <div className="flex items-center gap-2 flex-wrap pt-1">
+                            {matchedDriver ? (
+                              <button
+                                type="button"
+                                onClick={() => onToggleDriverStatus(matchedDriver.id)}
+                                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black cursor-pointer ${
+                                  matchedDriver.status === 'active'
+                                    ? 'bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700'
+                                    : 'bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220]'
+                                }`}
+                              >
+                                {matchedDriver.status === 'active'
+                                  ? 'إيقاف حساب الكابتن'
+                                  : 'تفعيل حساب الكابتن'}
+                              </button>
+                            ) : (
+                              matchedCaptainAcc &&
+                              onToggleAccountStatus && (
+                                <button
+                                  type="button"
+                                  onClick={() =>
+                                    onToggleAccountStatus(
+                                      matchedCaptainAcc.id,
+                                      matchedCaptainAcc.status === 'approved' ? 'suspended' : 'approved'
+                                    )
+                                  }
+                                  className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black cursor-pointer ${
+                                    matchedCaptainAcc.status === 'approved'
+                                      ? 'bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700'
+                                      : 'bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220]'
+                                  }`}
+                                >
+                                  {matchedCaptainAcc.status === 'approved'
+                                    ? 'إيقاف حساب الكابتن'
+                                    : 'تفعيل حساب الكابتن'}
+                                </button>
+                              )
+                            )}
+
+                            {matchedRiderAcc && onToggleAccountStatus && (
+                              <button
+                                type="button"
+                                onClick={() =>
+                                  onToggleAccountStatus(
+                                    matchedRiderAcc.id,
+                                    matchedRiderAcc.status === 'approved' ? 'suspended' : 'approved'
+                                  )
+                                }
+                                className={`px-2.5 py-1.5 rounded-xl text-[11px] font-black cursor-pointer ${
+                                  matchedRiderAcc.status === 'approved'
+                                    ? 'bg-rose-50 hover:bg-rose-100 border border-rose-200 text-rose-700'
+                                    : 'bg-[#B5F329] hover:bg-[#A6E22E] text-[#0B1220]'
+                                }`}
+                              >
+                                {matchedRiderAcc.status === 'approved'
+                                  ? 'إيقاف حساب الراكب'
+                                  : 'تفعيل حساب الراكب'}
+                              </button>
+                            )}
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                )}
+              </div>
+            </section>
+          )}
         </div>
       )}
 
@@ -2780,6 +3019,17 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                           <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black ${statusPill}`}>
                             {statusText}
                           </span>
+                          {(() => {
+                            const rStats = riderRatingStatsByPhone[normalizePhoneInput(acc.phone)];
+                            return rStats ? (
+                              <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-amber-50 border border-amber-200 text-amber-800 text-[10px] font-black font-mono-num">
+                                <Star className="w-3 h-3 fill-amber-400 text-amber-500" />
+                                <span>
+                                  {rStats.avg.toFixed(1)} ({rStats.count})
+                                </span>
+                              </span>
+                            ) : null;
+                          })()}
                         </div>
                         <div className="text-[11px] text-slate-400 font-mono-num">
                           تاريخ الإنشاء: {acc.createdAt}
@@ -3651,6 +3901,14 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                                 <span>تحصيل اشتراك</span>
                               </button>
                             )}
+                            <button
+                              type="button"
+                              onClick={() => setWalletModalDriver(driver)}
+                              className="inline-flex items-center gap-1 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-100 text-[#0B1220] text-xs font-bold whitespace-nowrap cursor-pointer"
+                            >
+                              <History className="w-3.5 h-3.5 text-slate-600" />
+                              <span>سجل الحركات</span>
+                            </button>
                           </div>
                         </td>
                       </tr>
@@ -3676,33 +3934,60 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
 
           {/* Wallet Transactions Ledger */}
           <section id="admin-ledger-section" className="w-full min-w-0 bg-white rounded-2xl border border-slate-200 overflow-hidden">
-            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col md:flex-row md:items-center justify-between gap-3">
+            <div className="p-4 sm:p-5 border-b border-slate-100 flex flex-col lg:flex-row lg:items-center justify-between gap-3">
               <div>
                 <h2 className="text-sm sm:text-base font-black text-[#0B1220]">
-                  سجل حركات المحافظ والعمولات ({transactions.length})
+                  سجل حركات المحافظ والعمولات ({filteredTransactions.length} / {transactions.length})
                 </h2>
-                <p className="text-xs text-slate-500">كل عمليات الشحن، العمولات، والمكافآت الترحيبية</p>
+                <p className="text-xs text-slate-500">كل عمليات شحن الرصيد، خصم العمولة بالرحلة، والمكافآت الترحيبية</p>
               </div>
-              <div className="relative w-full md:w-72">
-                <input
-                  type="text"
-                  value={searchQuery}
-                  onChange={(e) => setSearchQuery(e.target.value)}
-                  placeholder="بحث بالكابتن أو رقم العملية..."
-                  className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
-                />
-                <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+              <div className="flex flex-col sm:flex-row items-stretch sm:items-center gap-2 w-full lg:w-auto">
+                <select
+                  value={ledgerDriverFilter}
+                  onChange={(e) => setLedgerDriverFilter(e.target.value)}
+                  className="h-10 px-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs font-bold text-[#0B1220] focus:outline-none focus:border-[#0B1220]"
+                >
+                  <option value="all">كل الكباتن</option>
+                  {drivers.map((d) => (
+                    <option key={d.id} value={d.id}>
+                      {d.name}
+                    </option>
+                  ))}
+                </select>
+                <select
+                  value={ledgerTypeFilter}
+                  onChange={(e) =>
+                    setLedgerTypeFilter(e.target.value as 'all' | WalletTransaction['type'])
+                  }
+                  className="h-10 px-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs font-bold text-[#0B1220] focus:outline-none focus:border-[#0B1220]"
+                >
+                  <option value="all">كل الحركات</option>
+                  <option value="wallet_topup">شحن رصيد</option>
+                  <option value="commission_deduction">خصم عمولة</option>
+                  <option value="welcome_bonus">مكافأة</option>
+                  <option value="subscription_fee">اشتراك</option>
+                </select>
+                <div className="relative w-full sm:w-64">
+                  <input
+                    type="text"
+                    value={searchQuery}
+                    onChange={(e) => setSearchQuery(e.target.value)}
+                    placeholder="بحث بالكابتن أو رقم الرحلة/العملية..."
+                    className="w-full h-10 pr-9 pl-3 rounded-2xl border border-slate-200 bg-[#F8FAFC] text-xs focus:outline-none focus:border-[#0B1220]"
+                  />
+                  <Search className="w-4 h-4 text-slate-400 absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                </div>
               </div>
             </div>
 
             <div className="w-full overflow-x-auto">
-              <table className="w-full min-w-[620px] text-right text-xs">
+              <table className="w-full min-w-[700px] text-right text-xs">
                 <thead className="bg-[#F8FAFC] border-b border-slate-200 text-slate-600">
                   <tr>
-                    <th className="py-3 px-4 font-bold">رقم العملية</th>
-                    <th className="py-3 px-3 font-bold">التاريخ</th>
+                    <th className="py-3 px-4 font-bold">رقم العملية / المرجع</th>
+                    <th className="py-3 px-3 font-bold">التاريخ والوقت</th>
                     <th className="py-3 px-3 font-bold">الكابتن</th>
-                    <th className="py-3 px-3 font-bold">البيان</th>
+                    <th className="py-3 px-3 font-bold">نوع الحركة والبيان</th>
                     <th className="py-3 px-3 font-bold">المبلغ</th>
                     <th className="py-3 px-4 font-bold">الرصيد بعد</th>
                   </tr>
@@ -3715,27 +4000,51 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                       </td>
                     </tr>
                   ) : (
-                    filteredTransactions.map((tx) => (
-                      <tr key={tx.id} className="hover:bg-[#F8FAFC]">
-                        <td className="py-3 px-4 font-bold font-mono-num text-[#0B1220]">#{tx.id}</td>
-                        <td className="py-3 px-3 font-mono-num text-slate-500">{tx.dateTime}</td>
-                        <td className="py-3 px-3 font-bold text-[#0B1220]">{tx.driverName}</td>
-                        <td className="py-3 px-3">
-                          <div className="font-semibold text-slate-800">{tx.label}</div>
-                          {tx.note && <div className="text-[11px] text-slate-400 mt-0.5">{tx.note}</div>}
-                        </td>
-                        <td
-                          className={`py-3 px-3 font-black font-mono-num ${
-                            tx.amount >= 0 ? 'text-emerald-700' : 'text-rose-600'
-                          }`}
-                        >
-                          {tx.amount >= 0 ? `+${tx.amount}` : tx.amount} ج.م
-                        </td>
-                        <td className="py-3 px-4 font-black font-mono-num text-[#0B1220]">
-                          {tx.balanceAfter} ج.م
-                        </td>
-                      </tr>
-                    ))
+                    filteredTransactions.map((tx) => {
+                      const typeBadge =
+                        tx.type === 'wallet_topup'
+                          ? { text: 'شحن رصيد', cls: 'bg-emerald-100 text-emerald-800' }
+                          : tx.type === 'commission_deduction'
+                          ? { text: 'خصم عمولة', cls: 'bg-rose-100 text-rose-700' }
+                          : tx.type === 'welcome_bonus'
+                          ? { text: 'مكافأة', cls: 'bg-[#B5F329]/30 text-[#0B1220]' }
+                          : { text: 'اشتراك', cls: 'bg-indigo-100 text-indigo-800' };
+                      return (
+                        <tr key={tx.id} className="hover:bg-[#F8FAFC]">
+                          <td className="py-3 px-4">
+                            <div className="font-bold font-mono-num text-[#0B1220]">#{tx.id}</div>
+                            {tx.methodOrRef && (
+                              <div className="text-[10px] font-mono-num text-slate-500 mt-0.5">
+                                المرجع: {tx.methodOrRef}
+                              </div>
+                            )}
+                          </td>
+                          <td className="py-3 px-3 font-mono-num text-slate-500">{tx.dateTime}</td>
+                          <td className="py-3 px-3 font-bold text-[#0B1220]">{tx.driverName}</td>
+                          <td className="py-3 px-3">
+                            <div className="flex items-center gap-1.5 flex-wrap">
+                              <span
+                                className={`px-2 py-0.5 rounded-md text-[10px] font-black ${typeBadge.cls}`}
+                              >
+                                {typeBadge.text}
+                              </span>
+                              <span className="font-semibold text-slate-800">{tx.label}</span>
+                            </div>
+                            {tx.note && <div className="text-[11px] text-slate-400 mt-0.5">{tx.note}</div>}
+                          </td>
+                          <td
+                            className={`py-3 px-3 font-black font-mono-num ${
+                              tx.amount >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                            }`}
+                          >
+                            {tx.amount >= 0 ? `+${tx.amount}` : tx.amount} ج.م
+                          </td>
+                          <td className="py-3 px-4 font-black font-mono-num text-[#0B1220]">
+                            {tx.balanceAfter} ج.م
+                          </td>
+                        </tr>
+                      );
+                    })
                   )}
                 </tbody>
               </table>
@@ -6221,6 +6530,127 @@ export const AdminDashboard: React.FC<AdminDashboardProps> = ({
                 </button>
               </div>
             )}
+          </div>
+        </div>
+      )}
+      {/* Per-Captain Wallet Transactions Modal */}
+      {walletModalDriver && (
+        <div className="fixed inset-0 z-50 bg-black/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-4">
+          <div className="w-full max-w-2xl bg-white rounded-3xl border border-slate-200 shadow-2xl overflow-hidden flex flex-col max-h-[90vh]">
+            <div className="px-4 sm:px-5 py-3.5 bg-[#0B1220] text-white flex items-center justify-between gap-2 shrink-0">
+              <div className="flex items-center gap-2.5 min-w-0">
+                <div className="w-9 h-9 rounded-xl bg-[#B5F329] text-[#0B1220] flex items-center justify-center shrink-0">
+                  <History className="w-5 h-5" />
+                </div>
+                <div className="min-w-0">
+                  <div className="text-sm font-black truncate">
+                    سجل حركات محفظة الكابتن: {walletModalDriver.name}
+                  </div>
+                  <div className="text-[11px] text-slate-300 font-mono-num">
+                    {walletModalDriver.phone} · الرصيد الحالي: {walletModalDriver.walletBalance} ج.م
+                  </div>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setWalletModalDriver(null)}
+                className="w-8 h-8 rounded-xl bg-white/10 hover:bg-white/20 flex items-center justify-center cursor-pointer shrink-0"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            {(() => {
+              const driverTxs = transactions.filter(
+                (t) => t.driverId === walletModalDriver.id
+              );
+              const totalAdded = driverTxs
+                .filter((t) => t.amount > 0)
+                .reduce((s, t) => s + t.amount, 0);
+              const totalDeducted = driverTxs
+                .filter((t) => t.amount < 0)
+                .reduce((s, t) => s + Math.abs(t.amount), 0);
+              return (
+                <div className="p-4 sm:p-5 overflow-y-auto space-y-4">
+                  <div className="grid grid-cols-3 gap-2.5 text-center">
+                    <div className="p-3 rounded-2xl bg-emerald-50 border border-emerald-200">
+                      <div className="text-[11px] font-bold text-emerald-700">إجمالي الشحن والمكافآت</div>
+                      <div className="text-base font-black font-mono-num text-emerald-800 mt-0.5">
+                        +{Math.round(totalAdded * 100) / 100} ج.م
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-rose-50 border border-rose-200">
+                      <div className="text-[11px] font-bold text-rose-700">العمولات المخصومة</div>
+                      <div className="text-base font-black font-mono-num text-rose-800 mt-0.5">
+                        -{Math.round(totalDeducted * 100) / 100} ج.م
+                      </div>
+                    </div>
+                    <div className="p-3 rounded-2xl bg-[#0B1220] text-white">
+                      <div className="text-[11px] font-bold text-slate-300">الرصيد الحالي</div>
+                      <div className="text-base font-black font-mono-num text-[#B5F329] mt-0.5">
+                        {walletModalDriver.walletBalance} ج.م
+                      </div>
+                    </div>
+                  </div>
+
+                  {driverTxs.length === 0 ? (
+                    <div className="p-8 text-center rounded-2xl bg-[#F8FAFC] border border-dashed border-slate-200 text-xs text-slate-500">
+                      لا توجد حركات مالية مسجلة لهذا الكابتن حتى الآن.
+                    </div>
+                  ) : (
+                    <div className="divide-y divide-slate-100 border border-slate-200 rounded-2xl overflow-hidden">
+                      {driverTxs.map((tx) => {
+                        const typeLabel =
+                          tx.type === 'wallet_topup'
+                            ? 'شحن رصيد'
+                            : tx.type === 'commission_deduction'
+                            ? 'خصم عمولة'
+                            : tx.type === 'welcome_bonus'
+                            ? 'مكافأة'
+                            : 'اشتراك';
+                        return (
+                          <div
+                            key={tx.id}
+                            className="p-3 flex items-center justify-between gap-3 text-xs hover:bg-[#F8FAFC]"
+                          >
+                            <div className="min-w-0 space-y-0.5">
+                              <div className="flex items-center gap-1.5 flex-wrap">
+                                <span
+                                  className={`px-2 py-0.5 rounded-md text-[10px] font-black ${
+                                    tx.amount >= 0
+                                      ? 'bg-emerald-100 text-emerald-800'
+                                      : 'bg-rose-100 text-rose-700'
+                                  }`}
+                                >
+                                  {typeLabel}
+                                </span>
+                                <span className="font-bold text-[#0B1220]">{tx.label}</span>
+                              </div>
+                              <div className="text-[11px] text-slate-500 font-mono-num">
+                                {tx.dateTime} · المرجع: {tx.methodOrRef || tx.id}
+                              </div>
+                              {tx.note && <div className="text-[11px] text-slate-400">{tx.note}</div>}
+                            </div>
+                            <div className="text-left shrink-0">
+                              <div
+                                className={`font-black font-mono-num text-sm ${
+                                  tx.amount >= 0 ? 'text-emerald-700' : 'text-rose-600'
+                                }`}
+                              >
+                                {tx.amount >= 0 ? `+${tx.amount}` : tx.amount} ج.م
+                              </div>
+                              <div className="text-[10px] text-slate-500 font-mono-num">
+                                الرصيد: {tx.balanceAfter} ج.م
+                              </div>
+                            </div>
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
+              );
+            })()}
           </div>
         </div>
       )}

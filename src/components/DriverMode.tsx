@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Banknote,
+  BellRing,
   Briefcase,
   Check,
   CheckCircle2,
@@ -12,6 +13,7 @@ import {
   Crosshair,
   EyeOff,
   Headphones,
+  History,
   KeyRound,
   Link2,
   Loader2,
@@ -33,6 +35,8 @@ import {
   Snowflake,
   Star,
   User,
+  Volume2,
+  VolumeX,
   Wallet,
   X,
 } from 'lucide-react';
@@ -81,6 +85,7 @@ import {
   WalletTransaction,
 } from '../types';
 import { CaptainAvatar } from './CaptainAvatar';
+import { unlockNotificationAudio } from '../notifications/sound';
 import { SupportChatModal } from './SupportChatModal';
 import { TripChatDrawer } from './TripChatDrawer';
 import { TwsilaLiveMap } from './TwsilaLiveMap';
@@ -160,6 +165,21 @@ interface DriverModeProps {
   requestsFetchError?: string | null;
   otherVehicleOpenCount?: number;
   onSignOut?: () => void;
+  soundEnabled?: boolean;
+  onToggleSound?: () => void;
+  incomingOrderAlert?: { request: RideRequest; distanceKm: number } | null;
+  onDismissIncomingAlert?: () => void;
+  onSubmitCaptainRating?: (payload: {
+    orderId: string;
+    tripCode?: string;
+    riderName: string;
+    riderPhone?: string;
+    captainId: string;
+    captainName: string;
+    stars: number;
+    note: string;
+  }) => void;
+  riderRatingStatsByPhone?: Record<string, { avg: number; count: number }>;
 }
 
 const PREFERENCE_BADGE_MAP: Record<TripPreferenceTag, { label: string }> = {
@@ -201,6 +221,12 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   requestsFetchError = null,
   otherVehicleOpenCount = 0,
   onSignOut,
+  soundEnabled = true,
+  onToggleSound,
+  incomingOrderAlert = null,
+  onDismissIncomingAlert,
+  onSubmitCaptainRating,
+  riderRatingStatsByPhone = {},
 }) => {
   const currentDriver = driver;
   const [feedScope, setFeedScope] = useState<'all' | 'nearby'>('all');
@@ -211,6 +237,15 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const [showChat, setShowChat] = useState(false);
   const [showSupportChat, setShowSupportChat] = useState(false);
   const [showDriverMenu, setShowDriverMenu] = useState(false);
+  const [showWalletHistoryModal, setShowWalletHistoryModal] = useState(false);
+  const [walletHistoryFilter, setWalletHistoryFilter] = useState<'all' | 'credits' | 'debits'>('all');
+  const [captainRatingStars, setCaptainRatingStars] = useState(5);
+  const [captainRatingNote, setCaptainRatingNote] = useState('');
+
+  useEffect(() => {
+    setCaptainRatingStars(5);
+    setCaptainRatingNote('');
+  }, [lastReceipt?.tripId]);
 
   const normDriverPhone = normalizePhoneInput(currentDriver.phone || '');
   const captainSupportThreads = useMemo(
@@ -468,9 +503,32 @@ export const DriverMode: React.FC<DriverModeProps> = ({
   const isSuspended = currentDriver.status === 'suspended';
   const isBlocked = isWalletInsufficient || isSuspended;
 
-  const driverRecentTx = transactions
-    .filter((tx) => tx.driverId === currentDriver.id)
-    .slice(0, 5);
+  const driverAllTx = useMemo(
+    () => transactions.filter((tx) => tx.driverId === currentDriver.id),
+    [transactions, currentDriver.id]
+  );
+  const driverRecentTx = driverAllTx.slice(0, 5);
+  const filteredWalletHistoryTx = useMemo(() => {
+    if (walletHistoryFilter === 'credits') {
+      return driverAllTx.filter((tx) => tx.amount >= 0);
+    }
+    if (walletHistoryFilter === 'debits') {
+      return driverAllTx.filter((tx) => tx.amount < 0);
+    }
+    return driverAllTx;
+  }, [driverAllTx, walletHistoryFilter]);
+  const walletLedgerSummary = useMemo(() => {
+    let totalCredits = 0;
+    let totalDebits = 0;
+    for (const tx of driverAllTx) {
+      if (tx.amount >= 0) totalCredits += tx.amount;
+      else totalDebits += Math.abs(tx.amount);
+    }
+    return {
+      totalCredits: Math.round(totalCredits * 100) / 100,
+      totalDebits: Math.round(totalDebits * 100) / 100,
+    };
+  }, [driverAllTx]);
 
   const getCounterValue = (req: RideRequest) => {
     return counterOfferByReq[req.id] ?? req.offeredFare + 5;
@@ -809,29 +867,53 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowSupportChat(true)}
-              title="دعم الإدارة"
-              aria-label="تواصل مع الإدارة"
-              className={`relative min-h-[40px] px-3 py-1.5 rounded-2xl border text-xs font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
-                unreadSupportCount > 0
-                  ? 'bg-[#0F172A] text-[#B5F329] border-[#B5F329]'
-                  : 'bg-[#F8FAFC] hover:bg-slate-100 border-slate-200 text-[#0F172A]'
-              }`}
-            >
-              <Headphones className="w-4 h-4 shrink-0" />
-              <span>الإدارة</span>
-              {unreadSupportCount > 0 && (
-                <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center animate-pulse">
-                  {unreadSupportCount}
-                </span>
+            <div className="flex items-center gap-1.5 shrink-0">
+              {onToggleSound && (
+                <button
+                  type="button"
+                  onClick={() => {
+                    void unlockNotificationAudio();
+                    onToggleSound();
+                  }}
+                  title={soundEnabled ? 'كتم صوت التنبيهات' : 'تشغيل رنين الطلبات'}
+                  aria-label={soundEnabled ? 'كتم صوت التنبيهات' : 'تشغيل رنين الطلبات'}
+                  className={`w-10 h-10 rounded-2xl border flex items-center justify-center cursor-pointer transition-colors ${
+                    soundEnabled
+                      ? 'bg-[#B5F329]/25 hover:bg-[#B5F329]/40 border-[#9FE01E] text-[#0F172A]'
+                      : 'bg-slate-100 hover:bg-slate-200 border-slate-200 text-slate-500'
+                  }`}
+                >
+                  {soundEnabled ? (
+                    <Volume2 className="w-4 h-4" />
+                  ) : (
+                    <VolumeX className="w-4 h-4" />
+                  )}
+                </button>
               )}
-            </button>
+              <button
+                type="button"
+                onClick={() => setShowSupportChat(true)}
+                title="دعم الإدارة"
+                aria-label="تواصل مع الإدارة"
+                className={`relative min-h-[40px] px-3 py-1.5 rounded-2xl border text-xs font-black flex items-center gap-1.5 cursor-pointer shrink-0 transition-colors ${
+                  unreadSupportCount > 0
+                    ? 'bg-[#0F172A] text-[#B5F329] border-[#B5F329]'
+                    : 'bg-[#F8FAFC] hover:bg-slate-100 border-slate-200 text-[#0F172A]'
+                }`}
+              >
+                <Headphones className="w-4 h-4 shrink-0" />
+                <span>الإدارة</span>
+                {unreadSupportCount > 0 && (
+                  <span className="min-w-[18px] h-[18px] px-1 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num flex items-center justify-center animate-pulse">
+                    {unreadSupportCount}
+                  </span>
+                )}
+              </button>
+            </div>
           </div>
 
           {/* Wallet Balance Card */}
-          <div className="bg-[#F8FAFC] rounded-2xl px-4 py-3 flex items-center justify-between gap-3 border border-slate-200 shadow-xs">
+          <div className="bg-[#F8FAFC] rounded-2xl px-4 py-3 flex items-center justify-between gap-2.5 border border-slate-200 shadow-xs">
             <div className="min-w-0">
               <div className="text-[11px] text-slate-600 font-bold flex items-center gap-1.5">
                 <span
@@ -876,21 +958,35 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               </div>
             </div>
 
-            <button
-              type="button"
-              onClick={() => setShowTopUpModal(true)}
-              className="min-h-[44px] flex items-center gap-1.5 px-4 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black whitespace-nowrap shrink-0 cursor-pointer shadow-xs transition-colors"
-            >
-              <Plus className="w-4 h-4" />
-              <span>شحن الرصيد</span>
-            </button>
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => setShowWalletHistoryModal(true)}
+                title="سجل حركات المحفظة"
+                className="min-h-[44px] flex items-center gap-1 px-3 rounded-2xl bg-white hover:bg-slate-100 border border-slate-200 text-[#0F172A] text-xs font-bold whitespace-nowrap cursor-pointer shadow-xs transition-colors"
+              >
+                <History className="w-3.5 h-3.5" />
+                <span>السجل</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowTopUpModal(true)}
+                className="min-h-[44px] flex items-center gap-1.5 px-3.5 rounded-2xl bg-[#B5F329] hover:bg-[#A6E22E] border border-[#9FE01E] text-[#0F172A] text-xs font-black whitespace-nowrap cursor-pointer shadow-xs transition-colors"
+              >
+                <Plus className="w-4 h-4" />
+                <span>شحن</span>
+              </button>
+            </div>
           </div>
 
           {/* Large Primary Online / Offline Toggle Button */}
           <button
             type="button"
             disabled={isBlocked}
-            onClick={() => onToggleOnline(currentDriver.id)}
+            onClick={() => {
+              void unlockNotificationAudio();
+              onToggleOnline(currentDriver.id);
+            }}
             className={`w-full min-h-[50px] rounded-2xl flex items-center justify-center gap-2 text-sm font-black whitespace-nowrap transition-colors ${
               isBlocked
                 ? 'bg-rose-50 text-rose-800 border border-rose-200 cursor-not-allowed'
@@ -1224,6 +1320,58 @@ export const DriverMode: React.FC<DriverModeProps> = ({
             </div>
           )}
 
+          {/* Incoming New Order Alert Banner (when online + new matching order arrives) */}
+          {incomingOrderAlert && currentDriver.isOnline && !isBlocked && (
+            <div className="bg-[#0F172A] text-white rounded-2xl border-2 border-[#B5F329] p-4 space-y-3 shadow-lg">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <span className="w-9 h-9 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center shrink-0 animate-bounce">
+                    <BellRing className="w-5 h-5" />
+                  </span>
+                  <div>
+                    <div className="text-xs font-black text-[#B5F329]">
+                      طلب جديد وارد الآن!
+                    </div>
+                    <div className="text-sm font-black text-white">
+                      {incomingOrderAlert.request.passengerName} · يبعد {incomingOrderAlert.distanceKm} كم
+                    </div>
+                  </div>
+                </div>
+                <span className="px-2.5 py-1 rounded-xl bg-[#B5F329] text-[#0F172A] text-sm font-black font-mono-num shrink-0">
+                  {incomingOrderAlert.request.offeredFare} ج.م
+                </span>
+              </div>
+              <div className="text-xs text-slate-200 space-y-1 bg-slate-900/80 rounded-xl p-2.5 border border-slate-700">
+                <div className="truncate">
+                  من: <strong className="text-white">{incomingOrderAlert.request.pickupDistrict}</strong>
+                </div>
+                <div className="truncate">
+                  إلى: <strong className="text-white">{incomingOrderAlert.request.dropoffDistrict}</strong>
+                </div>
+              </div>
+              <div className="grid grid-cols-5 gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    const req = incomingOrderAlert.request;
+                    onDismissIncomingAlert?.();
+                    onAcceptAtPassengerPrice(req, currentDriver);
+                  }}
+                  className="col-span-3 h-10 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0F172A] text-xs font-black cursor-pointer transition-colors"
+                >
+                  قبول فوري ({incomingOrderAlert.request.offeredFare} ج.م)
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onDismissIncomingAlert?.()}
+                  className="col-span-2 h-10 rounded-xl bg-slate-800 hover:bg-slate-700 text-slate-200 text-xs font-bold cursor-pointer transition-colors"
+                >
+                  عرض بالقائمة
+                </button>
+              </div>
+            </div>
+          )}
+
           {lastReceipt && (
             <div className="bg-white border-2 border-emerald-500 rounded-2xl p-4 space-y-3 shadow-sm">
               <div className="flex items-center justify-between">
@@ -1309,6 +1457,75 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   </span>
                 </div>
               </div>
+
+              {/* Captain -> Rider Mutual Post-Trip Rating Prompt */}
+              {onSubmitCaptainRating && lastReceipt.orderId && !lastReceipt.ratingSubmittedByCaptain ? (
+                <div className="rounded-xl bg-[#F8FAFC] border border-[#B5F329] p-3 space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-xs font-black text-[#0F172A]">
+                      تقييم الراكب ({lastReceipt.passengerName || 'العميل'})
+                    </span>
+                    <span className="text-[11px] font-bold text-slate-500">1 إلى 5 نجوم</span>
+                  </div>
+                  <div className="flex items-center justify-center gap-1.5">
+                    {[1, 2, 3, 4, 5].map((star) => (
+                      <button
+                        key={star}
+                        type="button"
+                        onClick={() => setCaptainRatingStars(star)}
+                        aria-label={`تقييم الراكب ${star} نجوم`}
+                        className="p-1 cursor-pointer"
+                      >
+                        <Star
+                          className={`w-6 h-6 ${
+                            star <= captainRatingStars
+                              ? 'fill-amber-400 text-amber-400'
+                              : 'text-slate-300'
+                          }`}
+                        />
+                      </button>
+                    ))}
+                  </div>
+                  <textarea
+                    rows={2}
+                    value={captainRatingNote}
+                    onChange={(e) => setCaptainRatingNote(e.target.value)}
+                    placeholder="أضف ملاحظة أو شكوى عن الراكب (اختياري)..."
+                    className="w-full p-2.5 rounded-xl border border-slate-200 bg-white text-xs focus:outline-none focus:border-[#0F172A]"
+                  />
+                  <div className="grid grid-cols-2 gap-2">
+                    <button
+                      type="button"
+                      onClick={() => {
+                        onSubmitCaptainRating({
+                          orderId: lastReceipt.orderId!,
+                          tripCode: lastReceipt.tripId,
+                          riderName: lastReceipt.passengerName || 'الراكب',
+                          riderPhone: lastReceipt.passengerPhone,
+                          captainId: currentDriver.id,
+                          captainName: currentDriver.name,
+                          stars: captainRatingStars,
+                          note: captainRatingNote,
+                        });
+                      }}
+                      className="h-9 rounded-xl bg-[#B5F329] hover:bg-[#A6E22E] text-[#0F172A] text-xs font-black cursor-pointer transition-colors"
+                    >
+                      إرسال تقييم الراكب
+                    </button>
+                    <button
+                      type="button"
+                      onClick={onClearReceipt}
+                      className="h-9 rounded-xl border border-slate-200 bg-white text-slate-600 text-xs font-bold cursor-pointer"
+                    >
+                      تخطي
+                    </button>
+                  </div>
+                </div>
+              ) : lastReceipt.ratingSubmittedByCaptain ? (
+                <div className="p-2.5 rounded-xl bg-emerald-50 border border-emerald-200 text-xs font-black text-emerald-800 text-center">
+                  ✓ تم إرسال تقييمك للراكب وحفظه للإدارة
+                </div>
+              ) : null}
             </div>
           )}
 
@@ -1316,7 +1533,8 @@ export const DriverMode: React.FC<DriverModeProps> = ({
           {activeDriverTrip &&
           activeDriverTrip.status !== 'completed' &&
           activeDriverTrip.status !== 'delivered' &&
-          activeDriverTrip.status !== 'returned' ? (
+          activeDriverTrip.status !== 'returned' &&
+          activeDriverTrip.status !== 'cancelled' ? (
             <div className="bg-white rounded-2xl border border-slate-200 p-4 space-y-4 shadow-xs">
               <div className="flex items-start justify-between gap-3">
                 <div className="min-w-0">
@@ -1824,16 +2042,17 @@ export const DriverMode: React.FC<DriverModeProps> = ({
               {/* Rider Quick Contact (Call / WhatsApp / In-App Chat) */}
               {(() => {
                 const isRiderPhoneHidden =
-                  activeDriverTrip.hidePhoneNumber !== false ||
+                  activeDriverTrip.hidePhoneNumber === true ||
                   !activeDriverTrip.passengerPhone;
                 const totalMsgs = Math.max(
                   orderMessages.length,
                   activeDriverTrip.chatMessages.length
                 );
-                const riderDigits = (activeDriverTrip.passengerPhone || '').replace(/\D/g, '');
-                const riderWa = riderDigits.startsWith('0')
-                  ? `2${riderDigits}`
-                  : riderDigits;
+                const riderNormPhone = normalizePhoneInput(activeDriverTrip.passengerPhone || '');
+                const riderTelDigits = riderNormPhone || (activeDriverTrip.passengerPhone || '').replace(/\D/g, '');
+                const riderWa = riderTelDigits.startsWith('0')
+                  ? `2${riderTelDigits}`
+                  : riderTelDigits;
 
                 return (
                   <div className="pt-2.5 border-t border-slate-100 space-y-2.5">
@@ -1888,17 +2107,19 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                     ) : (
                       <div className="grid grid-cols-3 gap-2">
                         <a
-                          href={`tel:${activeDriverTrip.passengerPhone}`}
-                          className="min-h-[46px] rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
+                          href={`tel:${riderTelDigits}`}
+                          className="min-h-[46px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors shadow-xs"
                         >
-                          <Phone className="w-4 h-4 text-emerald-700" />
-                          <span>اتصال</span>
+                          <Phone className="w-4 h-4" />
+                          <span>اتصال بالراكب</span>
                         </a>
                         <a
-                          href={`https://wa.me/${riderWa}`}
+                          href={`https://wa.me/${riderWa}?text=${encodeURIComponent(
+                            `مرحباً ${activeDriverTrip.passengerName}، أنا كابتن ${currentDriver.name} بخصوص طلبك على TAWSELA #${activeDriverTrip.id}`
+                          )}`}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="min-h-[46px] rounded-2xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
+                          className="min-h-[46px] rounded-2xl bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors shadow-xs"
                         >
                           <MessageCircle className="w-4 h-4" />
                           <span>واتساب</span>
@@ -2131,10 +2352,20 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                               <User className="w-3.5 h-3.5 text-slate-500 shrink-0" />
                               <span className="truncate">{req.passengerName}</span>
                             </span>
-                            <span className="text-xs font-bold text-amber-600 font-mono-num flex items-center gap-0.5 shrink-0">
-                              <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
-                              {req.passengerRating}
-                            </span>
+                            {(() => {
+                              const phoneKey = normalizePhoneInput(req.passengerPhone || '');
+                              const liveStat = phoneKey ? riderRatingStatsByPhone[phoneKey] : undefined;
+                              const avgDisplay = liveStat ? liveStat.avg : req.passengerRating;
+                              return (
+                                <span className="text-xs font-bold text-amber-600 font-mono-num flex items-center gap-0.5 shrink-0">
+                                  <Star className="w-3 h-3 fill-amber-400 text-amber-400" />
+                                  {avgDisplay}
+                                  {liveStat && (
+                                    <span className="text-[10px] text-slate-400">({liveStat.count})</span>
+                                  )}
+                                </span>
+                              );
+                            })()}
                           </div>
                           <div className="flex items-center gap-1.5 text-[11px] text-slate-600 flex-wrap font-semibold">
                             <span className="inline-flex items-center gap-1 text-[#0B1220] font-bold">
@@ -2432,17 +2663,26 @@ export const DriverMode: React.FC<DriverModeProps> = ({
         )}
 
         <div className="bg-white rounded-2xl border border-slate-200 p-5 space-y-3">
-          <div className="flex items-center justify-between">
+          <div className="flex items-center justify-between gap-2">
             <h3 className="text-sm font-extrabold text-slate-900">
               آخر حركات محفظة كابتن {currentDriver.name.split(' ')[0]}
             </h3>
-            <button
-              type="button"
-              onClick={() => setShowTopUpModal(true)}
-              className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
-            >
-              طلب شحن الرصيد +
-            </button>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setShowWalletHistoryModal(true)}
+                className="text-xs font-bold text-slate-700 hover:underline cursor-pointer"
+              >
+                عرض السجل الكامل ({driverAllTx.length})
+              </button>
+              <button
+                type="button"
+                onClick={() => setShowTopUpModal(true)}
+                className="text-xs font-bold text-emerald-700 hover:underline cursor-pointer"
+              >
+                + شحن
+              </button>
+            </div>
           </div>
 
           {driverRecentTx.length === 0 ? (
@@ -2873,6 +3113,23 @@ export const DriverMode: React.FC<DriverModeProps> = ({
                   type="button"
                   onClick={() => {
                     setShowDriverMenu(false);
+                    setShowWalletHistoryModal(true);
+                  }}
+                  className="w-full px-3.5 py-3 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A] cursor-pointer"
+                >
+                  <span className="flex items-center gap-2">
+                    <History className="w-4 h-4 text-[#0F172A]" />
+                    <span>سجل حركات المحفظة والعمولات</span>
+                  </span>
+                  <span className="px-2 py-0.5 rounded-full bg-slate-200 text-[#0F172A] text-[10px] font-black font-mono-num">
+                    {driverAllTx.length}
+                  </span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => {
+                    setShowDriverMenu(false);
                     setShowTopUpModal(true);
                   }}
                   className="w-full px-3.5 py-3 rounded-2xl bg-[#F8FAFC] hover:bg-slate-100 border border-slate-200 flex items-center justify-between text-xs font-bold text-[#0F172A] cursor-pointer"
@@ -2923,6 +3180,139 @@ export const DriverMode: React.FC<DriverModeProps> = ({
             )}
           </div>
           <div className="flex-1" />
+        </div>
+      )}
+      {showWalletHistoryModal && (
+        <div
+          className="fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4"
+          onClick={() => setShowWalletHistoryModal(false)}
+        >
+          <div
+            className="bg-white rounded-2xl max-w-lg w-full max-h-[88vh] flex flex-col border border-slate-200 shadow-2xl overflow-hidden"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="p-4 border-b border-slate-100 flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2">
+                <div className="w-9 h-9 rounded-xl bg-[#B5F329] text-[#0F172A] flex items-center justify-center">
+                  <History className="w-4 h-4" />
+                </div>
+                <div>
+                  <h3 className="text-sm font-black text-[#0F172A]">
+                    سجل حركات المحفظة والعمولات
+                  </h3>
+                  <p className="text-[11px] text-slate-500">
+                    كابتن {currentDriver.name} · الرصيد الحالي: {currentDriver.walletBalance} ج.م
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowWalletHistoryModal(false)}
+                className="p-1.5 rounded-xl hover:bg-slate-100 text-slate-500 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+
+            <div className="p-3.5 bg-[#F8FAFC] border-b border-slate-200 space-y-2.5">
+              <div className="grid grid-cols-3 gap-2 text-center">
+                <div className="bg-white rounded-xl p-2 border border-slate-200">
+                  <div className="text-[10px] text-slate-500 font-bold">إجمالي الشحن/المكافآت</div>
+                  <div className="text-xs font-black font-mono-num text-emerald-700 mt-0.5">
+                    +{walletLedgerSummary.totalCredits} ج.م
+                  </div>
+                </div>
+                <div className="bg-white rounded-xl p-2 border border-slate-200">
+                  <div className="text-[10px] text-slate-500 font-bold">إجمالي العمولات</div>
+                  <div className="text-xs font-black font-mono-num text-rose-600 mt-0.5">
+                    -{walletLedgerSummary.totalDebits} ج.م
+                  </div>
+                </div>
+                <div className="bg-white rounded-xl p-2 border border-slate-200">
+                  <div className="text-[10px] text-slate-500 font-bold">الرصيد الحالي</div>
+                  <div className="text-xs font-black font-mono-num text-[#0F172A] mt-0.5">
+                    {currentDriver.walletBalance} ج.م
+                  </div>
+                </div>
+              </div>
+
+              <div className="grid grid-cols-3 gap-1.5">
+                {[
+                  { id: 'all' as const, label: `الكل (${driverAllTx.length})` },
+                  { id: 'credits' as const, label: 'شحن ومكافآت' },
+                  { id: 'debits' as const, label: 'خصم العمولات' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => setWalletHistoryFilter(f.id)}
+                    className={`h-8 rounded-xl text-[11px] font-black transition-colors cursor-pointer ${
+                      walletHistoryFilter === f.id
+                        ? 'bg-[#0F172A] text-[#B5F329]'
+                        : 'bg-white border border-slate-200 text-slate-700 hover:bg-slate-100'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            <div className="flex-1 overflow-y-auto divide-y divide-slate-100 p-3 space-y-1">
+              {filteredWalletHistoryTx.length === 0 ? (
+                <div className="py-10 text-center text-xs text-slate-500">
+                  لا توجد حركات مالية مطابقة في سجل المحفظة.
+                </div>
+              ) : (
+                filteredWalletHistoryTx.map((tx) => {
+                  const typeLabel =
+                    tx.type === 'commission_deduction'
+                      ? 'خصم عمولة'
+                      : tx.type === 'welcome_bonus'
+                      ? 'مكافأة'
+                      : tx.type === 'subscription_fee'
+                      ? 'رسوم اشتراك'
+                      : 'شحن رصيد';
+                  return (
+                    <div key={tx.id} className="py-2.5 px-1 flex items-start justify-between gap-3 text-xs">
+                      <div className="min-w-0 space-y-0.5">
+                        <div className="flex items-center gap-1.5 flex-wrap">
+                          <span
+                            className={`px-1.5 py-0.5 rounded-md text-[10px] font-black ${
+                              tx.amount >= 0
+                                ? 'bg-emerald-100 text-emerald-800'
+                                : 'bg-rose-100 text-rose-700'
+                            }`}
+                          >
+                            {typeLabel}
+                          </span>
+                          <span className="font-bold text-slate-900">{tx.label}</span>
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono-num">
+                          {tx.dateTime} · المرجع/الرحلة: {tx.methodOrRef}
+                        </div>
+                        {tx.note && (
+                          <div className="text-[11px] text-slate-500">{tx.note}</div>
+                        )}
+                      </div>
+                      <div className="text-left shrink-0">
+                        <div
+                          className={`font-black font-mono-num text-sm ${
+                            tx.amount >= 0 ? 'text-emerald-600' : 'text-rose-600'
+                          }`}
+                        >
+                          {tx.amount >= 0 ? `+${tx.amount}` : tx.amount} ج.م
+                        </div>
+                        <div className="text-[11px] text-slate-500 font-mono-num">
+                          الرصيد: {tx.balanceAfter} ج.م
+                        </div>
+                      </div>
+                    </div>
+                  );
+                })
+              )}
+            </div>
+          </div>
         </div>
       )}
     </div>

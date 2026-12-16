@@ -152,6 +152,7 @@ export interface RiderRecord {
   phone: string;
   centerName?: string;
   rating?: number;
+  ratingCount?: number;
   passwordSalt?: string;
   passwordHash?: string;
   password?: string;
@@ -295,6 +296,7 @@ export interface DriverOffer {
   requestId: string;
   driverId: string;
   driverName: string;
+  driverPhone?: string;
   avatarUrl?: string;
   carModel: string;
   plateNumber: string;
@@ -505,6 +507,10 @@ export interface PlatformSettings {
 
 export interface TripReceipt {
   tripId: string;
+  orderId?: string;
+  passengerName?: string;
+  passengerPhone?: string;
+  ratingSubmittedByCaptain?: boolean;
   serviceType?: ServiceType;
   driverName?: string;
   driverAvatarUrl?: string;
@@ -518,6 +524,23 @@ export interface TripReceipt {
   newWalletBalance: number;
   pickupLabel: string;
   dropoffLabel: string;
+}
+
+export interface TripReviewRecord {
+  id: string;
+  orderId: string;
+  tripCode?: string;
+  riderName: string;
+  riderPhone?: string;
+  captainId: string;
+  captainName: string;
+  riderToCaptainStars?: number;
+  riderToCaptainNote?: string;
+  riderToCaptainAt?: string;
+  captainToRiderStars?: number;
+  captainToRiderNote?: string;
+  captainToRiderAt?: string;
+  updatedAt: string;
 }
 
 export interface PasswordResetRequest {

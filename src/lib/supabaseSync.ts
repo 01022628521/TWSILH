@@ -36,6 +36,7 @@ import {
   SupportThreadStatus,
   SupportUserRole,
   TripPreferenceTag,
+  TripReviewRecord,
   TripScope,
   TripStatus,
   UserAccountRole,
@@ -1049,8 +1050,8 @@ export function mapRowToRide(row: RowRecord): {
     passengerPhone,
     hidePhoneNumber:
       row.hide_phone_number != null || row.hidePhoneNumber != null
-        ? pickBool(row, ['hide_phone_number', 'hidePhoneNumber'], true)
-        : true,
+        ? pickBool(row, ['hide_phone_number', 'hidePhoneNumber'], false)
+        : false,
     passengerRating: pickNum(row, ['passenger_rating', 'passengerRating'], 4.9),
     tripScope,
     pickupCenterId,
@@ -1530,6 +1531,8 @@ export const CAPTAIN_LOCATION_PREFIX = 'cap_loc:';
 export const RIDE_GEO_PREFIX = 'ride_geo:';
 export const PWD_RESET_PREFIX = 'pwd_reset:';
 export const TERMS_CONSENT_PREFIX = 'terms_consent:';
+export const TRIP_REVIEW_PREFIX = 'trip_rev:';
+export const RIDER_COMPLAINT_FB_PREFIX = 'cmp_fb:';
 export const TAWSELA_TERMS_VERSION = '2026-v1';
 export const PASSWORD_RESET_OTP_TTL_MS = 10 * 60 * 1000;
 
@@ -1551,6 +1554,14 @@ export function isPasswordResetRowId(id: unknown): boolean {
 
 export function isTermsConsentRowId(id: unknown): boolean {
   return typeof id === 'string' && id.startsWith(TERMS_CONSENT_PREFIX);
+}
+
+export function isTripReviewRowId(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith(TRIP_REVIEW_PREFIX);
+}
+
+export function isRiderComplaintFallbackRowId(id: unknown): boolean {
+  return typeof id === 'string' && id.startsWith(RIDER_COMPLAINT_FB_PREFIX);
 }
 
 export function isPlatformChatRowId(id: unknown): boolean {
@@ -1683,6 +1694,7 @@ export interface RideGeoPayload {
   dropoffLat?: number;
   dropoffLng?: number;
   dropoffZoneId?: string;
+  hidePhoneNumber?: boolean;
   updatedAt: string;
 }
 
@@ -1774,7 +1786,73 @@ export function mergeRideGeoIntoRide(
     dropoffLat: ride.dropoffLat ?? geo.dropoffLat,
     dropoffLng: ride.dropoffLng ?? geo.dropoffLng,
     dropoffZoneId: ride.dropoffZoneId || geo.dropoffZoneId,
+    hidePhoneNumber:
+      typeof geo.hidePhoneNumber === 'boolean'
+        ? geo.hidePhoneNumber
+        : ride.hidePhoneNumber,
   };
+}
+
+export interface TripReviewPayload {
+  v: 1;
+  kind: 'trip_review';
+  review: TripReviewRecord;
+}
+
+export function parseTripReviewsFromSettingsRows(
+  rows: RowRecord[]
+): TripReviewRecord[] {
+  const byOrder = new Map<string, TripReviewRecord>();
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (!isTripReviewRowId(id)) continue;
+    const parsed = safeParseCollectionJson<TripReviewPayload>(row);
+    if (!parsed || parsed.kind !== 'trip_review' || !parsed.review) continue;
+    const r = parsed.review;
+    const orderId = r.orderId || r.id || id.slice(TRIP_REVIEW_PREFIX.length);
+    if (!orderId) continue;
+    const prev = byOrder.get(orderId);
+    byOrder.set(orderId, {
+      ...(prev || {}),
+      ...r,
+      id: orderId,
+      orderId,
+      riderToCaptainStars: r.riderToCaptainStars ?? prev?.riderToCaptainStars,
+      riderToCaptainNote: r.riderToCaptainNote ?? prev?.riderToCaptainNote,
+      riderToCaptainAt: r.riderToCaptainAt ?? prev?.riderToCaptainAt,
+      captainToRiderStars: r.captainToRiderStars ?? prev?.captainToRiderStars,
+      captainToRiderNote: r.captainToRiderNote ?? prev?.captainToRiderNote,
+      captainToRiderAt: r.captainToRiderAt ?? prev?.captainToRiderAt,
+      updatedAt: r.updatedAt || prev?.updatedAt || new Date().toISOString(),
+    });
+  }
+  return Array.from(byOrder.values()).sort(
+    (a, b) => Date.parse(b.updatedAt || '') - Date.parse(a.updatedAt || '')
+  );
+}
+
+export interface RiderComplaintFallbackPayload {
+  v: 1;
+  kind: 'rider_complaint_fb';
+  complaint: RiderComplaint;
+}
+
+export function parseRiderComplaintsFromSettingsRows(
+  rows: RowRecord[]
+): RiderComplaint[] {
+  const byId = new Map<string, RiderComplaint>();
+  for (const row of rows) {
+    const id = pickStr(row, ['id'], '');
+    if (!isRiderComplaintFallbackRowId(id)) continue;
+    const parsed = safeParseCollectionJson<RiderComplaintFallbackPayload>(row);
+    if (!parsed || parsed.kind !== 'rider_complaint_fb' || !parsed.complaint?.id) {
+      continue;
+    }
+    byId.set(parsed.complaint.id, parsed.complaint);
+  }
+  return Array.from(byId.values()).sort(
+    (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+  );
 }
 
 export interface PasswordResetOtpPayload {
@@ -2133,7 +2211,9 @@ export function mergePlatformSettingsRows(rows: RowRecord[]): {
         !isCaptainLocationRowId(r.id) &&
         !isRideGeoRowId(r.id) &&
         !isPasswordResetRowId(r.id) &&
-        !isTermsConsentRowId(r.id)
+        !isTermsConsentRowId(r.id) &&
+        !isTripReviewRowId(r.id) &&
+        !isRiderComplaintFallbackRowId(r.id)
     ) ||
     null;
 
@@ -2176,7 +2256,9 @@ export function mapSettingsToRow(
     isCaptainLocationRowId(id) ||
     isRideGeoRowId(id) ||
     isPasswordResetRowId(id) ||
-    isTermsConsentRowId(id)
+    isTermsConsentRowId(id) ||
+    isTripReviewRowId(id) ||
+    isRiderComplaintFallbackRowId(id)
       ? 'default'
       : String(id);
   const dbModel = settings.revenueModel === 'subscription' ? 'subscription' : 'commission';
@@ -3455,6 +3537,7 @@ export interface SupabaseFetchResult {
   transactions: WalletTransaction[];
   penaltyLogs: CaptainPenaltyLog[];
   riderComplaints: RiderComplaint[];
+  tripReviews: TripReviewRecord[];
   supportThreads: SupportThread[];
   supportMessages: SupportMessage[];
   passwordResetRequests: PasswordResetRequest[];
@@ -3491,6 +3574,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       transactions: [],
       penaltyLogs: [],
       riderComplaints: [],
+      tripReviews: [],
       supportThreads: [],
       supportMessages: [],
       passwordResetRequests: [],
@@ -3584,6 +3668,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
         transactions: [],
         penaltyLogs: [],
         riderComplaints: [],
+        tripReviews: [],
         supportThreads: [],
         supportMessages: [],
         passwordResetRequests: [],
@@ -3671,7 +3756,16 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
     const complaintRows = (
       !complaintsRes.error && complaintsRes.data ? complaintsRes.data : []
     ) as RowRecord[];
-    const riderComplaints = complaintRows.map(mapRowToComplaint);
+    const tableRiderComplaints = complaintRows.map(mapRowToComplaint);
+    const fallbackRiderComplaints = parseRiderComplaintsFromSettingsRows(settingsRows);
+    const complaintMap = new Map<string, RiderComplaint>();
+    for (const c of [...fallbackRiderComplaints, ...tableRiderComplaints]) {
+      if (c && c.id) complaintMap.set(c.id, c);
+    }
+    const riderComplaints = Array.from(complaintMap.values()).sort(
+      (a, b) => Date.parse(b.createdAt || '') - Date.parse(a.createdAt || '')
+    );
+    const tripReviews = parseTripReviewsFromSettingsRows(settingsRows);
 
     const supportThreadRows = (
       !supportThreadsRes.error && supportThreadsRes.data ? supportThreadsRes.data : []
@@ -3729,6 +3823,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       transactions,
       penaltyLogs,
       riderComplaints,
+      tripReviews,
       supportThreads,
       supportMessages,
       passwordResetRequests,
@@ -3753,6 +3848,7 @@ export async function fetchAllSupabaseState(): Promise<SupabaseFetchResult> {
       transactions: [],
       penaltyLogs: [],
       riderComplaints: [],
+      tripReviews: [],
       supportThreads: [],
       supportMessages: [],
       passwordResetRequests: [],
@@ -4036,7 +4132,8 @@ export async function syncUpsertRideGeo(ride: RideRequest): Promise<boolean> {
     Number.isFinite(ride.dropoffLat) &&
     typeof ride.dropoffLng === 'number' &&
     Number.isFinite(ride.dropoffLng);
-  if (!hasPickup && !hasDropoff && !ride.pickupZoneId && !ride.dropoffZoneId) {
+  const hasPrivacyFlag = typeof ride.hidePhoneNumber === 'boolean';
+  if (!hasPickup && !hasDropoff && !ride.pickupZoneId && !ride.dropoffZoneId && !hasPrivacyFlag) {
     return false;
   }
   const payload: RideGeoPayload = {
@@ -4049,12 +4146,13 @@ export async function syncUpsertRideGeo(ride: RideRequest): Promise<boolean> {
     dropoffLat: hasDropoff ? ride.dropoffLat : undefined,
     dropoffLng: hasDropoff ? ride.dropoffLng : undefined,
     dropoffZoneId: ride.dropoffZoneId || undefined,
+    hidePhoneNumber: hasPrivacyFlag ? ride.hidePhoneNumber : undefined,
     updatedAt: new Date().toISOString(),
   };
   return upsertPlatformSettingsJsonRow(
     `${RIDE_GEO_PREFIX}${ride.id}`,
     payload,
-    'حفظ إحداثيات الرحلة'
+    'حفظ إحداثيات وبيانات الرحلة'
   );
 }
 
@@ -4447,17 +4545,95 @@ export async function syncInsertPenaltyLog(log: CaptainPenaltyLog): Promise<void
   }
 }
 
+export async function syncUpsertTripReview(
+  partial: Partial<TripReviewRecord> & {
+    orderId: string;
+    riderName: string;
+    captainId: string;
+    captainName: string;
+  }
+): Promise<boolean> {
+  if (!supabase || !partial.orderId) return false;
+  const rowId = `${TRIP_REVIEW_PREFIX}${partial.orderId}`;
+  let saved = false;
+  await enqueuePlatformSettingsWrite(rowId, async () => {
+    try {
+      let existing: TripReviewRecord | null = null;
+      const { data, error } = await supabase!
+        .from('platform_settings')
+        .select('id,collection_phone')
+        .eq('id', rowId)
+        .maybeSingle();
+      if (!error && data) {
+        const parsed = safeParseCollectionJson<TripReviewPayload>(data as RowRecord);
+        if (parsed?.kind === 'trip_review' && parsed.review) {
+          existing = parsed.review;
+        }
+      }
+      const merged: TripReviewRecord = {
+        id: partial.orderId,
+        orderId: partial.orderId,
+        tripCode: partial.tripCode || existing?.tripCode,
+        riderName: partial.riderName || existing?.riderName || 'الراكب',
+        riderPhone: partial.riderPhone || existing?.riderPhone,
+        captainId: partial.captainId || existing?.captainId || '',
+        captainName: partial.captainName || existing?.captainName || 'الكابتن',
+        riderToCaptainStars:
+          partial.riderToCaptainStars ?? existing?.riderToCaptainStars,
+        riderToCaptainNote:
+          partial.riderToCaptainNote !== undefined
+            ? partial.riderToCaptainNote
+            : existing?.riderToCaptainNote,
+        riderToCaptainAt: partial.riderToCaptainAt ?? existing?.riderToCaptainAt,
+        captainToRiderStars:
+          partial.captainToRiderStars ?? existing?.captainToRiderStars,
+        captainToRiderNote:
+          partial.captainToRiderNote !== undefined
+            ? partial.captainToRiderNote
+            : existing?.captainToRiderNote,
+        captainToRiderAt: partial.captainToRiderAt ?? existing?.captainToRiderAt,
+        updatedAt: new Date().toISOString(),
+      };
+      const payload: TripReviewPayload = {
+        v: 1,
+        kind: 'trip_review',
+        review: merged,
+      };
+      saved = await upsertPlatformSettingsJsonRow(rowId, payload, 'حفظ تقييم وملاحظات الرحلة');
+    } catch (err) {
+      notifySupabaseSyncFailure('حفظ تقييم وملاحظات الرحلة', err);
+    }
+  });
+  return saved;
+}
+
 export async function syncUpsertRiderComplaint(complaint: RiderComplaint): Promise<void> {
   if (!supabase) return;
-  try {
-    const { error } = await supabase
-      .from('rider_complaints')
-      .upsert(mapComplaintToRow(complaint));
-    if (error && !isMissingTableSupabaseError(error)) {
-      notifySupabaseSyncFailure('حفظ الشكوى', error);
+  const fbRowId = `${RIDER_COMPLAINT_FB_PREFIX}${complaint.id}`;
+  await enqueuePlatformSettingsWrite(fbRowId, async () => {
+    try {
+      const payload: RiderComplaintFallbackPayload = {
+        v: 1,
+        kind: 'rider_complaint_fb',
+        complaint,
+      };
+      await upsertPlatformSettingsJsonRow(fbRowId, payload, 'حفظ الشكوى');
+    } catch {
+      // non-fatal
     }
-  } catch {
-    // non-fatal if optional table is not provisioned yet
+  });
+
+  if (!missingOptionalTables.has('rider_complaints')) {
+    try {
+      const { error } = await supabase
+        .from('rider_complaints')
+        .upsert(mapComplaintToRow(complaint));
+      if (error && !markTableMissingIfApplicable('rider_complaints', error)) {
+        // non-fatal since fallback in platform_settings already persisted
+      }
+    } catch {
+      // non-fatal if optional table is not provisioned yet
+    }
   }
 }
 
@@ -4594,6 +4770,8 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
   supportThreads: SupportThread[];
   supportMessages: SupportMessage[];
   passwordResetRequests: PasswordResetRequest[];
+  tripReviews: TripReviewRecord[];
+  riderComplaints: RiderComplaint[];
 }> {
   if (!supabase) {
     return {
@@ -4602,6 +4780,8 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
       supportThreads: [],
       supportMessages: [],
       passwordResetRequests: [],
+      tripReviews: [],
+      riderComplaints: [],
     };
   }
   try {
@@ -4613,18 +4793,24 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
         supportThreads: [],
         supportMessages: [],
         passwordResetRequests: [],
+        tripReviews: [],
+        riderComplaints: [],
       };
     }
     const rows = (data || []) as RowRecord[];
     const orderMessages = parseOrderChatRowsFromSettings(rows);
     const { supportThreads, supportMessages } = parseSupportFromSettingsRows(rows);
     const passwordResetRequests = parsePasswordResetRequestsFromSettingsRows(rows);
+    const tripReviews = parseTripReviewsFromSettingsRows(rows);
+    const riderComplaints = parseRiderComplaintsFromSettingsRows(rows);
     return {
       ok: true,
       orderMessages,
       supportThreads,
       supportMessages,
       passwordResetRequests,
+      tripReviews,
+      riderComplaints,
     };
   } catch {
     return {
@@ -4633,6 +4819,8 @@ export async function fetchChatAndSupportStateFromSupabase(): Promise<{
       supportThreads: [],
       supportMessages: [],
       passwordResetRequests: [],
+      tripReviews: [],
+      riderComplaints: [],
     };
   }
 }

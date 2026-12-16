@@ -251,7 +251,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const [serviceType, setServiceType] = useState<ServiceType>('ride');
   const [vehicleType, setVehicleType] = useState<VehicleType>('car');
   const [hidePhoneNumber, setHidePhoneNumber] = useState<boolean>(
-    passengerProfile?.defaultHidePhoneNumber ?? true
+    passengerProfile?.defaultHidePhoneNumber ?? false
   );
   const [swapSpinCount, setSwapSpinCount] = useState(0);
 
@@ -312,7 +312,6 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
   const [showChat, setShowChat] = useState(false);
   const [showSOSModal, setShowSOSModal] = useState(false);
   const [sosSent, setSosSent] = useState(false);
-  const [showCallToast, setShowCallToast] = useState(false);
   const [ratingStars, setRatingStars] = useState(5);
   const [ratingComment, setRatingComment] = useState('');
   const [showComplaintModal, setShowComplaintModal] = useState(false);
@@ -332,6 +331,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
     time: 0,
   });
   const hasAutoLocatedRef = useRef(false);
+  const promptedRatingOrderIdRef = useRef<string | null>(null);
 
   const unreadCaptainMessagesCount = useMemo(
     () =>
@@ -1057,16 +1057,44 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       ].includes(activeRequest.status)
   );
 
+  const isOngoingAcceptedTrip = Boolean(
+    isActiveTrip &&
+      !isCompletedOrDelivered &&
+      activeRequest?.status !== 'cancelled' &&
+      activeRequest?.status !== 'failed_delivery'
+  );
+
+  useEffect(() => {
+    if (
+      isCompletedOrDelivered &&
+      activeRequest &&
+      activeRequest.status !== 'returned' &&
+      !activeRequest.ratingSubmitted &&
+      promptedRatingOrderIdRef.current !== activeRequest.id
+    ) {
+      promptedRatingOrderIdRef.current = activeRequest.id;
+      setRiderTab('orders');
+    }
+  }, [isCompletedOrDelivered, activeRequest]);
+
   const assignedCaptainInfo = useMemo(() => {
     if (!activeRequest) return null;
-    if (activeRequest.assignedOffer) return activeRequest.assignedOffer;
+    const drvId = activeRequest.assignedDriverId || activeRequest.assignedOffer?.driverId;
+    const drv = drvId ? drivers.find((d) => d.id === drvId) : undefined;
+    if (activeRequest.assignedOffer) {
+      return {
+        ...activeRequest.assignedOffer,
+        driverPhone: activeRequest.assignedOffer.driverPhone || drv?.phone || '',
+        rating: drv?.rating ?? activeRequest.assignedOffer.rating,
+      };
+    }
     if (!activeRequest.assignedDriverId) return null;
-    const drv = drivers.find((d) => d.id === activeRequest.assignedDriverId);
     return {
       id: `ASSIGNED-${activeRequest.id}`,
       requestId: activeRequest.id,
       driverId: activeRequest.assignedDriverId,
       driverName: drv?.name || 'الكابتن',
+      driverPhone: drv?.phone || '',
       vehicleType: activeRequest.vehicleType,
       carModel: drv?.carModel || 'مركبة معتمدة',
       plateNumber: drv?.plateNumber || '—',
@@ -1079,6 +1107,21 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
       status: 'accepted' as const,
     };
   }, [activeRequest, drivers]);
+
+  const captainPhoneNorm = normalizePhoneInput(assignedCaptainInfo?.driverPhone || '');
+  const captainTelHref = captainPhoneNorm ? `tel:${captainPhoneNorm}` : '';
+  const captainWaDigits = captainPhoneNorm
+    ? captainPhoneNorm.startsWith('0')
+      ? `2${captainPhoneNorm}`
+      : captainPhoneNorm
+    : '';
+  const captainWaHref = captainWaDigits
+    ? `https://wa.me/${captainWaDigits}?text=${encodeURIComponent(
+        `مرحباً كابتن ${assignedCaptainInfo?.driverName || ''}، بخصوص طلب TAWSELA #${
+          activeRequest?.id || ''
+        }`
+      )}`
+    : '';
 
   const currentStepIdx = activeRequest
     ? activeTimelineSteps.findIndex((s) => s.status === activeRequest.status)
@@ -1527,41 +1570,72 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       </span>
                     </div>
 
-                    {isActiveTrip && assignedCaptainInfo ? (
-                      <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <button
-                          type="button"
-                          onClick={() => setRiderTab('orders')}
-                          className="h-12 rounded-2xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
-                        >
-                          <ClipboardList className="w-4 h-4" />
-                          <span>متابعة حالة الرحلة</span>
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setShowChat(true);
-                            handleMarkActiveTripChatRead();
-                          }}
-                          className={`relative h-12 rounded-2xl text-xs font-black flex items-center justify-center gap-2 cursor-pointer transition-colors border ${
-                            unreadCaptainMessagesCount > 0
-                              ? 'bg-[#0F172A] text-[#B5F329] border-[#B5F329]'
-                              : 'bg-slate-900 hover:bg-slate-800 text-white border-slate-800'
-                          }`}
-                        >
-                          <MessageSquare className="w-4 h-4" />
-                          <span>شات الكابتن</span>
-                          {unreadCaptainMessagesCount > 0 ? (
-                            <span className="px-1.5 py-0.5 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num animate-pulse">
-                              {unreadCaptainMessagesCount} جديد
-                            </span>
-                          ) : totalChatMessagesCount > 0 ? (
-                            <span className="text-[10px] font-mono-num opacity-80">
-                              ({totalChatMessagesCount})
-                            </span>
-                          ) : null}
-                        </button>
+                    {isOngoingAcceptedTrip && assignedCaptainInfo ? (
+                      <div className="space-y-2">
+                        <div className="grid grid-cols-2 gap-2">
+                          <button
+                            type="button"
+                            onClick={() => setRiderTab('orders')}
+                            className="h-11 rounded-2xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors"
+                          >
+                            <ClipboardList className="w-4 h-4" />
+                            <span>متابعة الرحلة</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowChat(true);
+                              handleMarkActiveTripChatRead();
+                            }}
+                            className={`relative h-11 rounded-2xl text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer transition-colors border ${
+                              unreadCaptainMessagesCount > 0
+                                ? 'bg-[#0F172A] text-[#B5F329] border-[#B5F329]'
+                                : 'bg-slate-900 hover:bg-slate-800 text-white border-slate-800'
+                            }`}
+                          >
+                            <MessageSquare className="w-4 h-4" />
+                            <span>شات الكابتن</span>
+                            {unreadCaptainMessagesCount > 0 ? (
+                              <span className="px-1.5 py-0.5 rounded-full bg-[#B5F329] text-[#0F172A] text-[10px] font-black font-mono-num animate-pulse">
+                                {unreadCaptainMessagesCount}
+                              </span>
+                            ) : totalChatMessagesCount > 0 ? (
+                              <span className="text-[10px] font-mono-num opacity-80">
+                                ({totalChatMessagesCount})
+                              </span>
+                            ) : null}
+                          </button>
+                        </div>
+                        {captainTelHref && (
+                          <div className="grid grid-cols-2 gap-2">
+                            <a
+                              href={captainTelHref}
+                              className="h-10 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
+                            >
+                              <Phone className="w-3.5 h-3.5" />
+                              <span>اتصال بالكابتن</span>
+                            </a>
+                            <a
+                              href={captainWaHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="h-10 rounded-xl bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
+                            >
+                              <MessageSquare className="w-3.5 h-3.5" />
+                              <span>واتساب الكابتن</span>
+                            </a>
+                          </div>
+                        )}
                       </div>
+                    ) : isCompletedOrDelivered && activeRequest.status !== 'returned' ? (
+                      <button
+                        type="button"
+                        onClick={() => setRiderTab('orders')}
+                        className="w-full h-12 rounded-2xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-sm font-black flex items-center justify-center gap-2 cursor-pointer transition-colors"
+                      >
+                        <Star className="w-4 h-4 fill-[#0F172A]" />
+                        <span>انتهت الرحلة — قيّم الكابتن الآن</span>
+                      </button>
                     ) : (
                       <button
                         type="button"
@@ -2181,81 +2255,108 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                         </span>
                       </div>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setSosSent(false);
-                        setShowSOSModal(true);
-                      }}
-                      className="twsila-sos-pulse min-h-[38px] px-3 rounded-xl bg-rose-600 text-white text-xs font-black flex items-center gap-1 cursor-pointer shrink-0"
-                    >
-                      <ShieldAlert className="w-3.5 h-3.5" />
-                      <span>SOS</span>
-                    </button>
+                    {!isCompletedOrDelivered && activeRequest.status !== 'cancelled' && (
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSosSent(false);
+                          setShowSOSModal(true);
+                        }}
+                        className="twsila-sos-pulse min-h-[38px] px-3 rounded-xl bg-rose-600 text-white text-xs font-black flex items-center gap-1 cursor-pointer shrink-0"
+                      >
+                        <ShieldAlert className="w-3.5 h-3.5" />
+                        <span>SOS</span>
+                      </button>
+                    )}
                   </div>
 
-                  {/* Mid-Ride Phone Privacy Toggle */}
-                  <button
-                    type="button"
-                    role="switch"
-                    aria-checked={activeRequest.hidePhoneNumber ?? true}
-                    onClick={() => onTogglePhonePrivacy?.(activeRequest.id)}
-                    className={`w-full min-h-[42px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-xs font-bold transition-colors cursor-pointer ${
-                      (activeRequest.hidePhoneNumber ?? true)
-                        ? 'bg-[#0F172A] text-white border-[#B5F329]/60'
-                        : 'bg-slate-50 text-[#0F172A] border-slate-200'
-                    }`}
-                  >
-                    <span className="flex items-center gap-2 truncate">
-                      {(activeRequest.hidePhoneNumber ?? true) ? (
-                        <ShieldCheck className="w-4 h-4 text-[#B5F329] shrink-0" />
-                      ) : (
-                        <Eye className="w-4 h-4 text-slate-600 shrink-0" />
-                      )}
-                      <span className="truncate">
-                        {(activeRequest.hidePhoneNumber ?? true)
-                          ? 'رقمي مخفي عن الكابتن (شات فقط)'
-                          : 'رقمي ظاهر للكابتن (اتصال + شات)'}
-                      </span>
-                    </span>
-                    <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-[#B5F329] text-[#0F172A] shrink-0">
-                      تغيير
-                    </span>
-                  </button>
+                  {/* Direct Contact & Mid-Ride Privacy (hidden automatically when trip is completed or cancelled) */}
+                  {!isCompletedOrDelivered &&
+                    activeRequest.status !== 'cancelled' &&
+                    activeRequest.status !== 'failed_delivery' && (
+                      <>
+                        <button
+                          type="button"
+                          role="switch"
+                          aria-checked={activeRequest.hidePhoneNumber ?? false}
+                          onClick={() => onTogglePhonePrivacy?.(activeRequest.id)}
+                          className={`w-full min-h-[42px] px-3 py-2 rounded-xl border flex items-center justify-between gap-2 text-xs font-bold transition-colors cursor-pointer ${
+                            (activeRequest.hidePhoneNumber ?? false)
+                              ? 'bg-[#0F172A] text-white border-[#B5F329]/60'
+                              : 'bg-slate-50 text-[#0F172A] border-slate-200'
+                          }`}
+                        >
+                          <span className="flex items-center gap-2 truncate">
+                            {(activeRequest.hidePhoneNumber ?? false) ? (
+                              <ShieldCheck className="w-4 h-4 text-[#B5F329] shrink-0" />
+                            ) : (
+                              <Eye className="w-4 h-4 text-slate-600 shrink-0" />
+                            )}
+                            <span className="truncate">
+                              {(activeRequest.hidePhoneNumber ?? false)
+                                ? 'رقمي مخفي عن الكابتن (شات فقط)'
+                                : 'رقمي ظاهر للكابتن (اتصال + واتساب + شات)'}
+                            </span>
+                          </span>
+                          <span className="text-[10px] font-black px-2 py-0.5 rounded-md bg-[#B5F329] text-[#0F172A] shrink-0">
+                            تغيير
+                          </span>
+                        </button>
 
-                  <div className="grid grid-cols-2 gap-2 pt-1">
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowChat(true);
-                        handleMarkActiveTripChatRead();
-                      }}
-                      className="relative min-h-[44px] rounded-xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
-                    >
-                      <MessageSquare className="w-4 h-4" />
-                      <span>محادثة الكابتن</span>
-                      {unreadCaptainMessagesCount > 0 ? (
-                        <span className="px-1.5 py-0.2 rounded-full bg-[#0F172A] text-[#B5F329] text-[10px] font-mono-num animate-pulse">
-                          {unreadCaptainMessagesCount}
-                        </span>
-                      ) : totalChatMessagesCount > 0 ? (
-                        <span className="text-[10px] font-mono-num opacity-80">
-                          ({totalChatMessagesCount})
-                        </span>
-                      ) : null}
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setShowCallToast(true);
-                        setTimeout(() => setShowCallToast(false), 3000);
-                      }}
-                      className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-50 hover:bg-slate-100 text-[#0F172A] text-xs font-bold flex items-center justify-center gap-1.5 cursor-pointer"
-                    >
-                      <Phone className="w-4 h-4 text-[#0F172A]" />
-                      <span>اتصال بالكابتن</span>
-                    </button>
-                  </div>
+                        <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 pt-1">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setShowChat(true);
+                              handleMarkActiveTripChatRead();
+                            }}
+                            className="relative min-h-[44px] rounded-xl bg-[#B5F329] hover:bg-[#a6e61a] text-[#0F172A] text-xs font-black flex items-center justify-center gap-1.5 cursor-pointer shadow-xs transition-colors"
+                          >
+                            <MessageSquare className="w-4 h-4" />
+                            <span>محادثة الكابتن</span>
+                            {unreadCaptainMessagesCount > 0 ? (
+                              <span className="px-1.5 py-0.2 rounded-full bg-[#0F172A] text-[#B5F329] text-[10px] font-mono-num animate-pulse">
+                                {unreadCaptainMessagesCount}
+                              </span>
+                            ) : totalChatMessagesCount > 0 ? (
+                              <span className="text-[10px] font-mono-num opacity-80">
+                                ({totalChatMessagesCount})
+                              </span>
+                            ) : null}
+                          </button>
+                          {captainTelHref ? (
+                            <a
+                              href={captainTelHref}
+                              className="min-h-[44px] rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-xs transition-colors"
+                            >
+                              <Phone className="w-4 h-4" />
+                              <span>اتصال هاتفي مباشر</span>
+                            </a>
+                          ) : (
+                            <span className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-100 text-slate-400 text-xs font-bold flex items-center justify-center gap-1.5">
+                              <Phone className="w-4 h-4" />
+                              <span>رقم الكابتن غير متاح</span>
+                            </span>
+                          )}
+                          {captainWaHref ? (
+                            <a
+                              href={captainWaHref}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="min-h-[44px] rounded-xl bg-[#25D366] hover:bg-[#1ebe5d] text-white text-xs font-black flex items-center justify-center gap-1.5 shadow-xs transition-colors"
+                            >
+                              <MessageSquare className="w-4 h-4" />
+                              <span>واتساب الكابتن</span>
+                            </a>
+                          ) : (
+                            <span className="min-h-[44px] rounded-xl border border-slate-200 bg-slate-100 text-slate-400 text-xs font-bold flex items-center justify-center gap-1.5">
+                              <MessageSquare className="w-4 h-4" />
+                              <span>واتساب غير متاح</span>
+                            </span>
+                          )}
+                        </div>
+                      </>
+                    )}
 
                   {/* Share Trip on WhatsApp + Report Complaint */}
                   {(() => {
@@ -2285,15 +2386,17 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                     const waHref = `https://wa.me/?text=${encodeURIComponent(waText)}`;
                     return (
                       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                        <a
-                          href={waHref}
-                          target="_blank"
-                          rel="noopener noreferrer"
-                          className="min-h-[40px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
-                        >
-                          <Share2 className="w-3.5 h-3.5" />
-                          <span>مشاركة الرحلة على واتساب</span>
-                        </a>
+                        {!isCompletedOrDelivered && activeRequest.status !== 'cancelled' && (
+                          <a
+                            href={waHref}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="min-h-[40px] px-3 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white text-xs font-black flex items-center justify-center gap-1.5 transition-colors"
+                          >
+                            <Share2 className="w-3.5 h-3.5" />
+                            <span>مشاركة الرحلة على واتساب</span>
+                          </a>
+                        )}
                         {onSubmitComplaint && (
                           <button
                             type="button"
@@ -2316,12 +2419,6 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       </div>
                     );
                   })()}
-
-                  {showCallToast && (
-                    <div className="p-2.5 rounded-xl bg-[#B5F329]/25 border border-[#B5F329] text-xs font-bold text-[#0F172A] text-center">
-                      جاري الاتصال الهاتفي بكابتن {assignedCaptainInfo.driverName}...
-                    </div>
-                  )}
 
                   {(activeRequest.status === 'driver_assigned' ||
                     activeRequest.status === 'arrived' ||
@@ -2378,6 +2475,9 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                           {activeRequest.finalFare ?? assignedCaptainInfo.proposedFare} ج.م
                         </strong>
                       </p>
+                      <p className="text-[11px] font-bold text-slate-500">
+                        قيّم الكابتن ({assignedCaptainInfo.driverName}) من 1 إلى 5 نجوم
+                      </p>
                     </div>
 
                     <div className="flex items-center justify-center gap-2">
@@ -2404,7 +2504,7 @@ export const PassengerMode: React.FC<PassengerModeProps> = ({
                       rows={2}
                       value={ratingComment}
                       onChange={(e) => setRatingComment(e.target.value)}
-                      placeholder="أضف تعليقاً عن التجربة (اختياري)..."
+                      placeholder="أضف ملاحظة أو شكوى اختيارية حول الكابتن أو الرحلة..."
                       className="w-full p-3 rounded-xl border border-slate-200 text-xs focus:outline-none focus:border-[#0F172A]"
                     />
 
