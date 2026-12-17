@@ -1,8 +1,7 @@
-import React, { useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import {
   ArrowLeft,
   BadgeCheck,
-  Briefcase,
   Camera,
   Car,
   CheckCircle2,
@@ -192,12 +191,46 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
   const [isSubmittingCaptain, setIsSubmittingCaptain] = useState(false);
   const [captainRegError, setCaptainRegError] = useState<string | null>(null);
 
-  // Staff / Admin Login state (Login only — no public registration)
+  // Staff / Admin Login state (Login only — unlocked via 5 consecutive taps on TAWSELA logo/title)
   const [staffPhone, setStaffPhone] = useState('');
   const [staffPassword, setStaffPassword] = useState('');
   const [showStaffPwd, setShowStaffPwd] = useState(false);
   const [isSubmittingStaff, setIsSubmittingStaff] = useState(false);
   const [staffError, setStaffError] = useState<string | null>(null);
+  const [staffUnlockNotice, setStaffUnlockNotice] = useState(false);
+  const brandTapCountRef = useRef(0);
+  const brandLastTapAtRef = useRef(0);
+  const staffNoticeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    return () => {
+      if (staffNoticeTimerRef.current) {
+        clearTimeout(staffNoticeTimerRef.current);
+      }
+    };
+  }, []);
+
+  const handleBrandSecretStaffTap = () => {
+    const now = Date.now();
+    if (now - brandLastTapAtRef.current > 2500) {
+      brandTapCountRef.current = 0;
+    }
+    brandLastTapAtRef.current = now;
+    brandTapCountRef.current += 1;
+
+    if (brandTapCountRef.current >= 5) {
+      brandTapCountRef.current = 0;
+      setRoleTab('staff');
+      setStaffError(null);
+      setStaffUnlockNotice(true);
+      if (staffNoticeTimerRef.current) {
+        clearTimeout(staffNoticeTimerRef.current);
+      }
+      staffNoticeTimerRef.current = setTimeout(() => {
+        setStaffUnlockNotice(false);
+      }, 3200);
+    }
+  };
 
   // Mandatory Terms & Conditions + Disclaimer consent state (Rider & Captain Login/Register)
   const [riderLoginTermsAccepted, setRiderLoginTermsAccepted] = useState(false);
@@ -733,12 +766,14 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
       {/* Top Header */}
       <header className="border-b border-[#0B1220]/10 bg-[#B5F329]/95 backdrop-blur-md sticky top-0 z-30">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
-          <BrandLogo
-            logoUrl={settings.brandLogoUrl}
-            size="md"
-            theme="lime"
-            showSubtitle={false}
-          />
+          <div onClick={handleBrandSecretStaffTap} className="select-none">
+            <BrandLogo
+              logoUrl={settings.brandLogoUrl}
+              size="md"
+              theme="lime"
+              showSubtitle={false}
+            />
+          </div>
           <div className="flex items-center gap-2">
             <PWAInstallButton variant="compact" tone="dark" />
             {!isSupabaseConnected && !isSupabaseConnecting && supabaseFallbackReason && (
@@ -782,7 +817,11 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
           <div className="py-1 sm:py-2">
             <h1 className="text-4xl sm:text-5xl font-black leading-[1.15] tracking-tight text-[#0B1220] text-center lg:text-right drop-shadow-[0_4px_10px_rgba(11,18,32,0.14)]">
               تحرك بذكاء مع
-              <span dir="ltr" className="block mt-1">
+              <span
+                dir="ltr"
+                onClick={handleBrandSecretStaffTap}
+                className="block mt-1 select-none"
+              >
                 TAWSELA
               </span>
             </h1>
@@ -965,8 +1004,21 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
             </div>
           ) : (
             <div className="space-y-5">
-              {/* 3-Role Selector ("راكب" | "كابتن" | "موظف") */}
-              <div className="grid grid-cols-3 gap-1.5 p-1.5 bg-[#0F172A] rounded-2xl shadow-[0_8px_20px_-4px_rgba(15,23,42,0.28)]">
+              {staffUnlockNotice && (
+                <div className="flex justify-center">
+                  <span
+                    role="status"
+                    aria-live="polite"
+                    className="inline-flex items-center gap-1.5 px-3 py-1 rounded-lg bg-[#0F172A]/90 text-[#B5F329] text-[11px] font-bold shadow-sm"
+                  >
+                    <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+                    <span>تم تفعيل وضع دخول الموظف</span>
+                  </span>
+                </div>
+              )}
+
+              {/* 2-Role Selector ("راكب" | "كابتن") */}
+              <div className="grid grid-cols-2 gap-1.5 p-1.5 bg-[#0F172A] rounded-2xl shadow-[0_8px_20px_-4px_rgba(15,23,42,0.28)]">
                 <button
                   type="button"
                   onClick={() => {
@@ -997,21 +1049,6 @@ export const AuthOnboarding: React.FC<AuthOnboardingProps> = ({
                 >
                   <Car className="w-4 h-4 shrink-0" />
                   <span>كابتن</span>
-                </button>
-                <button
-                  type="button"
-                  onClick={() => {
-                    setRoleTab('staff');
-                    setStaffError(null);
-                  }}
-                  className={`min-h-[44px] rounded-xl text-xs sm:text-sm font-black transition-all cursor-pointer flex items-center justify-center gap-1.5 ${
-                    roleTab === 'staff'
-                      ? 'bg-[#B5F329] text-[#0F172A] shadow-[0_3px_10px_rgba(0,0,0,0.2)]'
-                      : 'text-slate-300 hover:text-white'
-                  }`}
-                >
-                  <Briefcase className="w-4 h-4 shrink-0" />
-                  <span>موظف</span>
                 </button>
               </div>
 
